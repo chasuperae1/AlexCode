@@ -16,6 +16,8 @@ from alex.config import (
     project_path,
     reload_config,
     save_config,
+    split_key,
+    toggle_key,
     workspace_path,
 )
 from alex.core import reasoning
@@ -225,23 +227,28 @@ class WorkspaceMixin:
                 self._refresh_meta_soon()
 
     def set_visibility(self, kind: str, item: str, visible: bool) -> None:
+        """切换条目可见性。``item`` 可以是 ``scope:name`` 复合键，也兼容裸名字。"""
+        scope, name = split_key(item)
+        key = toggle_key(scope, name)
         if kind == "skill":
             # 内置只读技能始终启用，拒绝任何关闭请求
-            if item in LOCKED_SKILLS:
+            if scope == "builtin" or (not scope and name in LOCKED_SKILLS):
                 return
             excluded = set(CONFIG.get("excluded_skills", []))
             if visible:
-                excluded.discard(item)
+                excluded.discard(key)
             else:
-                excluded.add(item)
+                excluded.add(key)
             CONFIG["excluded_skills"] = sorted(excluded)
             save_config()
         elif kind == "rule":
+            if scope == "builtin":
+                return
             excluded = set(CONFIG.get("excluded_rules", []))
             if visible:
-                excluded.discard(item)
+                excluded.discard(key)
             else:
-                excluded.add(item)
+                excluded.add(key)
             CONFIG["excluded_rules"] = sorted(excluded)
             save_config()
         else:

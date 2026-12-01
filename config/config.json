@@ -93,12 +93,11 @@
   "memory_consolidation_minutes": 30,
   "memory_max_chars": 8000,
   "memory_retention_days": 30,
-  "rules_dir": "rules",
+  "global_dir": "~/.alex",
   "excluded_rules": [],
   "extra_rules": [
     "AGENTS.md"
   ],
-  "skills_dir": "skills",
   "excluded_skills": [],
   "session_file": "data/sessions/default.json",
   "mcp_config": "config/mcp_servers.json"

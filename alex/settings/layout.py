@@ -10,7 +10,12 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Markdown, Select, Static
 
-from alex.config import LOCKED_SKILLS
+from alex.config import (
+    LOCKED_SKILLS,
+    SCOPE_LABELS,
+    SCOPE_ORDER,
+    scope_path_label,
+)
 from alex.settings.constants import MODE_OPTIONS, _mode_value, _short_tokens
 from alex.settings.widgets import ModeSwitch, StatusDot, ThemeSwitch
 
@@ -163,27 +168,171 @@ class SettingsLayoutMixin:
             for index, log in enumerate(logs):
                 yield from self._memory_log_row(index, log)
 
-    def _compose_skills(self) -> ComposeResult:
-        for index, (name, description, enabled) in enumerate(self._skills):
-            with Horizontal(classes="settings-card", id=f"skill-card-{index}"):
-                with Horizontal(classes="settings-item"):
-                    yield from self._item_row(
-                        "skill",
-                        index,
-                        name,
-                        description,
-                        enabled,
-                        view=True,
-                        locked=name in LOCKED_SKILLS,
+    # ------------------------------------------------------ 作用域分组
+
+    @staticmethod
+    def _scope_at(scopes: list[str], index: int) -> str:
+        return scopes[index] if index < len(scopes) else ""
+
+    def _scope_groups(
+        self, scopes: list[str], total: int
+    ) -> list[tuple[str, list[int]]]:
+        """按作用域把条目切段；没有作用域信息时整体归成一组。"""
+        groups: list[tuple[str, list[int]]] = []
+        for index in range(total):
+            scope = self._scope_at(scopes, index)
+            if not groups or groups[-1][0] != scope:
+                groups.append((scope, []))
+            groups[-1][1].append(index)
+        return groups
+
+    @staticmethod
+    def _scope_chip(scope: str) -> str:
+        if scope == "builtin":
+            return "always on"
+        if scope not in SCOPE_ORDER:
+            return ""
+        rank = len(SCOPE_ORDER) - SCOPE_ORDER.index(scope)
+        return "highest" if rank == 1 else f"priority {rank}"
+
+    def _scope_head(
+        self, prefix: str, scope: str, indices: list[int]
+    ) -> ComposeResult:
+        """一个作用域的组头：名称 + 路径 + 条数 + 优先级。"""
+        kind = "skills" if prefix == "skill" else "rules"
+        with Horizontal(
+            classes="settings-scope-head", id=f"{prefix}-scope-{scope}"
+        ):
+            yield Static(
+                SCOPE_LABELS.get(scope, scope), classes="settings-scope-name"
+            )
+            yield Static(
+                scope_path_label(scope, kind), classes="settings-scope-path"
+            )
+            yield Static(str(len(indices)), classes="settings-scope-count")
+            yield Static(self._scope_chip(scope), classes="settings-scope-chip")
+
+    def _is_locked_item(self, prefix: str, scope: str, name: str) -> bool:
+        """内置只读技能：开关不可操作。"""
+        if prefix != "skill":
+            return False
+        return scope == "builtin" or (not scope and name in LOCKED_SKILLS)
+
+    def _compose_scope_items(
+        self,
+        prefix: str,
+        items: list[tuple[str, str, bool]],
+        scopes: list[str],
+    ) -> ComposeResult:
+        """按作用域分组渲染条目，每组一张卡片。"""
+        for scope, indices in self._scope_groups(scopes, len(items)):
+            with Vertical(
+                classes="settings-card",
+                id=f"{prefix}-group-{scope or 'flat'}",
+            ):
+                if scope:
+                    yield from self._scope_head(prefix, scope, indices)
+                for position, index in enumerate(indices):
+                    name, description, enabled = items[index]
+                    classes = "settings-item"
+                    if position and scope:
+                        classes += " settings-item-separated"
+                    with Horizontal(
+                        classes=classes, id=f"{prefix}-card-{index}"
+                    ):
+                        yield from self._item_row(
+                            prefix,
+                            index,
+                            name,
+                            description,
+                            enabled,
+                            view=True,
+                            locked=self._is_locked_item(prefix, scope, name),
+                        )
+
+    def _is_shadowed(
+        self, index: int, items: list[tuple[str, str, bool]], scopes: list[str]
+    ) -> bool:
+        """同名条目是否被内层作用域覆盖。"""
+        name = items[index][0]
+        scope = self._scope_at(scopes, index)
+        if scope not in SCOPE_ORDER:
+            return False
+        rank = SCOPE_ORDER.index(scope)
+        for other in range(index + 1, len(items)):
+            if items[other][0] != name:
+                continue
+            other_scope = self._scope_at(scopes, other)
+            if other_scope in SCOPE_ORDER and SCOPE_ORDER.index(other_scope) > rank:
+                return True
+        return False
+
+    def _compose_merge(
+        self,
+        prefix: str,
+        items: list[tuple[str, str, bool]],
+        scopes: list[str],
+    ) -> ComposeResult:
+        """合并结果：技能同名覆盖（划掉外层），规则全部叠加。"""
+        if not any(scopes):
+            return
+        lines = [
+            (
+                self._scope_at(scopes, index),
+                name,
+                prefix == "skill" and self._is_shadowed(index, items, scopes),
+            )
+            for index, (name, _description, _enabled) in enumerate(items)
+            if self._scope_at(scopes, index)
+        ]
+        if not lines:
+            return
+        with Vertical(classes="settings-card", id=f"{prefix}-merge"):
+            with Horizontal(classes="settings-scope-head"):
+                yield Static("Merge order", classes="settings-scope-name")
+                yield Static(
+                    "Toolkit · skills"
+                    if prefix == "skill"
+                    else "system prompt · <rules>",
+                    classes="settings-scope-path",
+                )
+                yield Static(
+                    "同名就近覆盖"
+                    if prefix == "skill"
+                    else "叠加注入",
+                    classes="settings-scope-count",
+                )
+            for number, (scope, name, shadowed) in enumerate(lines, start=1):
+                with Horizontal(classes="settings-merge-row"):
+                    yield Static(str(number), classes="settings-merge-index")
+                    yield Static(
+                        SCOPE_LABELS.get(scope, scope),
+                        classes="settings-merge-scope",
                     )
+                    yield Static(
+                        Text(name, style="strike dim") if shadowed else name,
+                        classes="settings-merge-name",
+                    )
+                    if shadowed:
+                        yield Static(
+                            "被内层覆盖", classes="settings-merge-note"
+                        )
+
+    def _compose_skills(self) -> ComposeResult:
+        yield from self._compose_scope_items(
+            "skill", self._skills, self._skill_scopes
+        )
+        yield from self._compose_merge(
+            "skill", self._skills, self._skill_scopes
+        )
 
     def _compose_rules(self) -> ComposeResult:
-        for index, (name, description, enabled) in enumerate(self._rules):
-            with Horizontal(classes="settings-card", id=f"rule-card-{index}"):
-                with Horizontal(classes="settings-item"):
-                    yield from self._item_row(
-                        "rule", index, name, description, enabled, view=True
-                    )
+        yield from self._compose_scope_items(
+            "rule", self._rules, self._rule_scopes
+        )
+        yield from self._compose_merge(
+            "rule", self._rules, self._rule_scopes
+        )
 
     def _compose_mcp(self) -> ComposeResult:
         for group_index, (server, tool_indices) in enumerate(self._mcp_groups):

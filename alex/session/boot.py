@@ -9,8 +9,11 @@ from dataclasses import asdict
 
 from alex.config import (
     CONFIG,
+    extra_rule_files,
     lock_skill_files,
     project_path,
+    rule_entries,
+    skill_entries,
     workspace_path,
 )
 from alex.core.snapshots import Checkpoint, SnapshotStore
@@ -242,10 +245,8 @@ class BootMixin:
     @staticmethod
     def _scan_sources() -> tuple[int, int]:
         """只统计 rules / skills 数量，不读写对话历史。"""
-        rules_dir = project_path("rules_dir")
-        skills_dir = project_path("skills_dir")
-        rules = sum(1 for _ in rules_dir.glob("*.md"))
-        skills = sum(1 for _ in skills_dir.glob("*/SKILL.md"))
+        rules = len(rule_entries()) + len(extra_rule_files())
+        skills = len(skill_entries())
         return rules, skills
 
     @staticmethod
@@ -266,10 +267,13 @@ class BootMixin:
         return isinstance(data.get("context"), list)
 
     def _announce_sources(self) -> tuple[int, int]:
-        rules_dir = project_path("rules_dir")
-        skills_dir = project_path("skills_dir")
-        rules = sorted(path.stem for path in rules_dir.glob("*.md"))
-        skills = sorted(path.parent.name for path in skills_dir.glob("*/SKILL.md"))
+        rules = [
+            f"{scope}/{path.name}"
+            for scope, path in rule_entries() + extra_rule_files()
+        ]
+        skills = [
+            f"{scope}/{name}" for scope, name, _path in skill_entries()
+        ]
         if rules:
             self.history.insert(0, ("rule", "Rules: " + ", ".join(rules)))
         if skills:

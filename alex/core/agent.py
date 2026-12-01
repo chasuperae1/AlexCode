@@ -41,11 +41,14 @@ from alex.memory import DailyMemoryMiddleware
 
 from alex.config import (
     CONFIG,
-    LOCKED_SKILLS,
     ROOT,
+    hidden_skills,
+    is_excluded,
     iteration_limit,
     load_rules,
     project_path,
+    skill_dirs,
+    skill_scopes,
     workspace_path,
 )
 from alex.core.permissions import (
@@ -83,18 +86,22 @@ class ThinkingSafeDeepSeekModel(DeepSeekChatModel):
         return super()._format_tools(tools, tool_choice)
 
 
-class FilteredLocalSkillLoader(LocalSkillLoader):
-    """Local skill loader that hides explicitly excluded skill names."""
+class ScopedSkillLoader(LocalSkillLoader):
+    """按作用域加载技能：隐藏被排除的、以及被内层同名技能覆盖的条目。
 
-    def __init__(self, directory: str, excluded: set[str]) -> None:
+    同名技能只保留最内层（workspace > global > builtin），否则 Toolkit 会
+    注册出两个同名工具。
+    """
+
+    def __init__(self, directory: str, hidden: set[str]) -> None:
         super().__init__(directory, scan_subdir=True)
-        self.excluded = excluded
+        self.hidden = hidden
 
     async def list_skills(self):
         return [
             skill
             for skill in await super().list_skills()
-            if skill.name not in self.excluded
+            if skill.name not in self.hidden
         ]
 
 
@@ -120,14 +127,19 @@ def build_toolkit(backend: LocalBackend, mcps: list[MCPClient]) -> Toolkit:
     ]
     tools = [tool for tool in tools if tool is not None]
 
-    skills_dir = project_path("skills_dir")
-    has_skills = skills_dir.is_dir() and any(skills_dir.rglob("SKILL.md"))
-    # 内置只读技能始终可用，不受 excluded_skills 影响
-    excluded = set(CONFIG.get("excluded_skills", [])) - LOCKED_SKILLS
-    loaders = (
-        [FilteredLocalSkillLoader(str(skills_dir), excluded)] if has_skills else None
+    # 技能按作用域从低到高注册；同名由内层胜出，外层把该名字隐藏掉。
+    loaders: list[LocalSkillLoader] = []
+    for scope, directory in skill_scopes():
+        names = set(skill_dirs(directory))
+        if not names:
+            continue
+        hidden = hidden_skills(scope) | {
+            name for name in names if is_excluded("skills", scope, name)
+        }
+        loaders.append(ScopedSkillLoader(str(directory), hidden))
+    return Toolkit(
+        tools=tools, skills_or_loaders=loaders or None, mcps=mcps or None
     )
-    return Toolkit(tools=tools, skills_or_loaders=loaders, mcps=mcps or None)
 
 
 GOAL_VERIFIER_PROMPT = (

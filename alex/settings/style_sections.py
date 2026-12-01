@@ -303,6 +303,62 @@ SETTINGS_SECTIONS_CSS = """
     SettingsScreen .settings-item-separated {
         border-top: solid $primary 15%;
     }
+    SettingsScreen .settings-scope-head {
+        height: auto;
+        padding: 1 1 0 1;
+        align-vertical: middle;
+    }
+    SettingsScreen .settings-scope-name {
+        width: auto;
+        height: 1;
+        color: $foreground;
+        text-style: bold;
+    }
+    SettingsScreen .settings-scope-path {
+        width: auto;
+        height: 1;
+        margin-left: 2;
+        color: $text-muted;
+    }
+    SettingsScreen .settings-scope-count {
+        width: auto;
+        height: 1;
+        margin-left: 2;
+        color: $text-muted;
+    }
+    SettingsScreen .settings-scope-chip {
+        width: auto;
+        height: 1;
+        margin-left: 1;
+        padding: 0 1;
+        background: $primary 25%;
+        color: $foreground;
+    }
+    SettingsScreen .settings-merge-row {
+        height: 1;
+        padding: 0 1;
+    }
+    SettingsScreen .settings-merge-index {
+        width: 4;
+        height: 1;
+        color: $text-muted;
+    }
+    SettingsScreen .settings-merge-scope {
+        width: 12;
+        height: 1;
+        color: $text-muted;
+    }
+    SettingsScreen .settings-merge-name {
+        width: 1fr;
+        height: 1;
+        color: $foreground;
+    }
+    SettingsScreen .settings-merge-note {
+        width: auto;
+        height: 1;
+        margin-left: 1;
+        color: $text-muted;
+    }
     SettingsScreen .settings-item-text {
         width: 1fr;
         height: auto;

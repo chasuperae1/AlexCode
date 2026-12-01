@@ -6,7 +6,7 @@ from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Select, Static
 
-from alex.config import LOCKED_SKILLS
+from alex.config import toggle_key
 from alex.settings.constants import _mode_value
 from alex.settings.widgets import ModeSwitch, StatusDot, ThemeSwitch
 
@@ -129,23 +129,25 @@ class SectionsMixin:
 
     def _set_skill(self, index: int, enabled: bool) -> None:
         name, description, current = self._skills[index]
-        if name in LOCKED_SKILLS or current == enabled:
+        scope = self._scope_at(self._skill_scopes, index)
+        if self._is_locked_item("skill", scope, name) or current == enabled:
             return
         self._skills[index] = (name, description, enabled)
         self.query_one(f"#skill-dot-{index}", StatusDot).set_value(enabled)
         self._sync_select(f"#skill-mode-{index}", enabled)
         self._update_badges(self._current_section())
-        self._notify_change("skill", name, enabled)
+        self._notify_change("skill", toggle_key(scope, name), enabled)
 
     def _set_rule(self, index: int, enabled: bool) -> None:
         name, description, current = self._rules[index]
-        if current == enabled:
+        scope = self._scope_at(self._rule_scopes, index)
+        if scope == "builtin" or current == enabled:
             return
         self._rules[index] = (name, description, enabled)
         self.query_one(f"#rule-dot-{index}", StatusDot).set_value(enabled)
         self._sync_select(f"#rule-mode-{index}", enabled)
         self._update_badges(self._current_section())
-        self._notify_change("rule", name, enabled)
+        self._notify_change("rule", toggle_key(scope, name), enabled)
 
     def _set_tool(self, index: int, enabled: bool, *, notify: bool = True) -> None:
         server, name, description, current = self._mcp_tools[index]
@@ -240,9 +242,13 @@ class SectionsMixin:
         if not 0 <= index < len(items):
             return
         name, _description, enabled = items[index]
+        scopes = self._skill_scopes if prefix == "skill" else self._rule_scopes
+        scope = self._scope_at(scopes, index)
         section = "Skills" if prefix == "skill" else "Rules"
         pill = "SKILL.md" if prefix == "skill" else "RULE.md"
-        content = (details.get(name) or "").strip() or "_No content._"
+        content = (
+            details.get(toggle_key(scope, name)) or details.get(name) or ""
+        ).strip() or "_No content._"
         status = Text.assemble(
             ("● ", "green" if enabled else "dim"),
             ("Enabled" if enabled else "Excluded", "dim"),

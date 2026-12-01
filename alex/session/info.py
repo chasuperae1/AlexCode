@@ -9,7 +9,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from alex.config import CONFIG, LOCKED_SKILLS, project_path
+from alex.config import (
+    extra_rule_files,
+    is_excluded,
+    project_path,
+    rule_entries,
+    rule_scopes,
+    skill_dirs,
+    skill_entries,
+    skill_scopes,
+    toggle_key,
+)
 
 
 class InfoMixin:
@@ -18,14 +28,16 @@ class InfoMixin:
     async def describe(self) -> dict[str, Any]:
         """设置页所需的技能 / 规则 / MCP / token 信息。"""
         await self._wait_ready()
-        skills, skill_details = self._skill_catalog()
-        rules, rule_details = self._rule_catalog()
+        skills, skill_details, skill_scope = self._skill_catalog()
+        rules, rule_details, rule_scope = self._rule_catalog()
         mcp_servers, mcp_tools = await self._mcp_catalog()
         return {
             "skills": skills,
             "skill_details": skill_details,
+            "skill_scopes": skill_scope,
             "rules": rules,
             "rule_details": rule_details,
+            "rule_scopes": rule_scope,
             "mcp_servers": mcp_servers,
             "mcp_tools": mcp_tools,
             "sections": self._settings_sections(),
@@ -40,56 +52,62 @@ class InfoMixin:
             return text
         return text[: limit - 3].rsplit(" ", 1)[0] + "…"
 
-    def _skill_catalog(self) -> tuple[list[tuple[str, str, bool]], dict[str, str]]:
-        """扫描 skills 目录：名称、单行描述、是否启用，以及正文详情。"""
+    def _skill_catalog(
+        self,
+    ) -> tuple[list[tuple[str, str, bool]], dict[str, str], list[str]]:
+        """扫描各作用域技能目录：名称、单行描述、是否启用、来源作用域。"""
         import frontmatter
 
-        skills_dir = project_path("skills_dir")
-        excluded = set(CONFIG.get("excluded_skills", []))
         items: list[tuple[str, str, bool]] = []
         details: dict[str, str] = {}
-        if not skills_dir.is_dir():
-            return items, details
-        for path in sorted(skills_dir.rglob("SKILL.md")):
-            try:
-                metadata = frontmatter.loads(
-                    path.read_text(encoding="utf-8-sig")
+        scopes: list[str] = []
+        for scope, directory in skill_scopes():
+            for folder, path in skill_dirs(directory).items():
+                try:
+                    metadata = frontmatter.loads(
+                        (path / "SKILL.md").read_text(encoding="utf-8-sig")
+                    )
+                except (OSError, ValueError):
+                    continue
+                name = str(metadata.get("name") or folder)
+                description = self._clip(
+                    " ".join(str(metadata.get("description") or "").split())
                 )
-            except (OSError, ValueError):
-                continue
-            name = str(metadata.get("name") or path.parent.name)
-            description = self._clip(
-                " ".join(str(metadata.get("description") or "").split())
-            )
-            items.append(
-                (name, description, name in LOCKED_SKILLS or name not in excluded)
-            )
-            details[name] = str(metadata.content or "")
-        return items, details
+                items.append(
+                    (name, description, not is_excluded("skills", scope, folder))
+                )
+                details[toggle_key(scope, folder)] = str(metadata.content or "")
+                scopes.append(scope)
+        return items, details, scopes
 
-    def _rule_catalog(self) -> tuple[list[tuple[str, str, bool]], dict[str, str]]:
-        """扫描 rules 目录：文件名、首行描述、是否启用，以及全文。"""
-        rules_dir = project_path("rules_dir")
-        excluded = set(CONFIG.get("excluded_rules", []))
+    def _rule_catalog(
+        self,
+    ) -> tuple[list[tuple[str, str, bool]], dict[str, str], list[str]]:
+        """扫描各作用域规则目录：文件名、首行描述、是否启用、来源作用域。"""
         items: list[tuple[str, str, bool]] = []
         details: dict[str, str] = {}
-        if not rules_dir.is_dir():
-            return items, details
-        for path in sorted(rules_dir.glob("*.md")):
-            text = ""
-            try:
-                text = path.read_text(encoding="utf-8-sig")
-            except OSError:  # 读不到就留空
-                pass
-            description = ""
-            for line in text.splitlines():
-                stripped = line.strip()
-                if stripped:
-                    description = self._clip(stripped.lstrip("# ").strip())
-                    break
-            items.append((path.name, description, path.name not in excluded))
-            details[path.name] = text
-        return items, details
+        scopes: list[str] = []
+        for scope, directory in rule_scopes():
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.md")):
+                text = ""
+                try:
+                    text = path.read_text(encoding="utf-8-sig")
+                except OSError:  # 读不到就留空
+                    pass
+                description = ""
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        description = self._clip(stripped.lstrip("# ").strip())
+                        break
+                items.append(
+                    (path.name, description, not is_excluded("rules", scope, path.name))
+                )
+                details[toggle_key(scope, path.name)] = text
+                scopes.append(scope)
+        return items, details, scopes
 
     @staticmethod
     def _mcp_server_config() -> dict:
@@ -335,31 +353,22 @@ class InfoMixin:
         }
 
     def _settings_sections(self) -> list[tuple[str, str, str]]:
-        skills_dir = project_path("skills_dir")
-        skills = (
-            sorted(
-                path.parent.relative_to(skills_dir).as_posix()
-                for path in skills_dir.rglob("SKILL.md")
-            )
-            if skills_dir.is_dir()
-            else []
-        )
+        skills = [f"- {scope}/{name}" for scope, name, _path in skill_entries()]
         rules: list[str] = []
-        rules_dir = project_path("rules_dir")
-        if rules_dir.is_dir():
-            for path in sorted(rules_dir.glob("*.md")):
-                title = ""
-                try:
-                    for line in path.read_text(encoding="utf-8").splitlines():
-                        if line.startswith("#"):
-                            title = line.lstrip("# ").strip()
-                            break
-                except OSError:  # 读不到标题就只列文件名
-                    pass
-                rules.append(f"- {path.name}" + (f" — {title}" if title else ""))
-        for name in CONFIG.get("extra_rules", []):
-            if (Path.cwd() / name).is_file():
-                rules.append(f"- {name} (extra)")
+        for scope, path in rule_entries():
+            title = ""
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("#"):
+                        title = line.lstrip("# ").strip()
+                        break
+            except OSError:  # 读不到标题就只列文件名
+                pass
+            rules.append(
+                f"- {scope}/{path.name}" + (f" — {title}" if title else "")
+            )
+        for scope, path in extra_rule_files():
+            rules.append(f"- {scope}/{path.name} (extra)")
 
         mcp_path = project_path("mcp_config")
         servers: dict = {}

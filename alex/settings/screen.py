@@ -55,6 +55,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._bodies = {item[0]: item[2] for item in self._sections}
         self._skills = list(data.skills)
         self._rules = list(data.rules)
+        self._skill_scopes = list(data.skill_scopes)
+        self._rule_scopes = list(data.rule_scopes)
         self._skill_details = dict(data.skill_details)
         self._rule_details = dict(data.rule_details)
         self._mcp_servers = list(data.mcp_servers)

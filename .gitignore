@@ -44,14 +44,16 @@ config/mcp_servers.json
 
 # ---------------------------------------------------------------
 # Personal data and local extensions
-# Only skills/alexcode is bundled; personal rules, skills and
-# MCP config stay local.
+# Only alex/builtin ships with the package; personal rules, skills and
+# MCP config stay local. Global (~/.alex) and workspace (<workdir>/.alex)
+# scopes are user data and never tracked.
 # ---------------------------------------------------------------
 rules/user_profile.md
 rules/*.md
 skills/*
-!skills/alexcode/
-!skills/alexcode/**
+.alex/
+!alex/builtin/
+!alex/builtin/**
 
 # ---------------------------------------------------------------
 # Local-only artifacts: tests and design drafts

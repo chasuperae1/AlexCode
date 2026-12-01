@@ -12,7 +12,7 @@ from typing import Any
 
 from alex.config import (
     ROOT,
-    project_path,
+    skill_scopes,
     workspace_path,
 )
 
@@ -26,21 +26,27 @@ _SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
 
 
 def skill_name_from_path(path: str) -> str:
-    """从 skills/<name>/SKILL.md 路径还原技能名；不是技能正文返回空串。"""
+    """从 ``<scope>/skills/<name>/SKILL.md`` 还原技能名；不是技能正文返回空串。"""
     raw = (path or "").strip().strip('"')
     if not raw:
         return ""
     try:
         target = Path(raw).expanduser()
         if not target.is_absolute():
-            target = project_path("skills_dir").parent / target
+            target = ROOT / target
         target = target.resolve()
-        relative = target.relative_to(project_path("skills_dir").resolve())
     except (OSError, RuntimeError, ValueError):
         return ""
-    if relative.name.lower() != "skill.md" or len(relative.parts) < 2:
+    if target.name.lower() != "skill.md":
         return ""
-    return relative.parent.name
+    for _scope, directory in skill_scopes():
+        try:
+            relative = target.relative_to(directory.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if len(relative.parts) >= 2:
+            return relative.parent.name
+    return ""
 
 
 def skill_name_from_command(command: str) -> str:

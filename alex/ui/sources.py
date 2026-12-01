@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from alex.config import CONFIG, LOCKED_SKILLS, project_path
+from alex.config import effective_skills, is_excluded, rule_entries
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class SourceFile:
     name: str
     size: int
     path: Path
+    scope: str = ""
 
 
 @dataclass
@@ -53,31 +54,23 @@ def format_bytes(size: int) -> str:
 
 def load_sources() -> SourceState:
     """按当前配置读取已启用的 rules 与 skills 元信息。"""
-    excluded_rules = set(CONFIG.get("excluded_rules", []))
-    excluded_skills = set(CONFIG.get("excluded_skills", [])) - set(LOCKED_SKILLS)
     state = SourceState()
 
-    rules_dir = project_path("rules_dir")
-    if rules_dir.is_dir():
-        for path in sorted(rules_dir.glob("*.md")):
-            if path.name in excluded_rules:
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                size = 0
-            state.rules.append(SourceFile(path.name, size, path))
+    for scope, path in rule_entries():
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        state.rules.append(SourceFile(path.name, size, path, scope))
 
-    skills_dir = project_path("skills_dir")
-    if skills_dir.is_dir():
-        for path in sorted(skills_dir.rglob("SKILL.md")):
-            name = path.parent.name
-            if name in excluded_skills or name in state.skills:
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                size = 0
-            state.skills[name] = SourceFile(name, size, path)
+    for scope, name, folder in effective_skills():
+        if is_excluded("skills", scope, name):
+            continue
+        skill_md = folder / "SKILL.md"
+        try:
+            size = skill_md.stat().st_size
+        except OSError:
+            size = 0
+        state.skills[name] = SourceFile(name, size, skill_md, scope)
 
     return state

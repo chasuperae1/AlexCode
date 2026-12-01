@@ -1,4 +1,14 @@
-"""项目路径与配置读写。"""
+"""项目路径、作用域解析与配置读写。
+
+规则与技能分三层作用域，从低到高：
+
+- ``builtin``   随包发布、只读、设置页不可关闭
+- ``global``    用户级，默认 ``~/.alex``，跨工作区复用
+- ``workspace`` 当前工作区，默认 ``<workdir>/.alex``，优先级最高
+
+合并语义：规则**叠加**（同名也全部注入，后者优先级更高），技能**同名覆盖**
+（只保留最内层，避免向 Toolkit 注册两个同名工具）。
+"""
 
 from __future__ import annotations
 
@@ -10,8 +20,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config" / "config.json"
 
+# 作用域从低到高；同名技能由靠后的作用域胜出
+SCOPE_ORDER = ("builtin", "global", "workspace")
+
+SCOPE_LABELS = {
+    "builtin": "Built-in",
+    "global": "Global",
+    "workspace": "Workspace",
+}
+
 # 内置只读技能：始终启用、设置页不可关闭，源文件标记为只读并拦截写入
 LOCKED_SKILLS = frozenset({"alexcode"})
+
+BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
+DEFAULT_GLOBAL_DIR = "~/.alex"
+WORKSPACE_CONFIG_DIR = ".alex"
 
 
 def _read_config() -> dict:
@@ -66,9 +89,168 @@ def workspace_path(*, create: bool = False) -> Path:
     return path
 
 
+# ---------------------------------------------------------------- 作用域
+
+
+def global_dir() -> Path:
+    """用户级作用域根目录。"""
+    raw = str(CONFIG.get("global_dir") or DEFAULT_GLOBAL_DIR)
+    return Path(raw).expanduser()
+
+
+def scope_root(scope: str) -> Path:
+    """作用域根目录；其下再分 ``rules/`` 与 ``skills/``。"""
+    if scope == "builtin":
+        return BUILTIN_DIR
+    if scope == "global":
+        return global_dir()
+    if scope == "workspace":
+        return workspace_path() / WORKSPACE_CONFIG_DIR
+    raise ValueError(f"unknown scope: {scope}")
+
+
+def rule_scopes() -> list[tuple[str, Path]]:
+    """各作用域的规则目录，从低到高。"""
+    return [(scope, scope_root(scope) / "rules") for scope in SCOPE_ORDER]
+
+
+def skill_scopes() -> list[tuple[str, Path]]:
+    """各作用域的技能目录，从低到高。"""
+    return [(scope, scope_root(scope) / "skills") for scope in SCOPE_ORDER]
+
+
+def scope_path_label(scope: str, kind: str = "rules") -> str:
+    """展示用的短路径：项目内显示相对路径，家目录缩成 ``~``。"""
+    directory = scope_root(scope) / kind
+    try:
+        return directory.relative_to(ROOT).as_posix()
+    except ValueError:
+        pass
+    try:
+        return "~/" + directory.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return str(directory)
+
+
+def skill_dirs(directory: Path) -> dict[str, Path]:
+    """目录下每个技能：名称 -> 技能目录（``SKILL.md`` 的父目录）。"""
+    found: dict[str, Path] = {}
+    if not directory.is_dir():
+        return found
+    for path in sorted(directory.rglob("SKILL.md")):
+        found[path.parent.name] = path.parent
+    return found
+
+
+def skill_entries() -> list[tuple[str, str, Path]]:
+    """全部技能（含被覆盖的），按作用域从低到高。"""
+    return [
+        (scope, name, path)
+        for scope, directory in skill_scopes()
+        for name, path in skill_dirs(directory).items()
+    ]
+
+
+def effective_skills() -> list[tuple[str, str, Path]]:
+    """生效技能：同名只保留最内层，结果按作用域从低到高。"""
+    chosen: dict[str, tuple[str, str, Path]] = {}
+    for scope, name, path in reversed(skill_entries()):
+        chosen.setdefault(name, (scope, name, path))
+    return list(reversed(list(chosen.values())))
+
+
+def shadowed_skills() -> dict[str, list[str]]:
+    """被内层同名技能覆盖的条目：名称 -> 被覆盖掉的作用域列表。"""
+    grouped: dict[str, list[str]] = {}
+    for scope, name, _path in skill_entries():
+        grouped.setdefault(name, []).append(scope)
+    return {
+        name: scopes[:-1] for name, scopes in grouped.items() if len(scopes) > 1
+    }
+
+
+def hidden_skills(scope: str) -> set[str]:
+    """该作用域里应隐藏的技能名：内层已经有同名的。"""
+    inner = SCOPE_ORDER[SCOPE_ORDER.index(scope) + 1:]
+    names: set[str] = set()
+    for inner_scope, directory in skill_scopes():
+        if inner_scope in inner:
+            names |= set(skill_dirs(directory))
+    return names
+
+
+# ---------------------------------------------------------------- 可见性
+
+
+def split_key(key: str) -> tuple[str, str]:
+    """把 ``scope:name`` 拆成两段；没有作用域前缀时 scope 为空串。"""
+    scope, sep, name = str(key).partition(":")
+    return (scope, name) if sep else ("", str(key))
+
+
+def is_excluded(kind: str, scope: str, name: str) -> bool:
+    """条目是否被手动排除。内置作用域永远不排除。"""
+    if scope == "builtin":
+        return False
+    keys = set(CONFIG.get(f"excluded_{kind}", []) or [])
+    # 兼容旧配置：裸文件名对所有作用域生效
+    return f"{scope}:{name}" in keys or name in keys
+
+
+def toggle_key(scope: str, name: str) -> str:
+    """可见性开关使用的键；没有作用域时退回裸名字。"""
+    return f"{scope}:{name}" if scope else name
+
+
+# ---------------------------------------------------------------- 规则
+
+
+def rule_entries() -> list[tuple[str, Path]]:
+    """启用中的规则文件，按注入顺序（builtin → global → workspace）。"""
+    entries: list[tuple[str, Path]] = []
+    for scope, directory in rule_scopes():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.md")):
+            if is_excluded("rules", scope, path.name):
+                continue
+            entries.append((scope, path))
+    return entries
+
+
+def extra_rule_files() -> list[tuple[str, Path]]:
+    """工作区根目录下的附加规则（默认 ``AGENTS.md``）。"""
+    workspace = workspace_path()
+    entries: list[tuple[str, Path]] = []
+    for name in CONFIG.get("extra_rules", []) or []:
+        path = workspace / name
+        if path.is_file():
+            entries.append(("workspace", path))
+    return entries
+
+
+def load_rules() -> str:
+    """把所有作用域的规则拼成带来源标记的文本。"""
+    parts: list[str] = []
+    for scope, path in rule_entries() + extra_rule_files():
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if text:
+            parts.append(
+                f'<rule scope="{scope}" file="{path.name}">\n{text}\n</rule>'
+            )
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- 只读保护
+
+
 def locked_skill_dirs() -> list[Path]:
     """内置只读技能的目录（读/写守卫用）。"""
-    return [project_path("skills_dir") / name for name in LOCKED_SKILLS]
+    root = BUILTIN_DIR / "skills"
+    return [root / name for name in LOCKED_SKILLS if (root / name).is_dir()]
 
 
 def lock_skill_files() -> None:
@@ -77,8 +259,6 @@ def lock_skill_files() -> None:
     Windows 上是只读属性，类 Unix 上是去掉写权限位；已锁定时不重复设置。
     """
     for folder in locked_skill_dirs():
-        if not folder.is_dir():
-            continue
         for path in folder.rglob("*"):
             if not path.is_file():
                 continue
@@ -86,20 +266,3 @@ def lock_skill_files() -> None:
                 os.chmod(path, stat.S_IREAD)
             except OSError:  # 只读标记失败不阻止启动（部分文件系统不支持）
                 pass
-
-
-def load_rules() -> str:
-    """读取规则：rules/*.md（排除已关闭的）+ 当前目录 AGENTS.md。"""
-    parts: list[str] = []
-    excluded = set(CONFIG.get("excluded_rules", []))
-    rules_dir = project_path("rules_dir")
-    if rules_dir.is_dir():
-        for path in sorted(rules_dir.glob("*.md")):
-            if path.name in excluded:
-                continue
-            parts.append(path.read_text(encoding="utf-8").strip())
-    for name in CONFIG["extra_rules"]:
-        path = Path.cwd() / name
-        if path.is_file():
-            parts.append(path.read_text(encoding="utf-8").strip())
-    return "\n\n".join(part for part in parts if part)
