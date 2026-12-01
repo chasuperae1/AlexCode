@@ -1,6 +1,6 @@
 """Alex 的五套主题：Crimson（默认）、Dark、Light、Mono、Ember。
 
-Crimson 取深红 #D31145 与炭灰 #333D47 作为强调色；Dark 为黑底荧光绿；
+Crimson 取深红 #D31145 与炭灰 #333D47 作为强调色；Dark 为黑底蓝调；
 Mono 为微黄暖纸护眼配色；Ember 取暖橙 #D97757、米白 #F0EEE6 与暖炭灰。
 """
 
@@ -38,26 +38,26 @@ THEMES: dict[str, ThemeSpec] = {
     ),
     "dark": ThemeSpec(
         name="dark",
-        primary="#44d62c",
-        secondary="#80907f",
-        accent="#44d62c",
-        success="#6fe45b",
+        primary="#4c9aff",
+        secondary="#7e8da3",
+        accent="#6fb6ff",
+        success="#57d9a3",
         warning="#e0b84c",
         error="#ff6b6b",
-        foreground="#e4eee2",
-        background="#040705",
-        surface="#0a100c",
-        panel="#101912",
+        foreground="#e3e9f3",
+        background="#04060a",
+        surface="#0a0f16",
+        panel="#0f1621",
         variables={
-            "markdown-code-bg": "#0a140c",
-            "markdown-code-fg": "#6bff55",
-            "markdown-code-key": "#44d62c",
-            "markdown-code-string": "#a6ff8f",
+            "markdown-code-bg": "#0a1220",
+            "markdown-code-fg": "#8ecbff",
+            "markdown-code-key": "#4c9aff",
+            "markdown-code-string": "#8fdcc8",
             "markdown-code-number": "#e0b84c",
-            "markdown-code-comment": "#7a8d77",
-            "markdown-code-punct": "#80907f",
+            "markdown-code-comment": "#71809a",
+            "markdown-code-punct": "#7e8da3",
             "markdown-code-error": "#ff6b6b",
-            "markdown-table-border": "#274c2d",
+            "markdown-table-border": "#22344f",
         },
     ),
     "light": ThemeSpec(

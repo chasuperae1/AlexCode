@@ -14,6 +14,11 @@ from alex.settings.widgets import ModeSwitch, StatusDot, ThemeSwitch
 class SectionsMixin:
     """分类内容：技能/规则/工具开关、徽标刷新、详情与文档弹层。"""
 
+    def _ok_color(self) -> str:
+        """状态圆点跟随主题的成功色，避免写死 green 与主题配色打架。"""
+        theme = getattr(self.app, "current_theme", None)
+        return str(getattr(theme, "success", None) or "green")
+
     def _update_badges(self, section_id: str) -> None:
         primary = self.query_one("#settings-badge-primary", Static)
         secondary = self.query_one("#settings-badge-secondary", Static)
@@ -22,7 +27,7 @@ class SectionsMixin:
             enabled = sum(1 for _name, _desc, on in self._skills if on)
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (f"{len(self._skills)} skills loaded", "dim"),
                 )
             )
@@ -32,7 +37,7 @@ class SectionsMixin:
             enabled = sum(1 for _name, _desc, on in self._rules if on)
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (
                         f"{len(self._rules)} rule"
                         f"{'s' if len(self._rules) != 1 else ''} loaded",
@@ -51,7 +56,7 @@ class SectionsMixin:
             sources += 1 if int(daily.get("days") or 0) else 0
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (f"{sources} sources", "dim"),
                 )
             )
@@ -62,7 +67,7 @@ class SectionsMixin:
             enabled = sum(1 for _s, _n, _d, on in self._mcp_tools if on)
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (
                         f"{connected} server{'s' if connected != 1 else ''} connected",
                         "dim",
@@ -74,7 +79,7 @@ class SectionsMixin:
         elif section_id == "tokens":
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (
                         "Snapshot"
                         if self._tokens.get("available")
@@ -89,7 +94,7 @@ class SectionsMixin:
             mode = "Concise" if self._display_mode == "concise" else "Developer"
             primary.update(
                 Text.assemble(
-                    ("● ", "green"),
+                    ("● ", self._ok_color()),
                     (mode, "dim"),
                 )
             )
@@ -250,7 +255,7 @@ class SectionsMixin:
             details.get(toggle_key(scope, name)) or details.get(name) or ""
         ).strip() or "_No content._"
         status = Text.assemble(
-            ("● ", "green" if enabled else "dim"),
+            ("● ", self._ok_color() if enabled else "dim"),
             ("Enabled" if enabled else "Excluded", "dim"),
         )
         self._detail_open = (prefix, index)

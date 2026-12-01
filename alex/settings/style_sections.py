@@ -290,7 +290,7 @@ SETTINGS_SECTIONS_CSS = """
         background: $background;
     }
     SettingsScreen .settings-dot.-on {
-        color: green;
+        color: $success;
     }
     SettingsScreen .settings-dot:focus {
         background: $primary 30%;
