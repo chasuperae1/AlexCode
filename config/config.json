@@ -78,7 +78,7 @@
     "\\bgit\\s+clean\\b.*?\\s-\\w*f",
     "(?<![0-9&])>>?(?!&)"
   ],
-  "memory_dir": "data/Memory",
+  "memory_dir": "Memory",
   "snapshot_dir": "data/snapshots",
   "snapshot_exclude": [
     ".git/**",

@@ -12,7 +12,13 @@ import agentscope
 from agentscope.message import UserMsg
 
 from alex.core.agent import build_agent, build_mcps, build_model, save_state
-from alex.config import CONFIG, ROOT, project_path, save_config, workspace_path
+from alex.config import (
+    CONFIG,
+    memory_root,
+    project_path,
+    save_config,
+    workspace_path,
+)
 from alex.memory import clear_memory, find_memory_middleware
 from alex.core.permissions import (
     MODE_NAMES,
@@ -171,7 +177,7 @@ async def _cmd_init(runtime: _Runtime, arg: str) -> bool:
     if middleware is not None:
         await middleware.clear()
     else:
-        await asyncio.to_thread(clear_memory, str(ROOT), CONFIG["memory_dir"])
+        await asyncio.to_thread(clear_memory, memory_root())
     print("Memory cleared.\n")
     return False
 

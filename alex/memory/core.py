@@ -22,7 +22,7 @@ class CoreMixin:
 
     def __init__(
         self,
-        workdir: str,
+        root: str,
         memory_dir: str = "Memory",
         *,
         consolidation_minutes: int = 30,
@@ -33,9 +33,9 @@ class CoreMixin:
             Callable[[str, int | None, int | None], Awaitable[None]] | None
         ) = None,
     ) -> None:
-        self._workdir = str(workdir)
+        self._root = str(root)
         self._memory_dir = memory_dir
-        self._dir = Path(workdir) / memory_dir
+        self._dir = Path(root) / memory_dir
         self._daily_dir = self._dir / "memory"
         self._memory_file = self._dir / "MEMORY.md"
         self._lessons_file = self._dir / "LESSONS.md"
@@ -218,4 +218,4 @@ class CoreMixin:
         self._consolidation_task = None
         self._reflection_task = None
         self._flushed_ids = None
-        await asyncio.to_thread(clear_memory, self._workdir, self._memory_dir)
+        await asyncio.to_thread(clear_memory, self._dir)

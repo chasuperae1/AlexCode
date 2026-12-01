@@ -46,6 +46,7 @@ from alex.config import (
     is_excluded,
     iteration_limit,
     load_rules,
+    memory_root,
     project_path,
     skill_dirs,
     skill_scopes,
@@ -359,6 +360,7 @@ async def build_agent(
     # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
     await toolkit.add_tool(AskUser(ask=ask))
     workspace = workspace_path(create=True)
+    memory = memory_root()
 
     system_prompt = (
         "你是 Alex，运行在用户电脑上的智能助手。\n"
@@ -372,10 +374,9 @@ async def build_agent(
         "写成 [文件名](绝对路径)，界面会把这一行换成文件卡；不要把同一路径再用纯文本重复一遍。"
         "只给最终交付物，不要给中间产物、日志或源码加这种链接。\n"
         "长期偏好和规则写在 rules/ 目录，不要写进记忆文件。\n"
-        f"日常任务流水自动记录在 {CONFIG['memory_dir']}/memory/YYYY-MM-DD.md，"
-        f"合并后的长期任务记忆是 {CONFIG['memory_dir']}/MEMORY.md。\n"
-        f"压缩时沉淀的长期经验在 {CONFIG['memory_dir']}/LESSONS.md，"
-        "回答相关问题时先读它。\n"
+        f"记忆按工作区隔离，目录是 {memory}：日常任务流水在 memory/YYYY-MM-DD.md，"
+        "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
+        "记忆文件由中间件自动维护，不要直接改写；回答相关问题时先读它们。\n"
         "当用户提到最近做过的事时，先读 MEMORY.md，再按需读最近的日期文件。\n"
     )
     rules = load_rules()
@@ -387,8 +388,8 @@ async def build_agent(
     if CONFIG.get("memory_dir"):
         middlewares.append(
             DailyMemoryMiddleware(
-                workdir=str(ROOT),
-                memory_dir=CONFIG["memory_dir"],
+                root=str(memory.parent),
+                memory_dir=memory.name,
                 consolidation_minutes=CONFIG.get(
                     "memory_consolidation_minutes", 30
                 ),

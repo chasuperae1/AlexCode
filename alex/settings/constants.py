@@ -9,7 +9,8 @@ SECTION_META = {
     ),
     "memory": (
         "Memory",
-        "Long-term memory, distilled lessons and daily logs. Click an entry to read it.",
+        "Per-workspace long-term memory, distilled lessons and daily logs. "
+        "Click an entry to read it.",
     ),
     "skills": (
         "Skills",

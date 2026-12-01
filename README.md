@@ -101,7 +101,7 @@ Secrets live only in `.env` (already git-ignored). `config/config.json` stores j
 | `permission_mode` | `accept` / `bypass` / `explore` |
 | `notify.*` | Desktop chime switches; see _Notification sound_ below |
 | `dangerous_commands` | Regex table for dangerous commands; a match forces a confirmation (except in `bypass`) |
-| `memory_dir` / `snapshot_dir` | Where memory and snapshots live |
+| `memory_dir` / `snapshot_dir` | Memory directory name inside `<workdir>/.alex/`, and where snapshots live |
 | `memory_consolidation_minutes` | Background merge interval (30 minutes by default) |
 | `skills_dir` / `rules_dir` / `mcp_config` | Extension points |
 
@@ -157,7 +157,7 @@ that file is git-ignored, so absolute paths and tokens stay out of commits:
 ## Why it gets smarter
 
 ```
-one turn ──► data/Memory/memory/YYYY-MM-DD.md    per-turn log
+one turn ──► <workdir>/.alex/Memory/memory/YYYY-MM-DD.md    per-turn log
                   │
                   ├─ periodic merge ──► MEMORY.md        factual long-term memory
                   │
@@ -176,7 +176,10 @@ next system prompt ◄───────────────────�
 - **Act** — `MEMORY.md` and `LESSONS.md` both go into the next system prompt, so behaviour
   is calibrated by actual usage.
 
-`/init memory` clears long-term memory and starts over.
+Memory is per workspace: everything lives under `<workdir>/.alex/Memory`, so `/cd` gives the
+new workspace its own `MEMORY.md`, `LESSONS.md` and daily logs instead of sharing one pile.
+
+`/init memory` clears the current workspace's long-term memory and starts over.
 
 ## Slash commands
 

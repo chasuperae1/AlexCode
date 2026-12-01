@@ -103,6 +103,8 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 - 可见性开关用 `scope:name` 复合键存在 `config.json` 的 `excluded_rules` / `excluded_skills`，
   所以关掉 `global:pdf` 不会连带关掉 `workspace:pdf`；builtin 条目拒绝关闭。
 
+记忆不参与作用域合并：只有当前工作区一份，放在 `<workdir>/.alex/Memory`。
+
 ## 6. 主题
 
 内置五套：Crimson（默认）、Dark、Light、Mono（白底黑线）、Ember（暖橙）。
@@ -111,8 +113,9 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 
 ## 7. 记忆、队列与回溯
 
-- **记忆**：每轮任务流水写入 `data/Memory/memory/YYYY-MM-DD.md`，后台定期合并到
-  `MEMORY.md`；上下文压缩时沉淀的长期经验写入 `LESSONS.md`。回答“最近做过什么”先读 `MEMORY.md`。
+- **记忆**：只跟当前工作区走，目录是 `<workdir>/.alex/Memory`。每轮任务流水写入
+  `memory/YYYY-MM-DD.md`，后台定期合并到 `MEMORY.md`；上下文压缩时沉淀的长期经验写入
+  `LESSONS.md`。回答“最近做过什么”先读 `MEMORY.md`；换工作区就是另一套记忆。
 - **队列**：`/queue 任务A; 任务B; 任务C` 串行执行，规划完成后等用户确认开始；
   顶部任务栏显示进度，中断后已完成的任务不会叠加到下一轮。规划按"可独立验收的单元"
   拆：一个 test case / 一个文件 / 一个 endpoint 算一个单元，大致一单元一个任务

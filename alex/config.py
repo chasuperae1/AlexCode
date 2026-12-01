@@ -8,6 +8,8 @@
 
 合并语义：规则**叠加**（同名也全部注入，后者优先级更高），技能**同名覆盖**
 （只保留最内层，避免向 Toolkit 注册两个同名工具）。
+
+记忆不参与作用域合并：只按当前工作区存放一份，换工作区就换一套记忆。
 """
 
 from __future__ import annotations
@@ -107,6 +109,20 @@ def scope_root(scope: str) -> Path:
     if scope == "workspace":
         return workspace_path() / WORKSPACE_CONFIG_DIR
     raise ValueError(f"unknown scope: {scope}")
+
+
+MEMORY_DIRNAME = "Memory"
+
+
+def memory_root() -> Path:
+    """当前工作区的记忆目录：``<workdir>/.alex/Memory``。
+
+    ``memory_dir`` 只作为目录名覆盖；旧值（如 ``data/Memory``）里的路径部分
+    会被忽略，避免把安装目录写进工作区。
+    """
+    raw = str(CONFIG.get("memory_dir") or MEMORY_DIRNAME)
+    name = Path(raw).name
+    return scope_root("workspace") / (name or MEMORY_DIRNAME)
 
 
 def rule_scopes() -> list[tuple[str, Path]]:

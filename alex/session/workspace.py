@@ -12,7 +12,7 @@ from typing import Any
 from alex.config import (
     CONFIG,
     LOCKED_SKILLS,
-    ROOT,
+    memory_root,
     project_path,
     reload_config,
     save_config,
@@ -129,7 +129,7 @@ class WorkspaceMixin:
             if middleware is not None:
                 await middleware.clear()
             else:
-                await asyncio.to_thread(clear_memory, str(ROOT), CONFIG["memory_dir"])
+                await asyncio.to_thread(clear_memory, memory_root())
         except Exception as exc:
             raise SessionError("internal", f"Clear memory failed: {exc}") from exc
 

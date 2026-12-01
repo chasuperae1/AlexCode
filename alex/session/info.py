@@ -12,6 +12,7 @@ from typing import Any
 from alex.config import (
     extra_rule_files,
     is_excluded,
+    memory_root,
     project_path,
     rule_entries,
     rule_scopes,
@@ -262,7 +263,7 @@ class InfoMixin:
 
     def _memory_page(self) -> dict[str, Any]:
         """设置页 Memory 分类的结构化数据：统计卡、长期记忆条目、每日日志。"""
-        memory_dir = project_path("memory_dir")
+        memory_dir = memory_root()
         entries: list[dict[str, Any]] = []
 
         memory_file = memory_dir / "MEMORY.md"

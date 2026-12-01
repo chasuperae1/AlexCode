@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 _CONSOLIDATION_LOCK = asyncio.Lock()
 
 
-def clear_memory(workdir: str, memory_dir: str = "Memory") -> None:
+def clear_memory(root: str | Path) -> None:
     """删除记忆目录下的所有内容，只保留一个空的 MEMORY.md。"""
-    root = Path(workdir) / memory_dir
+    root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     for child in root.iterdir():
         if child.is_dir():

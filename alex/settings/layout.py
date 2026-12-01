@@ -97,6 +97,12 @@ class SettingsLayoutMixin:
                 )
 
     def _compose_memory(self) -> ComposeResult:
+        yield Static(
+            f"PATH  {self._memory.get('path') or '—'}",
+            id="settings-memory-path",
+            classes="settings-memory-path",
+            markup=False,
+        )
         with Horizontal(id="settings-memory-stats"):
             yield from self._memory_stats()
         yield from self._compose_memory_entries()

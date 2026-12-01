@@ -18,6 +18,11 @@ SETTINGS_SECTIONS_CSS = """
         height: auto;
         color: $text-muted;
     }
+    SettingsScreen .settings-memory-path {
+        height: auto;
+        padding: 0 1 1 1;
+        color: $text-muted;
+    }
     SettingsScreen .settings-memory-count {
         dock: right;
         width: auto;
