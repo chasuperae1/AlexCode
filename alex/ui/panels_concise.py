@@ -42,9 +42,6 @@ class ConciseSummary(Vertical):
         background: transparent;
         border: round $primary 22%;
     }
-    ConciseSummary.-fail {
-        border: round $error 45%;
-    }
     ConciseSummary .concise-head {
         height: 1;
         width: 1fr;
@@ -427,10 +424,6 @@ class ConciseSummary(Vertical):
             if self._activity:
                 bits.append(self._activity)
             meta = "· " + " · ".join(bits)
-        elif self._state == "failed":
-            meta = "· failed"
-            if source_meta:
-                meta = f"· {source_meta} · failed"
         else:
             bits = []
             if source_meta:
@@ -438,7 +431,8 @@ class ConciseSummary(Vertical):
             bits.append(format_duration(elapsed))
             meta = "· " + " · ".join(bits)
         self._meta.update(meta)
-        # 右侧状态只在运行中显示；结束时由标题和展开行表达结果
+        # 右侧 running 指示只在运行中显示；结束后不再标注成功/失败，
+        # 整张卡统一用主题色，避免红绿状态色喧宾夺主。
         running = self._state == "running"
         self._state_label.display = running
         if running:
@@ -452,7 +446,6 @@ class ConciseSummary(Vertical):
             self._body.update(body)
         marker = ("▸ " if self._collapsed else "▾ ") if has_body else ""
         self._title.update(Text(f"{marker}{title}", style=f"bold {theme.primary}"))
-        self.set_class(self._state == "failed", "-fail")
         self.set_class(self._state == "running", "-running")
 
     def _body_text(self) -> Text:
@@ -499,8 +492,8 @@ class ConciseSummary(Vertical):
             rows.append(diff_row)
         for error in self._errors[-3:]:
             row = Text()
-            row.append("✗ ", style=f"bold {theme.error}")
-            row.append(error, style=theme.error)
+            row.append("✗ ", style=f"bold {theme.secondary}")
+            row.append(error, style=theme.foreground)
             rows.append(row)
         if not rows:
             return Text("")
@@ -522,7 +515,7 @@ class ConciseSummary(Vertical):
         states = {str(call.get("state") or "") for call in self._shells}
         if "denied" in states:
             detail = f"{label} · Denied by user"
-            return self._row("Shell", detail, mark="✗", tone=theme.error)
+            return self._row("Shell", detail, mark="✗", tone=theme.secondary)
         if "pending" in states:
             return self._row(
                 "Shell",
@@ -558,7 +551,7 @@ class ConciseSummary(Vertical):
             "Shell",
             detail,
             mark="✓" if ok else "✗",
-            tone=theme.success if ok else theme.error,
+            tone=theme.secondary,
         )
 
     def _diff_row(self) -> Text | None:
