@@ -57,8 +57,6 @@ TYPE_SPECS: dict[str, tuple[str, str, str, str]] = {
 BLOCKED_DIRS = {
     ROOT / "alex",
     ROOT / "data",
-    ROOT / "skills",
-    ROOT / "rules",
     ROOT / "tests",
     ROOT / ".sessions",
     ROOT / ".git",

@@ -48,9 +48,6 @@ config/mcp_servers.json
 # MCP config stay local. Global (~/.alex) and workspace (<workdir>/.alex)
 # scopes are user data and never tracked.
 # ---------------------------------------------------------------
-rules/user_profile.md
-rules/*.md
-skills/*
 .alex/
 !alex/builtin/
 !alex/builtin/**
@@ -87,4 +84,3 @@ assets/sounds/*
 
 .gitignore
 .workbuddy-ai/memory/2026-12-01.md
-.gitignore
