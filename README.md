@@ -99,7 +99,7 @@ Secrets live only in `.env` (already git-ignored). `config/config.json` stores j
 | `model.context_size` / `context_trigger_ratio` | Context window and compaction threshold (0.8 by default) |
 | `workdir` | Workspace; relative paths resolve against the project root, defaults to `agent_workspace` |
 | `permission_mode` | `accept` / `bypass` / `explore` |
-| `notify.*` | Desktop chime switches and tone choice; see _Notification sound_ below |
+| `notify.*` | Desktop chime switches; see _Notification sound_ below |
 | `dangerous_commands` | Regex table for dangerous commands; a match forces a confirmation (except in `bypass`) |
 | `memory_dir` / `snapshot_dir` | Where memory and snapshots live |
 | `memory_consolidation_minutes` | Background merge interval (30 minutes by default) |
@@ -111,8 +111,9 @@ under `alex/` requires a restart.
 ### Notification sound
 
 The TUI plays a short WAV when it needs you back: a reply finishes, a permission card
-appears, or a question is waiting for an answer. It defaults to
-`assets/sounds/06_chord_soft.wav`; any PCM WAV works.
+appears, or a question is waiting for an answer. The repo ships a single default tone,
+`assets/sounds/06_chord_soft.wav`; to use your own, drop any PCM WAV into `assets/sounds/`
+and point `notify.sound` at it.
 
 | Field | Default | Purpose |
 |---|---|---|
@@ -124,8 +125,8 @@ appears, or a question is waiting for an answer. It defaults to
 
 Playback uses the Windows `winsound` API on a background thread: nothing extra to install and
 the UI never blocks. A chime is skipped while a `/queue` still has tasks to run, when you
-stopped the reply yourself, and on non-Windows platforms. `assets/sounds/` also holds the
-other candidate tones — point `notify.sound` at any of them.
+stopped the reply yourself, and on non-Windows platforms. If the configured file is missing,
+the chime is skipped without any error — check the path first when a fresh clone is silent.
 
 The **Reply chime** switch on the Preference tab is the same as `notify.enabled`: flipping it
 writes the field back to `config/config.json` immediately, so the next reply in the running
@@ -139,10 +140,10 @@ that file is git-ignored, so absolute paths and tokens stay out of commits:
 ```json
 {
   "mcpServers": {
-    "filesystem": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "<absolute workspace path>"]
+    "remote-tools": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer xxx"}
     }
   }
 }
@@ -250,7 +251,7 @@ python -m alex.tui
 - The TUI targets Windows terminals first; Linux/macOS share the same code, but key bindings
   and clipboard behaviour may differ slightly.
 - Only one instance may run per machine (a lock file enforces this); a second launch exits.
-- The `filesystem` / `playwright` MCP examples need Node.js installed locally.
+- The `playwright` MCP example needs Node.js installed locally.
 - No pip package yet — run from source with `requirements.txt`.
 
 ## License

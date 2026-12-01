@@ -119,23 +119,8 @@ class QueueMixin:
                 previous_iters = None
         else:
             previous_iters = None
-        # TaskCreate 平时不在工具集里（避免随手建清单），只在规划这一轮
-        # 临时挂上，规划完立刻撤掉；后续执行只用到已有的任务。
-        toolkit = getattr(self.agent, "toolkit", None)
-        added_create = False
-        if toolkit is not None:
-            from alex.core.tools import PlanTaskCreate
-
-            try:
-                existing = await toolkit.get_tool("TaskCreate")
-            except Exception:
-                existing = None
-            if existing is None:
-                try:
-                    await toolkit.add_tool(PlanTaskCreate())
-                    added_create = True
-                except Exception:  # 工具集实现不同：宁可没有也不报错
-                    added_create = False
+        # 任务工具已常驻工具集，这里不再临时挂载/卸载，避免中途改 tools
+        # 让整段前缀缓存失效；规划与执行共用同一套 schema。
         try:
             await self._start_turn(plan_prompt(text), f"/queue {text}")
         except asyncio.CancelledError:
@@ -144,11 +129,6 @@ class QueueMixin:
         finally:
             if previous_iters is not None:
                 react.max_iters = previous_iters
-            if added_create:
-                try:
-                    await toolkit.remove_tool("TaskCreate")
-                except Exception:
-                    pass
         if self._queue_stop:
             return None
         new_tasks = [

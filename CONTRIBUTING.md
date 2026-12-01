@@ -6,7 +6,7 @@ quickly, but the conventions below are stable.
 ## Before you start
 
 - Python 3.10+ (3.11–3.13 recommended).
-- Node.js is only needed for the `filesystem` / `playwright` MCP servers; the core runs without it.
+- Node.js is only needed for the `playwright` MCP server; the core runs without it.
 - Never commit real credentials. `.env` is ignored, and so is `config/mcp_servers.json`.
 
 ```powershell

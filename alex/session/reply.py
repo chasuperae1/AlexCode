@@ -60,6 +60,8 @@ class _ReplyRun:
     mutated: bool = False
     # 本轮开始前后台统计到的用量：压缩发生后用它当“压缩前”的值
     tokens_before: int = 0
+    # AgentScope 为这次 reply 生成的 id：界面拿它做幂等，重放同一事件不会挂两遍
+    reply_id: str = ""
 
 
 class ReplyMixin:
@@ -156,6 +158,8 @@ class ReplyMixin:
             history_start=history_start,
             exchange_id=exchange_id,
             started=time.monotonic(),
+            # 兜底 id：即使上层没有发 ReplyEndEvent，reply_end 也能被界面幂等去重
+            reply_id=f"{exchange_id}:{time.monotonic_ns()}",
             summary_before=getattr(self.agent.state, "summary", None),
             context_start=len(self.agent.state.context),
             store=self._snapshots,
@@ -348,6 +352,7 @@ class ReplyMixin:
                 "cache_tokens": stats.cache_input_tokens,
                 "compacted": stats.compacted,
                 **({"record": records} if records else {}),
+                **({"reply_id": run.reply_id} if run.reply_id else {}),
             },
         )
         self._refresh_tasks()
@@ -705,6 +710,9 @@ class ReplyMixin:
         self._set_activity("Reached max iterations")
 
     def _on_reply_end(self, event: Any, run: _ReplyRun) -> None:
+        reply_id = str(getattr(event, "reply_id", "") or "")
+        if reply_id:
+            run.reply_id = reply_id
         reason = getattr(event.finished_reason, "value", event.finished_reason)
         if reason == "interrupted":
             run.interrupted = True

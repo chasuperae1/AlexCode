@@ -31,8 +31,6 @@ from agentscope.tool import (
     Bash,
     Edit,
     Glob,
-    Grep,
-    PowerShell,
     Read,
     Toolkit,
     ToolBase,
@@ -54,7 +52,7 @@ from alex.core.permissions import (
     resolve_permission_mode,
 )
 from alex.core.tool_chunks import error_chunk
-from alex.core.tools import Cmd, WebSearch
+from alex.core.tools import Cmd, CompactGrep, WebSearch
 
 # 当前正在执行的子代理：权限确认据此把请求归属到具体子代理。
 # 每个子代理调用都在独立 task 里执行，ContextVar 天然按调用隔离。
@@ -131,7 +129,6 @@ SUBAGENT_TOOLS = (
     "Grep",
     "WebSearch",
     "Shell",
-    "PowerShell",
 )
 
 
@@ -146,15 +143,13 @@ def _make_tool(name: str, backend, workspace: str) -> ToolBase | None:
     if name == "Glob":
         return Glob(backend=backend)
     if name == "Grep":
-        return Grep(backend=backend)
+        return CompactGrep(backend=backend)
     if name == "WebSearch":
         return WebSearch()
     if name == "Shell":
         if os.name == "nt":
             return Cmd(cwd=workspace, backend=backend)
         return Bash(cwd=workspace, backend=backend)
-    if name == "PowerShell" and os.name == "nt":
-        return PowerShell(cwd=workspace, backend=backend)
     return None
 
 

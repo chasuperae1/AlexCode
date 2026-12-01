@@ -73,6 +73,10 @@ class EventRouterMixin:
         ``record`` 可以是单条 ``[kind, payload]``，也可以是一组（reply_end 同时
         写正文和 stats）。
         """
+        # 重连补差、旧连接的排队回调或 daemon 重发，都可能让同一条
+        # reply_end 再次进来；它在协议里带着 AgentScope 的 reply_id，先做幂等。
+        if kind == "reply_end" and self._duplicate_reply_end(data):
+            return
         record = data.get("record")
         if record:
             if isinstance(record[0], (list, tuple)):
@@ -83,6 +87,23 @@ class EventRouterMixin:
         handler = self._EVENT_HANDLERS.get(kind)
         if handler is not None:
             getattr(self, handler)(data)
+
+    def _duplicate_reply_end(self, data: dict) -> bool:
+        """同一条 reply_end 只处理一次；没有 reply_id 的旧事件保持原行为。"""
+        reply_id = str(data.get("reply_id") or "")
+        if not reply_id:
+            return False
+        seen = getattr(self, "_seen_reply_ids", None)
+        if seen is None:
+            seen = {}
+            self._seen_reply_ids = seen
+        if reply_id in seen:
+            return True
+        seen[reply_id] = True
+        # 只做短期幂等，别让长时间运行的窗口无限累积
+        if len(seen) > 256:
+            seen.pop(next(iter(seen)))
+        return False
 
     # ---------------------------------------------------------------- 快照 / 外壳
     def _on_snapshot(self, data: dict) -> None:

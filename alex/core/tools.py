@@ -12,7 +12,15 @@ from typing import Any, Awaitable, Callable
 
 from agentscope.message import TextBlock
 from agentscope.permission import PermissionBehavior, PermissionDecision
-from agentscope.tool import TaskCreate, ToolBase, ToolChunk
+from agentscope.tool import (
+    Grep,
+    TaskCreate,
+    TaskGet,
+    TaskList,
+    TaskUpdate,
+    ToolBase,
+    ToolChunk,
+)
 from agentscope.tool._response import ToolResultState
 
 from alex.core.permissions import is_dangerous_command, is_locked_skill_path  # noqa: F401
@@ -28,32 +36,64 @@ _WRITE_INTENT = re.compile(
 )
 
 
-# /queue 规划专用：普通对话不带 TaskCreate，避免模型随手建一堆任务却
-# 不执行、不更新。框架自带的描述只要求“3 步以上才建清单”，规划时又容易
-# 把几十个可独立验收的单元压成 7-8 个大任务，这里追加粒度要求。
-_TASK_GRANULARITY = """
+class CompactTaskCreate(TaskCreate):
+    """任务创建工具的精简描述：保留何时建、怎么拆，删掉长示例。"""
 
-## Granularity
+    description: str = """Create one task in the session task list.
 
-Prefer many small tasks over a few broad ones. One task per unit of work, where
-a unit is the smallest thing that can be verified on its own: one test case,
-one file, one function, one fixture, one endpoint, one doc section, one
-scenario to reproduce. Merge units only when they are the same operation on the
-same file and would be checked together, and state which units a task covers
-("parser cases 41-45"). Never merge different files, subsystems or failure
-domains.
+Use for multi-step work (3+ steps), a user-supplied todo list, or plan mode.
+Do not create a task for one trivial action; just do it.
 
-Concrete targets: 100 test cases -> 20-100 tasks; a 12-file refactor -> one task
-per file plus verification; a spec with N bullet requirements -> at least N
-tasks. A plan that covers dozens of checkable units with 7-8 tasks is too
-coarse - split it further. Each task must still be finishable in one reply.
-"""
+- subject: brief imperative title
+- description: concrete outcome and acceptance criteria
+- metadata: optional JSON object
+
+Split at independently verifiable units. Do not merge different files,
+subsystems or failure domains into one task."""
 
 
-class PlanTaskCreate(TaskCreate):
-    """仅供 /queue 规划一轮临时挂载的 TaskCreate：拆细、拆到可独立验收。"""
+class CompactTaskList(TaskList):
+    """任务列表工具的精简描述。"""
 
-    description: str = TaskCreate.description + _TASK_GRANULARITY
+    description: str = """List tasks with id, subject, status, owner and blockedBy.
+
+Use it to see progress, pick the lowest-ID unblocked task, or find work that
+just became unblocked. Use TaskGet for a task's full description."""
+
+
+class CompactTaskGet(TaskGet):
+    """任务详情工具的精简描述。"""
+
+    description: str = """Get one task by id: description, status, blocks and blockedBy.
+
+Read the latest state before starting or updating a task."""
+
+
+class CompactTaskUpdate(TaskUpdate):
+    """任务更新工具的精简描述：行为不变，只压缩每次请求都要付的说明。"""
+
+    description: str = """Update one task. Read it with TaskGet first.
+
+- status: pending | in_progress | completed | deleted
+- subject / description / owner: change those fields
+- add_blocks / add_blocked_by: set dependencies
+- metadata: merge keys; a null value deletes the key
+
+Only mark completed when the work is fully done and verified. If there are
+errors, blockers or unfinished parts, keep it in_progress and explain why.
+Setting deleted permanently removes the task."""
+
+
+class CompactGrep(Grep):
+    """Grep 的精简描述：保留搜索语义，删掉重复的示例和别名说明。"""
+
+    description: str = """Search file contents with ripgrep. Prefer this over shell grep.
+
+- pattern: regular expression; path: file or directory (default cwd)
+- output_mode: content (matching lines), files_with_matches (default), count
+- glob / type: filter files; -A / -B / -C / context: show surrounding lines
+- i: case-insensitive; multiline: let . match newlines
+- head_limit / offset: cap and page the result set"""
 
 
 class Cmd(ToolBase):
@@ -62,10 +102,10 @@ class Cmd(ToolBase):
     name: str = "Cmd"
     description: str = """Executes a Windows cmd.exe command and returns its output.
 
-Use this instead of PowerShell when PowerShell execution policy or
-permissions may block commands. Each call runs in the configured working
-directory; session state does not persist. Encoding is switched to UTF-8
-(chcp 65001) so Chinese output is readable.
+Use this for all Windows shell commands. PowerShell is intentionally not
+available; cmd.exe is the only Windows shell backend. Each call runs in the
+configured working directory; session state does not persist. Encoding is
+switched to UTF-8 (chcp 65001) so Chinese output is readable.
 
 IMPORTANT: Prefer dedicated tools over shell for file work:
  - File search: Glob (NOT dir /s)

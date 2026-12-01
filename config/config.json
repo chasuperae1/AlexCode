@@ -46,7 +46,7 @@
     }
   ],
   "workdir": "agent_workspace",
-  "permission_mode": "accept",
+  "permission_mode": "bypass",
   "dangerous_commands": [
     "\\bformat\\b",
     "\\bdiskpart\\b",

@@ -122,11 +122,6 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 ```json
 {
   "mcpServers": {
-    "filesystem": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "<要授权的目录>"]
-    },
     "remote-tools": {
       "type": "http",
       "url": "https://example.com/mcp",
@@ -171,7 +166,7 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 
 - **联网搜索**：优先内置 `WebSearch`（无需 API Key），需要正文时用 `Cmd` 的 `curl.exe`；
   有反爬或必须执行 JS 时再用浏览器类 MCP。
-- **命令执行**：Windows 优先 `Cmd`（cmd.exe，UTF-8），需要对象管道时用 `PowerShell`；类 Unix 用 `Bash`。
+- **命令执行**：Windows 用 `Cmd`（cmd.exe，UTF-8）；类 Unix 用 `Bash`。Windows 上不再提供 PowerShell。
 - **工作区**：默认 `agent_workspace/`，用 `/cd` 切换；文件操作优先专用工具，不要用 shell 代替。
 
 ## 9. 子代理派发

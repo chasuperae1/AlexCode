@@ -31,13 +31,8 @@ from agentscope.tool import (
     Bash,
     Edit,
     Glob,
-    Grep,
     LocalBackend,
-    PowerShell,
     Read,
-    TaskGet,
-    TaskList,
-    TaskUpdate,
     Toolkit,
     Write,
 )
@@ -60,7 +55,17 @@ from alex.core.permissions import (
 )
 from alex.core.reasoning import request_parameters
 from alex.core.subagents import Subagent
-from alex.core.tools import AskCallback, AskUser, Cmd, WebSearch
+from alex.core.tools import (
+    AskCallback,
+    AskUser,
+    Cmd,
+    CompactGrep,
+    CompactTaskCreate,
+    CompactTaskGet,
+    CompactTaskList,
+    CompactTaskUpdate,
+    WebSearch,
+)
 
 
 class ThinkingSafeDeepSeekModel(DeepSeekChatModel):
@@ -101,20 +106,17 @@ def build_toolkit(backend: LocalBackend, mcps: list[MCPClient]) -> Toolkit:
         Write(backend=backend),
         Edit(backend=backend),
         Glob(backend=backend),
-        Grep(backend=backend),
+        CompactGrep(backend=backend),
+        CompactTaskList(),
+        CompactTaskGet(),
+        CompactTaskCreate(),
+        CompactTaskUpdate(),
         WebSearch(),
-        # Windows 默认 cmd（不依赖 PowerShell 权限），PowerShell 作为补充
+        # Windows 只用 cmd，类 Unix 用 Bash
         Cmd(cwd=workspace, backend=backend)
         if os.name == "nt"
         else Bash(cwd=workspace, backend=backend),
-        PowerShell(cwd=workspace, backend=backend)
-        if os.name == "nt"
-        else None,
-        # 任务清单：只保留查看/更新；建任务仅在 /queue 规划期间临时挂载，
-        # 避免普通对话里模型随手建一堆没人执行、也没人更新的清单。
-        TaskList(),
-        TaskGet(),
-        TaskUpdate(),
+        # 工具集固定：任务工具常驻，避免中途改 tools 破坏前缀缓存。
     ]
     tools = [tool for tool in tools if tool is not None]
 

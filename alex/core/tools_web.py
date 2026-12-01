@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import os
 import re
 import signal
@@ -26,11 +27,46 @@ from alex.core.permissions import is_locked_skill_path
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlexAgent/1.0"
 
+# 单次响应体上限：异常端点不能把内存打满
+_MAX_BODY = 2_000_000
+
+# 输出预算：模型能忍的长度，不是网络能给的长度
+_MAX_TITLE = 60
+_DEFAULT_CHARS = 1200
+_MIN_CHARS = 300
+_MAX_CHARS = 2500
+_MAX_PER_HOST = 2
+_SNIPPET_CAPS = {"links": 0, "brief": 60, "full": 200}
+_TRACKING_PARAMS = frozenset(
+    {
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "utm_id",
+        "utm_name",
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "yclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "spm",
+        "trk",
+        "scm",
+    }
+)
+
 
 def _fetch(url: str, timeout: float) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": _UA})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read().decode("utf-8", errors="replace")
+        return response.read(_MAX_BODY).decode("utf-8", errors="replace")
 
 
 def _subprocess_kwargs() -> dict[str, Any]:
@@ -181,27 +217,28 @@ class WebSearch(ToolBase):
     """无需 API Key 的网页搜索（Bing RSS 结果）。"""
 
     name: str = "WebSearch"
-    description: str = """Searches the web and returns titles, URLs and snippets.
-
-No API key is required. Results come from Bing's RSS endpoint, so they are
-plain links and summaries rather than full page content.
-
-Usage:
-- Use it when you need current information, docs, or links you don't know.
-- Query with concrete keywords; Chinese and English both work.
-- To read a specific result, fetch its URL with Cmd (curl.exe -s URL).
-- Treat snippets as hints; verify important facts by opening the source.
-"""
+    description: str = (
+        "Bing RSS web search. Reply capped at max_chars (default 1200, max 2500) "
+        "so searches can't flood context. mode: links = URLs only; brief "
+        "(default) = title + ~60-char snippet; full = ~200-char snippet. If the "
+        "header reports omitted results, narrow the query. Snippets are hints; "
+        "open the source before quoting."
+    )
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Search keywords."},
-            "count": {
+            "count": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            "mode": {
+                "type": "string",
+                "enum": ["links", "brief", "full"],
+                "default": "brief",
+            },
+            "max_chars": {
                 "type": "integer",
-                "description": "Number of results (1-10).",
-                "default": 8,
-                "minimum": 1,
-                "maximum": 10,
+                "minimum": 300,
+                "maximum": 2500,
+                "default": 1200,
             },
         },
         "required": ["query"],
@@ -221,8 +258,22 @@ Usage:
             message="WebSearch is read-only network access.",
         )
 
-    async def call(self, query: str, count: int = 8) -> ToolChunk:
+    async def call(
+        self,
+        query: str,
+        count: int = 5,
+        mode: str = "brief",
+        max_chars: int = _DEFAULT_CHARS,
+    ) -> ToolChunk:
+        query = " ".join(str(query or "").split())
+        if not query:
+            return ToolChunk(
+                content=[TextBlock(text="WebSearch failed: empty query")],
+                state=ToolResultState.ERROR,
+            )
         count = max(1, min(int(count), 10))
+        mode = mode if mode in _SNIPPET_CAPS else "brief"
+        max_chars = max(_MIN_CHARS, min(int(max_chars), _MAX_CHARS))
         encoded = urllib.parse.quote_plus(query)
         urls = [
             f"https://cn.bing.com/search?format=rss&q={encoded}&count={count}",
@@ -232,11 +283,10 @@ Usage:
         for url in urls:
             try:
                 xml_text = await asyncio.to_thread(_fetch, url, 15.0)
-                items = self._parse(xml_text, count)
+                items = self._select(self._parse(xml_text, count * 2), count)
                 if items:
-                    return ToolChunk(
-                        content=[TextBlock(text=self._format(query, items))],
-                    )
+                    text = self._format(query, items, mode, max_chars)
+                    return ToolChunk(content=[TextBlock(text=text)])
                 last_error = "no results returned"
             except Exception as exc:  # 网络错误、超时、解析失败
                 last_error = str(exc)
@@ -252,29 +302,175 @@ Usage:
             state=ToolResultState.ERROR,
         )
 
-    @staticmethod
-    def _parse(xml_text: str, count: int) -> list[dict[str, str]]:
+    @classmethod
+    def _parse(cls, xml_text: str, limit: int) -> list[dict[str, str]]:
         root = ET.fromstring(xml_text)
         results = []
         for item in root.iter("item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            desc = item.findtext("description") or ""
-            desc = re.sub(r"<[^>]+>", "", desc)
-            desc = re.sub(r"\s+", " ", desc).strip()
+            title = cls._clip(
+                cls._clean_text(item.findtext("title") or ""), _MAX_TITLE
+            )
+            link = cls._clean_url(item.findtext("link") or "")
+            desc = cls._clean_text(item.findtext("description") or "")
             if title and link:
-                results.append(
-                    {"title": title, "link": link, "desc": desc[:200]}
-                )
-            if len(results) >= count:
+                results.append({"title": title, "link": link, "desc": desc})
+            if len(results) >= limit:
                 break
         return results
 
+    @classmethod
+    def _select(
+        cls, items: list[dict[str, str]], count: int
+    ) -> list[dict[str, str]]:
+        """同 URL 去重、同域最多 2 条：省预算，同时让来源更分散。"""
+        seen: set[str] = set()
+        per_host: dict[str, int] = {}
+        picked: list[dict[str, str]] = []
+        for item in items:
+            link = item["link"]
+            if link in seen:
+                continue
+            host = urllib.parse.urlsplit(link).netloc
+            if per_host.get(host, 0) >= _MAX_PER_HOST:
+                continue
+            seen.add(link)
+            per_host[host] = per_host.get(host, 0) + 1
+            picked.append(item)
+            if len(picked) >= count:
+                break
+        return picked
+
     @staticmethod
-    def _format(query: str, items: list[dict[str, str]]) -> str:
-        lines = [f"Search: {query} ({len(items)} results)"]
+    def _clean_text(raw: str) -> str:
+        """RSS 的 description 是 HTML 片段：先解实体，再剥标签（标签换空格，避免粘词）。"""
+        text = html.unescape(raw or "")
+        text = re.sub(r"<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _clip(text: str, limit: int) -> str:
+        text = " ".join((text or "").split())
+        if len(text) <= limit:
+            return text
+        return text[: max(0, limit - 1)].rstrip() + "…"
+
+    @classmethod
+    def _clean_url(cls, url: str) -> str:
+        """去掉 tracking 参数与 fragment，统一 www. 前缀——去重和预算都靠它。
+
+        URL 本身不截断：截过的链接打不开，宁可少给一条结果。
+        """
+        url = (url or "").strip()
+        if not url:
+            return ""
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError:
+            return url
+        query = [
+            (key, value)
+            for key, value in urllib.parse.parse_qsl(
+                parts.query, keep_blank_values=True
+            )
+            if key.lower() not in _TRACKING_PARAMS
+        ]
+        host = parts.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = parts.path.rstrip("/") or "/"
+        return urllib.parse.urlunsplit(
+            (
+                parts.scheme or "https",
+                host,
+                path,
+                urllib.parse.urlencode(query),
+                "",
+            )
+        )
+
+    @staticmethod
+    def _render(
+        index: int, item: dict[str, str], snippet: str, mode: str
+    ) -> str:
+        if mode == "links":
+            return f"{index}. {item['title']} — {item['link']}"
+        if snippet:
+            return f"{index}. {item['title']}\n   {item['link']}\n   {snippet}"
+        return f"{index}. {item['title']}\n   {item['link']}"
+
+    @classmethod
+    def _build(
+        cls,
+        items: list[dict[str, str]],
+        cap: int,
+        mode: str,
+        tight: bool,
+    ) -> tuple[list[str], bool]:
+        blocks = []
+        shortened = False
         for index, item in enumerate(items, 1):
-            lines.append(f"{index}. {item['title']}\n   {item['link']}")
-            if item["desc"]:
-                lines.append(f"   {item['desc']}")
-        return "\n".join(lines)
+            snippet = ""
+            if cap:
+                snippet = cls._clip(item["desc"], cap)
+                if tight and snippet and len(snippet) < len(item["desc"]):
+                    shortened = True
+            blocks.append(cls._render(index, item, snippet, mode))
+        return blocks, shortened
+
+    @classmethod
+    def _header_text(
+        cls,
+        query: str,
+        count: int,
+        total: int,
+        dropped: int,
+        shortened: bool,
+    ) -> str:
+        size = f"{total / 1000:.1f}k" if total >= 1000 else str(total)
+        line = f"Search: {query} · {count} results · {size} chars"
+        if dropped:
+            line += f" · {dropped} more omitted"
+        if shortened:
+            line += " · snippets shortened"
+        return line
+
+    @classmethod
+    def _header(
+        cls,
+        query: str,
+        blocks: list[str],
+        dropped: int,
+        shortened: bool,
+    ) -> tuple[str, int]:
+        body = "\n".join(blocks)
+        head = cls._header_text(query, len(blocks), len(body), dropped, shortened)
+        total = len(body) + 1 + len(head)
+        head = cls._header_text(query, len(blocks), total, dropped, shortened)
+        return head, len(body) + 1 + len(head)
+
+    @classmethod
+    def _format(
+        cls,
+        query: str,
+        items: list[dict[str, str]],
+        mode: str = "brief",
+        max_chars: int = _DEFAULT_CHARS,
+    ) -> str:
+        """按预算累加：先压摘要，压到 40 字还超就砍尾部结果；只剩一条时放行。"""
+        nominal = _SNIPPET_CAPS.get(mode, _SNIPPET_CAPS["brief"])
+        cap = nominal
+        kept = list(items)
+        dropped = 0
+        while True:
+            blocks, shortened = cls._build(kept, cap, mode, tight=cap < nominal)
+            head, total = cls._header(query, blocks, dropped, shortened)
+            if total <= max_chars:
+                break
+            if cap > 40:
+                cap = max(40, int(cap * 0.75))
+            elif len(kept) > 1:
+                dropped += 1
+                kept = kept[:-1]
+            else:
+                break
+        return "\n".join([head] + blocks)

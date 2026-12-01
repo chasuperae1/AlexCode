@@ -77,10 +77,12 @@ Thumbs.db
 desktop.ini
 *.swp
 
-# 只跟踪默认提示音；其余音色留在本地，避免污染仓库
+# 只跟踪默认提示音
 assets/*
 !assets/sounds/
 assets/sounds/*
 !assets/sounds/06_chord_soft.wav
 
+.gitignore
+.workbuddy-ai/memory/2026-12-01.md
 .gitignore
