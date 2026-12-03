@@ -37,9 +37,11 @@ sessions/
 agent_workspace/
 
 # ---------------------------------------------------------------
-# Local MCP config: usually holds absolute paths or tokens.
-# Only the documented format belongs in the repo.
+# Local config: models, workdir and permissions differ per machine.
+# Only config/config.example.json belongs in the repo; the real file
+# is created from it on first run.
 # ---------------------------------------------------------------
+config/config.json
 config/mcp_servers.json
 
 # ---------------------------------------------------------------

@@ -21,6 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config" / "config.json"
+# 仓库只跟踪模板：真正的 config.json 含本机 workdir、权限模式，不入库。
+# 首次运行从这里复制一份，缺文件也不会起不来。
+CONFIG_EXAMPLE_PATH = ROOT / "config" / "config.example.json"
 
 # 作用域从低到高；同名技能由靠后的作用域胜出
 SCOPE_ORDER = ("builtin", "global", "workspace")
@@ -40,6 +43,11 @@ WORKSPACE_CONFIG_DIR = ".alex"
 
 
 def _read_config() -> dict:
+    if not CONFIG_PATH.exists() and CONFIG_EXAMPLE_PATH.exists():
+        CONFIG_PATH.write_text(
+            CONFIG_EXAMPLE_PATH.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 

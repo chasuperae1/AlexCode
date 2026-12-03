@@ -93,6 +93,10 @@ Secrets live only in `.env` (already git-ignored). `config/config.json` stores j
 
 ### `config/config.json`
 
+The repo tracks only the template, `config/config.example.json`. On first run the app copies
+it to `config/config.json`; that real file is git-ignored because it holds the machine's own
+`workdir`, permission mode and theme. Delete it to fall back to the defaults again.
+
 | Field | Purpose |
 |---|---|
 | `model.provider` / `name` / `base_url` | Active model; `model_profiles` holds presets you can switch to |
