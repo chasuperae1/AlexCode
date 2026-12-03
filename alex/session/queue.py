@@ -15,54 +15,44 @@ from alex.session.common import (
 
 
 PLAN_PROMPT = (
-    "Plan a queue of small tasks for the request below.\n\n"
-    "The queue runs tasks strictly one after another, so each task may rely "
-    "on the output of the tasks before it, and each task must end with "
-    "something checkable (a command result, a diff, a passing test, a "
-    "written file).\n\n"
-    "Granularity — be aggressive, this is the whole point of a queue:\n"
-    "- Count the units of work before you write anything. A unit is the "
-    "smallest thing that can be verified on its own: one test case, one test "
-    "file, one fixture, one function or module, one endpoint, one migration, "
-    "one doc section, one scenario to reproduce, one config key.\n"
-    "- Aim for one task per unit. Merge units only when they are the same "
-    "operation on the same file or area and would be verified together — then "
-    'say which units it covers in the subject (e.g. "parser cases 41-45"). '
-    "Never merge different files, subsystems or failure domains into one "
-    "task.\n"
-    "- Numbers to hit: 100 test cases -> 20-100 tasks (around 20 when "
-    "adjacent cases share one fixture and are batched by five, up to 100 when "
-    "each case stands alone); refactoring a 12-file module -> 12 or more "
-    "tasks, one per file, plus a verification task; a spec with N bullet "
-    "requirements -> at least N tasks.\n"
-    "- If your plan has 7-8 tasks for work that clearly contains dozens of "
-    "checkable units, it is too coarse — split it further before you answer. "
-    "A long explicit queue beats a short vague one: 40 small tasks beat 6 "
-    "broad ones. Keep the total under about 100 by batching adjacent "
-    "identical units.\n"
-    "- Stop only when the remaining items would be trivial busywork that "
-    "needs no separate verification.\n"
-    "- Each task must still be finishable within one reply.\n"
-    "- Call TaskCreate once per task, in the order they should run. Do not "
-    "skip planning because a step builds on an earlier one: sequential "
-    "execution covers it.\n"
-    "- Do not start any task now.\n\n"
+    "Plan the queue for the request below. Tasks run strictly one after "
+    "another, so a task may rely on the output of the ones before it.\n\n"
+    "One task = one deliverable you can finish and check in a single reply. "
+    "Cut where the work can fail on its own and needs its own verdict "
+    "(done / failed / blocked).\n\n"
+    "Keep it coarse — a queue tracks outcomes, not steps:\n"
+    "- A fixed pipeline over one artifact (look up, then edit, then verify the "
+    "same rows) is one task with internal steps, not three tasks.\n"
+    "- Work that touches the same file or handle cannot run concurrently: "
+    "batch it into one task and name the range in the subject "
+    '(e.g. "cases 2-11 -> columns S-V").\n'
+    "- Split per item only when each item can be blocked for its own reason "
+    "and must report its own result. Never leave a task that only exists if "
+    "the previous one succeeded.\n"
+    "- Keep a real gate at the front (precheck) or a step on a different "
+    "resource (docs, index) as its own task; both can run out of band.\n"
+    "- Sizing: ten cases sharing one layout and one write step -> 2-3 tasks; "
+    "a refactor across 12 files -> one task per file. Above ~20 tasks you are "
+    "logging steps rather than outcomes — merge before answering.\n"
+    "- Call TaskCreate once per task, in the order they should run. Put the "
+    "acceptance in the description: what gets written, where, and what "
+    "proves it. Do not start any task now.\n\n"
     "Request:\n{text}"
 )
 
 
 def plan_prompt(text: str) -> str:
-    """队列规划的完整指令：任务点数由「可独立验收的单元数」决定。"""
+    """队列规划的完整指令：任务数由「能独立给结论的交付物」决定。"""
     return PLAN_PROMPT.format(text=text)
 
 
 class QueueMixin:
     """任务队列：入队、逐条执行、确认/取消、卡片更新。"""
 
-    # 规划一轮要连续调几十上百次 TaskCreate：每次工具调用算一次迭代。
-    # 默认配置是不限制（max_iters=0），这里只兜底“用户显式调小预算”的情况，
-    # 避免规划被截断；不限制时下面的比较不会改动任何东西。
-    PLAN_MAX_ITERS = 120
+    # 规划一轮要连续调若干次 TaskCreate：每次工具调用算一次迭代。任务已经
+    # 按交付物合并（几十个很正常），留两倍余量给重试；默认配置不限制，
+    # 这里只兜底“用户显式调小预算”的情况。
+    PLAN_MAX_ITERS = 40
 
     async def queue(self, text: str) -> dict[str, Any]:
         """拆成有序任务并串行执行；任务之间可以前后依赖。立即返回，进度用事件推送。"""

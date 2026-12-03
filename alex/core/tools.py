@@ -48,8 +48,9 @@ Do not create a task for one trivial action; just do it.
 - description: concrete outcome and acceptance criteria
 - metadata: optional JSON object
 
-Split at independently verifiable units. Do not merge different files,
-subsystems or failure domains into one task."""
+Split at independently verifiable units. Batch work that shares one file or
+one pipeline into a single task; split only when each piece needs its own
+verdict."""
 
 
 class CompactTaskList(TaskList):
