@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from alex.config import CONFIG, ROOT
+from alex.config import CONFIG, data_path
 
 DEFAULT_EXCLUDES = [
     ".git/**",
@@ -123,7 +123,7 @@ class SnapshotStore:
         base = (
             Path(root)
             if root is not None
-            else ROOT / CONFIG.get("snapshot_dir", "data/snapshots")
+            else data_path("snapshots")
         )
         key = hashlib.sha1(
             str(self.workspace).encode("utf-8")

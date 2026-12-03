@@ -21,7 +21,7 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Static
 
-from alex.config import ROOT, workspace_path
+from alex.config import ROOT, home_dir, workspace_path
 from alex.ui.sources import format_bytes
 
 
@@ -60,6 +60,7 @@ BLOCKED_DIRS = {
     ROOT / "tests",
     ROOT / ".sessions",
     ROOT / ".git",
+    home_dir(),
 }
 
 _LINK_LINE = re.compile(

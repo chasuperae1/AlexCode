@@ -12,6 +12,7 @@ from typing import Any
 
 from alex.config import (
     ROOT,
+    session_dir,
     skill_scopes,
     workspace_path,
 )
@@ -256,7 +257,7 @@ class ToolsMixin:
         self.emit("confirm_end", {"request_id": request_id, "choice": value.value})
 
     def _pending_ask_path(self) -> Path:
-        return ROOT / "data" / "pending_ask.json"
+        return session_dir() / "pending_ask.json"
 
     def _save_pending_ask(self, payload: dict[str, Any]) -> None:
         """落盘待答问题，进程被关闭后重启还能恢复。"""

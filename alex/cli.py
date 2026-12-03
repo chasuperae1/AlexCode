@@ -15,6 +15,7 @@ from alex.core.agent import build_agent, build_mcps, build_model, save_state
 from alex.config import (
     CONFIG,
     memory_root,
+    migrate_legacy_data,
     project_path,
     save_config,
     workspace_path,
@@ -297,6 +298,7 @@ async def _shutdown(runtime: _Runtime) -> None:
 
 
 async def main() -> None:
+    migrate_legacy_data()
     runtime = await _bootstrap()
     await _print_banner(runtime)
     await _repl(runtime)

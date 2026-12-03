@@ -249,7 +249,7 @@ class SubagentBoard(Vertical):
             yield Static(self._badges_text(), id="sa-badges", classes="sa-badges")
         yield Static(
             Text(
-                "每个子代理一张卡 · ↵ 进入只读子会话 · ctrl+x 停掉选中的这一个",
+                "One card per subagent · ↵ opens a read-only view · ctrl+x stops the selected one",
                 style=self._theme.secondary,
             ),
             classes="sa-sub",

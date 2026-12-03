@@ -41,7 +41,7 @@ class InputQueueMixin:
         self._goal_editing = True
         prompt = self.query_one("#prompt", PromptInput)
         prompt.disabled = False
-        prompt.placeholder = "修改目标后按 Enter 重新确认…"
+        prompt.placeholder = "Edit the goal, then press Enter to re-confirm…"
         prompt.value = str(state._payload.get("goal") or "")
         prompt.focus()
         self._refresh_meta_line()
@@ -62,7 +62,7 @@ class InputQueueMixin:
         prompt = self.query_one("#prompt", PromptInput)
         prompt.value = ""
         prompt.disabled = True
-        prompt.placeholder = "等待目标确认…"
+        prompt.placeholder = "Waiting for goal confirmation…"
         prompt.focus()
         self._refresh_meta_line()
 
@@ -109,7 +109,7 @@ class InputQueueMixin:
                 prompt = self.query_one("#prompt", PromptInput)
                 prompt.value = ""
                 prompt.disabled = True
-                prompt.placeholder = "等待目标确认…"
+                prompt.placeholder = "Waiting for goal confirmation…"
                 self._refresh_meta_line()
             elif self.link is not None:
                 self.run_worker(self._goal_rpc("goal_cancel"), exclusive=False)

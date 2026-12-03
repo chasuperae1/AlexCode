@@ -1,7 +1,7 @@
 """后台 daemon：持有 AgentSession，接受本地 TUI 客户端连接。
 
-启动后先绑定端口并写出 data/daemon.json，再在后台初始化 Agent；
-关掉客户端不影响任务，任务结束且无客户端连接时自动退出。
+启动后先绑定端口并写出数据根的 run/<安装键>/daemon.json，再在后台初始化
+Agent；关掉客户端不影响任务，任务结束且无客户端连接时自动退出。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from alex.config import CONFIG, ROOT
+from alex.config import CONFIG, ROOT, data_path, run_dir, workspace_key
 from alex.daemon.protocol import (
     EVENT_BUFFER_SIZE,
     MAX_LINE_BYTES,
@@ -372,7 +372,7 @@ class Daemon:
         if self._log_file is not None:
             self._close_log_file()
         if self.info is not None:
-            clear_session_file(self.root / "data" / "daemon.json", pid=os.getpid())
+            clear_session_file(run_dir() / "daemon.json", pid=os.getpid())
         # 队列里剩下的事件写完再退出，避免最后几条日志丢掉
         await self._close_log()
 
@@ -496,7 +496,7 @@ class Daemon:
 
     # ------------------------------------------------------------ 主流程
     async def run(self) -> None:
-        self._log_dir = self.root / "data" / "sessions" / "events"
+        self._log_dir = data_path("sessions", workspace_key(), "events")
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._log_queue = asyncio.Queue(maxsize=LOG_QUEUE_SIZE)
         self._log_task = asyncio.create_task(
@@ -510,7 +510,7 @@ class Daemon:
         )
         port = self._server.sockets[0].getsockname()[1]
         self.info = SessionInfo.new(port)
-        write_session_file(self.root / "data" / "daemon.json", self.info)
+        write_session_file(run_dir() / "daemon.json", self.info)
 
         init_task = asyncio.create_task(self.session.initialize())
         watchdog = asyncio.create_task(self._idle_watchdog())
@@ -526,7 +526,7 @@ class Daemon:
             await self._close_log()
             if self.info is not None:
                 clear_session_file(
-                    self.root / "data" / "daemon.json", pid=os.getpid()
+                    run_dir() / "daemon.json", pid=os.getpid()
                 )
 
     async def _idle_watchdog(self) -> None:
@@ -555,7 +555,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
 
-    log_path = root / "data" / "daemon.log"
+    log_path = run_dir() / "daemon.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "a", encoding="utf-8", buffering=1)
     sys.stderr = log_file

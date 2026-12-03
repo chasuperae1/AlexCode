@@ -42,6 +42,7 @@ from agentscope.tool._response import ToolResultState
 from alex.config import (
     CONFIG,
     ROOT,
+    data_path,
     iteration_limit,
     load_rules,
     workspace_path,
@@ -488,7 +489,7 @@ def write_subagent_transcript(
     subagent_id: str, label: str, prompt: str, text: str
 ) -> None:
     """子代理完整正文落盘：事件里只传摘要，长输出不进协议。"""
-    directory = ROOT / "data" / "subagents"
+    directory = data_path("subagents")
     try:
         directory.mkdir(parents=True, exist_ok=True)
         body = [

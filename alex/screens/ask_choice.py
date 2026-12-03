@@ -68,7 +68,7 @@ class AskChoice(Vertical):
         height: 1;
         margin: 1 0 0 2;
         padding: 0 1;
-        /* Input:focus 的 tall 边框会让单行输入框没有内容行，文字被裁掉 */
+        /* A tall focus border leaves no content row, so the text gets clipped */
         border: none !important;
         background: $surface;
         color: $foreground;
@@ -81,7 +81,7 @@ class AskChoice(Vertical):
         color: $text-muted;
         display: none;
     }
-    /* 自定义输入时保留选项，只收起普通提示行 */
+    /* Keep options visible while typing a custom answer, only hide the plain hint */
     AskChoice.-custom .ask-hint {
         display: none;
     }

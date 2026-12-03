@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from alex.config import CONFIG, ROOT, workspace_path
+from alex.config import CONFIG, ROOT, data_path, workspace_path
 from alex.core.images import build_user_message
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 
@@ -22,7 +22,7 @@ from alex.session.common import (
     record_payload,
 )
 
-# shell 结果进 history 的只有首尾各这么多行，其余落盘到 data/shell/<id>.txt
+# shell 结果进 history 的只有首尾各这么多行，其余落盘到数据根的 shell/<id>.txt
 _SHELL_PREVIEW_LINES = 30
 _SHELL_OFFLOAD_CHARS = 2000
 _SHELL_RETENTION_DAYS = 7
@@ -602,7 +602,7 @@ class ReplyMixin:
         ok: bool,
         tool_call_id: str = "",
     ) -> dict[str, Any]:
-        """shell 结果只留首尾各 30 行，全文落到 data/shell/<id>.txt 按需读。
+        """shell 结果只留首尾各 30 行，全文落到 <数据根>/shell/<id>.txt 按需读。
 
         整段 stdout 进 history 的代价是翻倍的：留一份在内存、json 再写一遍、
         事件日志再抄一遍，2 万字符一次调用就够把长会话撑住。
@@ -643,7 +643,7 @@ class ReplyMixin:
         """全文落盘，返回相对项目根的 posix 路径（写不进去就返回空串）。"""
         stem = re.sub(r"[^0-9A-Za-z._-]", "_", str(tool_call_id or "")).strip("._")
         stem = stem[:80] or f"shell-{int(time.time() * 1000)}"
-        directory = ROOT / "data" / "shell"
+        directory = data_path("shell")
         path = directory / f"{stem}.txt"
         try:
             directory.mkdir(parents=True, exist_ok=True)

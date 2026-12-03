@@ -17,7 +17,14 @@ from textual.widgets import OptionList, Static
 from termui import TermUIApp
 from termui.widgets import SPINNER_FRAMES
 
-from alex.config import CONFIG, ROOT, workspace_path
+from alex.config import (
+    CONFIG,
+    ROOT,
+    data_path,
+    migrate_legacy_data,
+    run_dir,
+    workspace_path,
+)
 from alex.core.snapshots import SnapshotStore
 from alex.ui.activity import ActivityTracker
 from alex.ui.app_chat import ChatMixin
@@ -305,7 +312,7 @@ class AlexApp(
 
 def _acquire_instance_lock():
     """单实例锁：同一个工作区只允许一个 Alex 窗口。"""
-    path = ROOT / "data" / "alex.lock"
+    path = run_dir() / "alex.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+", encoding="utf-8")
     try:
@@ -331,6 +338,7 @@ def _acquire_instance_lock():
 def main() -> None:
     import argparse
 
+    migrate_legacy_data()
     lock = _acquire_instance_lock()
     if lock is None:
         print(
@@ -351,7 +359,7 @@ def main() -> None:
     # Textual 运行期间会把 sys.stdout/stderr 换成 _PrintCapture（fileno() == -1），
     # 而 MCP 的 stdio 客户端把导入时的 sys.stderr 作为子进程的 stderr。
     # 这里在启动前把它指向真实日志文件，并在此时预热导入，子进程才能正常拉起。
-    log_path = ROOT / "data" / "alex.log"
+    log_path = data_path("logs", "alex.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "a", encoding="utf-8", buffering=1)
     sys.stderr = log_file

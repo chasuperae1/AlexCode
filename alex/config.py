@@ -10,12 +10,18 @@
 （只保留最内层，避免向 Toolkit 注册两个同名工具）。
 
 记忆不参与作用域合并：只按当前工作区存放一份，换工作区就换一套记忆。
+
+运行时数据（会话、日志、粘贴图、快照）不属于代码，统一放在数据根
+（默认 ``~/.alex``，可用 ``ALEX_HOME`` 覆盖）；会话再按工作区分子目录，
+``~/.alex/sessions/<8 位工作区键>/``，换工作区就是换一份对话。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
 
@@ -40,6 +46,54 @@ LOCKED_SKILLS = frozenset({"alexcode"})
 BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
 DEFAULT_GLOBAL_DIR = "~/.alex"
 WORKSPACE_CONFIG_DIR = ".alex"
+
+# 用户级数据根：聊天记录、日志、粘贴图、快照等运行时数据都放这里，
+# 代码目录只保留代码和随包分发的只读资源。可用 ``ALEX_HOME`` 覆盖。
+ALEX_HOME_ENV = "ALEX_HOME"
+MIGRATION_MARKER = ".migrated"
+
+
+def home_dir() -> Path:
+    """数据根：``ALEX_HOME`` > 配置 ``global_dir`` > ``~/.alex``。"""
+    raw = (
+        os.environ.get(ALEX_HOME_ENV)
+        or CONFIG.get("global_dir")
+        or DEFAULT_GLOBAL_DIR
+    )
+    return Path(str(raw)).expanduser()
+
+
+def data_path(*parts: str) -> Path:
+    """数据根下的路径；是否建目录由调用方决定。"""
+    return home_dir().joinpath(*parts)
+
+
+def install_key() -> str:
+    """安装目录短哈希：同一数据根下可能有多个代码副本，运行期文件按此隔离。"""
+    return hashlib.sha1(
+        os.path.normcase(str(ROOT)).encode("utf-8")
+    ).hexdigest()[:8]
+
+
+def run_dir() -> Path:
+    """单实例锁与 daemon 会话文件：按安装目录隔离，避免两份代码互相踢。"""
+    return data_path("run", install_key())
+
+
+def workspace_key() -> str:
+    """当前工作区的稳定短键；同一个工作区任何时候都算出同一个值。"""
+    raw = os.path.normcase(str(workspace_path())).replace("\\", "/")
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def session_dir() -> Path:
+    """当前工作区的会话目录：换工作区就是换目录，历史互不串。"""
+    return data_path("sessions", workspace_key())
+
+
+def session_file() -> Path:
+    """当前工作区的会话状态文件。"""
+    return session_dir() / "default.json"
 
 
 def _read_config() -> dict:
@@ -84,7 +138,14 @@ def save_config() -> None:
 
 
 def project_path(key: str) -> Path:
-    """把配置里的相对路径解析成项目内的绝对路径。"""
+    """配置项的绝对路径。
+
+    运行时数据跟用户走（数据根），只有随代码分发的文件留在 ``ROOT``。
+    """
+    if key == "session_file":
+        return session_file()
+    if key == "snapshot_dir":
+        return data_path("snapshots")
     return ROOT / CONFIG[key]
 
 
@@ -103,9 +164,13 @@ def workspace_path(*, create: bool = False) -> Path:
 
 
 def global_dir() -> Path:
-    """用户级作用域根目录。"""
-    raw = str(CONFIG.get("global_dir") or DEFAULT_GLOBAL_DIR)
-    return Path(raw).expanduser()
+    """用户级作用域根目录。
+
+    默认与数据根同一处（``~/.alex``）；配置里显式写了 ``global_dir`` 时以
+    配置为准，方便把规则/技能放到别处而不动聊天记录。
+    """
+    raw = CONFIG.get("global_dir")
+    return Path(str(raw)).expanduser() if raw else home_dir()
 
 
 def scope_root(scope: str) -> Path:
@@ -290,3 +355,64 @@ def lock_skill_files() -> None:
                 os.chmod(path, stat.S_IREAD)
             except OSError:  # 只读标记失败不阻止启动（部分文件系统不支持）
                 pass
+
+
+# ---------------------------------------------------------------- 旧数据迁移
+
+
+def _remove_tree(path: Path) -> None:
+    """删目录前先去掉只读位：Windows 上 git 对象文件是只读的，否则删不掉。"""
+    for item in path.rglob("*"):
+        try:
+            if item.is_file():
+                os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            continue
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def migrate_legacy_data() -> None:
+    """把旧版留在代码目录 ``data/`` 里的运行时数据搬进数据根，只搬一次。
+
+    旧版所有工作区共用一份 ``data/sessions/default.json``，只能归给迁移时
+    正在用的工作区；其余目录（快照、粘贴图、shell 全文、子代理正文）整目录
+    搬走。日志和 ``data/Memory`` 是可丢弃的历史残留，不迁移。
+    """
+    legacy = ROOT / "data"
+    marker = data_path(MIGRATION_MARKER)
+    if marker.exists() or not legacy.is_dir():
+        return
+    try:
+        target = session_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        for name in ("default.json", "default.history.json"):
+            source = legacy / "sessions" / name
+            if not source.is_file():
+                continue
+            if not (target / name).exists():
+                shutil.copy2(source, target / name)
+            source.unlink(missing_ok=True)
+        events = legacy / "sessions" / "events"
+        if events.is_dir():
+            shutil.copytree(events, target / "events", dirs_exist_ok=True)
+            _remove_tree(events)
+        for name in ("snapshots", "pasted", "shell", "subagents"):
+            source = legacy / name
+            if source.is_dir():
+                shutil.copytree(source, data_path(name), dirs_exist_ok=True)
+                _remove_tree(source)
+        for name, destination in (
+            ("tui.json", data_path("tui.json")),
+            ("pending_ask.json", session_dir() / "pending_ask.json"),
+        ):
+            source = legacy / name
+            if not source.is_file():
+                continue
+            if not destination.exists():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            source.unlink(missing_ok=True)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("moved runtime data out of the code tree\n", encoding="utf-8")
+    except OSError:  # 迁移失败不阻止启动：下次启动重试即可
+        pass

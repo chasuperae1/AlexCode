@@ -51,14 +51,14 @@ class GoalCard(Vertical):
         self._timer = None
         self._body = Static(self._render_content(), classes="goal-body")
         self._confirm = QueueButton(
-            "确认并开始", "goal_confirm", classes="goal-act goal-confirm"
+            "Confirm & start", "goal_confirm", classes="goal-act goal-confirm"
         )
         self._confirm_key = Static("(enter)", classes="goal-key")
-        self._edit = QueueButton("修改需求", "goal_edit", classes="goal-act goal-edit")
+        self._edit = QueueButton("Edit request", "goal_edit", classes="goal-act goal-edit")
         self._edit_key = Static("(m)", classes="goal-key")
-        self._cancel = QueueButton("取消", "goal_cancel", classes="goal-act goal-cancel")
+        self._cancel = QueueButton("Cancel", "goal_cancel", classes="goal-act goal-cancel")
         self._cancel_key = Static("(esc)", classes="goal-key")
-        self._note = Static("尚未执行", classes="goal-note")
+        self._note = Static("Not started", classes="goal-note")
         self._sync_classes()
 
     def compose(self) -> ComposeResult:
@@ -116,15 +116,15 @@ class GoalCard(Vertical):
         elapsed = self._elapsed()
         frame = self._BRAILLE[int(elapsed * 10) % len(self._BRAILLE)]
         if phase == "clarifying":
-            title = "Goal · 补充条件"
+            title = "Goal · clarifying"
             total = int(payload.get("questions") or 0)
             done = int(payload.get("answered") or 0)
             meta = f"{done}/{total} · {frame} {elapsed:.1f}s"
-            body = "回答下面的问题，Esc 可跳过本题。"
+            body = "Answer below · Esc skips this question."
         else:
-            title = "Goal · 理解需求中"
+            title = "Goal · understanding"
             meta = f"{frame} {elapsed:.1f}s"
-            body = "正在把需求拆成可执行的约束…"
+            body = "Turning the request into checkable constraints…"
         head = Text()
         head.append(title, style=f"bold {theme.primary}")
         head.append(self._fill(len(title), len(meta), width))
@@ -135,7 +135,7 @@ class GoalCard(Vertical):
         lines = [head, line]
         if phase == "understanding" and elapsed >= 4:
             lines.append(
-                Text("  模型响应较慢，仍在等待…  Esc 取消", style=theme.secondary)
+                Text("  Model is slow, still waiting…  Esc to cancel", style=theme.secondary)
             )
         return Text("\n").join(lines)
 
@@ -222,7 +222,7 @@ class GoalCard(Vertical):
             meta = f"FAILED · ROUND {round_no}/{max_iters}"
             title_style = meta_style = f"bold {theme.error}"
         elif phase == "awaiting_confirmation":
-            title = "Goal · 任务确认"
+            title = "Goal · confirm task"
             meta = "AWAITING CONFIRMATION"
             title_style = f"bold {theme.primary}"
             meta_style = theme.secondary
@@ -240,7 +240,7 @@ class GoalCard(Vertical):
 
         goal = Text()
         goal.append("1  ", style=theme.secondary)
-        goal.append("我理解的任务：", style=theme.secondary)
+        goal.append("What I understood: ", style=theme.secondary)
         goal.append(
             str(payload.get("restatement") or payload.get("goal") or ""),
             style=theme.foreground,
@@ -250,19 +250,19 @@ class GoalCard(Vertical):
         brief = payload.get("brief") or []
         if phase == "awaiting_confirmation" and brief:
             row = Text()
-            row.append("   已确认约束  ", style=theme.secondary)
+            row.append("   Confirmed constraints  ", style=theme.secondary)
             for index, item in enumerate(brief):
                 if index:
                     row.append(" · ", style=theme.secondary)
                 key = str(item.get("key") or "")
                 value = str(item.get("value") or "")
                 if key:
-                    row.append(f"{key}：", style=theme.secondary)
+                    row.append(f"{key}: ", style=theme.secondary)
                 row.append(value, style=theme.foreground)
             lines.append(row)
         if phase == "awaiting_confirmation":
             hint = Text(
-                "确认后才开始执行；修改需求后按 Enter 重新确认。",
+                "Nothing runs until you confirm · edit, then press Enter to re-confirm.",
                 style=theme.secondary,
             )
             lines.extend((hint,))

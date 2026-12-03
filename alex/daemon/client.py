@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from alex.config import run_dir
+
 from alex.daemon.protocol import (
     CLIENT_PING_SECONDS,
     EVENT_BUFFER_SIZE,
@@ -415,7 +417,7 @@ class DaemonClient:
 
 def _spawn_daemon(root: Path) -> None:
     """以脱离控制台的方式拉起 daemon，关掉 cmd 不影响它。"""
-    log_path = root / "data" / "daemon.log"
+    log_path = run_dir() / "daemon.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab", buffering=0)
     flags = 0
@@ -434,7 +436,7 @@ def _spawn_daemon(root: Path) -> None:
 
 def prewarm_daemon(root: Path) -> None:
     """界面启动前先拉起 daemon：它的导入与初始化可与 TUI 启动并行。"""
-    if read_session_file(root / "data" / "daemon.json") is None:
+    if read_session_file(run_dir() / "daemon.json") is None:
         _spawn_daemon(root)
 
 
@@ -523,7 +525,7 @@ async def ensure_daemon(
     ``resume`` 是上次连接的令牌：同一个 daemon 还在时用它补事件，
     否则退回完整快照。
     """
-    session_path = root / "data" / "daemon.json"
+    session_path = run_dir() / "daemon.json"
     info = read_session_file(session_path)
     if info is not None and _is_stale(info):
         await _retire_daemon(info)
@@ -551,4 +553,4 @@ async def ensure_daemon(
             return await DaemonClient.connect(info, resume=resume)
         except LinkError:
             continue
-    raise LinkError("daemon did not start; see data/daemon.log")
+    raise LinkError(f"daemon did not start; see {run_dir() / 'daemon.log'}")

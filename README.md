@@ -76,8 +76,25 @@ python -m alex.cli    # plain REPL
 On Linux / macOS use `python -m alex.tui`; swap the interpreter detection in `start.bat`
 for your own shell script.
 
-The first launch creates `agent_workspace/` and `data/` for runtime state and never writes
-into the source tree.
+The first launch creates `agent_workspace/` for the files the model may edit, and the data
+root — `~/.alex` by default, override with `ALEX_HOME` — for runtime state. Nothing is
+written into the source tree, so re-cloning or reinstalling keeps your conversations.
+
+```
+~/.alex/
+├── sessions/<workspace key>/   # conversation state + display history, one folder per workspace
+├── snapshots/<workspace key>/  # per-turn file snapshots
+├── pasted/                     # images pasted into the prompt
+├── shell/                      # full shell output offloaded from the transcript
+├── subagents/                  # sub-agent transcripts
+├── logs/                       # alex.log, mcp.log
+├── run/<install key>/          # single-instance lock, daemon session file
+├── rules/  skills/             # user-level scopes
+└── tui.json                    # UI state (theme and the like)
+```
+
+Switching workspace switches the session folder too, so two workspaces never share one
+conversation. Move `ALEX_HOME` to a different disk or a synced folder to relocate everything.
 
 ## Configuration
 
@@ -105,7 +122,7 @@ it to `config/config.json`; that real file is git-ignored because it holds the m
 | `permission_mode` | `accept` / `bypass` / `explore` |
 | `notify.*` | Desktop chime switches; see _Notification sound_ below |
 | `dangerous_commands` | Regex table for dangerous commands; a match forces a confirmation (except in `bypass`) |
-| `memory_dir` / `snapshot_dir` | Memory directory name inside `<workdir>/.alex/`, and where snapshots live |
+| `memory_dir` | Memory directory name inside `<workdir>/.alex/` (memory stays per workspace) |
 | `memory_consolidation_minutes` | Background merge interval (30 minutes by default) |
 | `skills_dir` / `rules_dir` / `mcp_config` | Extension points |
 

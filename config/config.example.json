@@ -79,7 +79,6 @@
     "(?<![0-9&])>>?(?!&)"
   ],
   "memory_dir": "Memory",
-  "snapshot_dir": "data/snapshots",
   "snapshot_exclude": [
     ".git/**",
     "node_modules/**",
@@ -99,6 +98,5 @@
     "AGENTS.md"
   ],
   "excluded_skills": [],
-  "session_file": "data/sessions/default.json",
   "mcp_config": "config/mcp_servers.json"
 }

@@ -54,8 +54,8 @@ class BootMixin:
             await asyncio.to_thread(lock_skill_files)
         except Exception as exc:  # 不阻止启动，但要让用户知道只读保护没生效
             self._notice(
-                f"Skills 只读锁定失败：{exc}",
-                title="Skills 未锁定",
+                f"Could not lock skills read-only: {exc}",
+                title="Skills not locked",
                 severity="warning",
                 timeout=6,
             )

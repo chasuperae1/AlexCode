@@ -108,7 +108,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 ## 6. 主题
 
 内置五套：Crimson（默认）、Dark（黑蓝）、Light、Mono（白底黑线）、Ember（暖橙）。
-`/theme` 弹窗选择或 `Ctrl+T` 循环，选择结果持久化在 `data/tui.json`，重启保持。
+`/theme` 弹窗选择或 `Ctrl+T` 循环，选择结果持久化在 `~/.alex/tui.json`，重启保持。
 启动页字符画、阶段圆点、进度条都会跟随主题色。
 
 ## 7. 记忆、队列与回溯
@@ -122,7 +122,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   （同文件同操作才合并，并在标题里写明覆盖的单元），所以 100 个 case 会给 20-100 个
   任务点，而不是 7-8 个大任务。
 - **目标模式**：`/goal <目标>` 启用执行/验收循环，验收者只读检查工作区，不通过就继续修。
-- **回溯**：点击任一用户消息，选择恢复到该条消息；会话快照保存在 `data/snapshots`，
+- **回溯**：点击任一用户消息，选择恢复到该条消息；会话快照保存在 `~/.alex/snapshots`，
   但不会改动框架源码。历史恢复后可以继续对话或重新编辑。
 - **图片**：`/image <路径> [说明]` 或直接粘贴截图；输入框里的 `[image-N]` 占位符可整体退格删除。
 
@@ -157,7 +157,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 - `type` 缺省为 `stdio`；`stdio` 必须有 `command`，可选 `args`、`env`；`http` 必须有 `url`，可选 `headers`。
 - 名称用简短英文小写，它会成为工具名前缀 `mcp__<名称>__<工具名>`。
 - 新增前确认 `command` 在本机可用（Windows：`where npx`；类 Unix：`command -v npx`）。
-- 只做追加，不要删除用户已有的 server 配置；单个服务失败只跳过该服务，错误写在 `data/mcp.log`。
+- 只做追加，不要删除用户已有的 server 配置；单个服务失败只跳过该服务，错误写在 `~/.alex/logs/mcp.log`。
 
 ### 8.3 新增 Skill
 
@@ -249,7 +249,7 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 不要用“已生效 / 已经装好”描述只写入文件的状态，最多说“配置已写入，待 reload 生效”。
 
 常见问题：
-- MCP 未出现：先确认是否真的执行过 `/reload`；再查 JSON 合法性、`command` 是否存在、`data/mcp.log`。
+- MCP 未出现：先确认是否真的执行过 `/reload`；再查 JSON 合法性、`command` 是否存在、`~/.alex/logs/mcp.log`。
 - Skill 未出现：确认 `SKILL.md` 位于三个作用域之一的 `<name>/` 目录下，且 frontmatter 同时有
   `name`、`description`；同名技能被内层覆盖时，设置页的 Merge order 里会显示删除线。
 - 规则未生效：确认放在某个作用域的 `rules/` 下、扩展名 `.md`，并且已 `/reload`。

@@ -42,6 +42,7 @@ from alex.memory import DailyMemoryMiddleware
 from alex.config import (
     CONFIG,
     ROOT,
+    data_path,
     hidden_skills,
     is_excluded,
     iteration_limit,
@@ -199,10 +200,10 @@ def build_verifier(model, backend, on_result=None) -> Agent:
 
 
 def _mcp_logger() -> logging.Logger:
-    """MCP 启停日志：写 data/mcp.log，避免 TUI 下 stderr 不可用时丢失报错。"""
+    """MCP 启停日志：写到数据根的 logs/mcp.log，避免 TUI 下 stderr 不可用时丢失报错。"""
     logger = logging.getLogger("alex.mcp")
     if not logger.handlers:
-        path = ROOT / "data" / "mcp.log"
+        path = data_path("logs", "mcp.log")
         path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(path, encoding="utf-8")
         handler.setFormatter(

@@ -1,7 +1,7 @@
 """AlexApp 的终端样式表（从 tui.py 拆出，便于独立维护）。"""
 
 APP_CSS = """
-    /* 纯黑背景，与 cmd 窗口融为一体 */
+    /* Pure black background so it blends into the cmd window */
     Screen { background: $background; color: $foreground; layers: base overlay; }
     #main {
         layer: base;

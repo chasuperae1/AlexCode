@@ -109,6 +109,24 @@ class WorkspaceMixin:
             self._last_tree = None
             self._checkpoints = list(store.checkpoints)
             self.emit("checkpoints", {"checkpoints": [asdict(i) for i in self._checkpoints]})
+            # 会话按工作区隔离：历史跟着换成新工作区那一份，别把上一个
+            # 工作区的对话带进来
+            self.history = self._restore_history(
+                self._history_from_state(self.agent.state)
+            )
+            self._subagents = {}
+            self.stream_text = ""
+            self.thinking = ""
+            self._pending_ask = None
+            self._ask_future = None
+            self.emit(
+                "history_reset",
+                {
+                    **self._history_view(),
+                    "checkpoints": [asdict(i) for i in self._checkpoints],
+                },
+            )
+            self._refresh_tasks()
             await self._update_meta()
             refreshed = True
             return {"workspace": str(target)}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from alex.config import ROOT
+from alex.config import data_path
 
 
 LOCAL_TOOLS = {"Read", "Write", "Edit", "Glob", "Grep", "PowerShell", "Bash"}
@@ -28,7 +28,7 @@ PROMPT_PLACEHOLDER = "Message…  Enter to send · Shift+Enter newline · Ctrl+V
 QUEUE_CARD_LIMIT = 10
 
 
-UI_STATE_PATH = ROOT / "data" / "tui.json"
+UI_STATE_PATH = data_path("tui.json")
 
 
 _TDC_MAX_LINES = 11

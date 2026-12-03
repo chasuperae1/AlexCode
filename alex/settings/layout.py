@@ -303,9 +303,9 @@ class SettingsLayoutMixin:
                     classes="settings-scope-path",
                 )
                 yield Static(
-                    "同名就近覆盖"
+                    "Nearest scope wins"
                     if prefix == "skill"
-                    else "叠加注入",
+                    else "All layers injected",
                     classes="settings-scope-count",
                 )
             for number, (scope, name, shadowed) in enumerate(lines, start=1):
@@ -321,7 +321,7 @@ class SettingsLayoutMixin:
                     )
                     if shadowed:
                         yield Static(
-                            "被内层覆盖", classes="settings-merge-note"
+                            "shadowed by inner scope", classes="settings-merge-note"
                         )
 
     def _compose_skills(self) -> ComposeResult:
@@ -502,7 +502,7 @@ class SettingsLayoutMixin:
                     )
             yield Static(
                 "Applies at once and is remembered in "
-                "data/tui.json for the next launch.",
+                "~/.alex/tui.json for the next launch.",
                 id="settings-theme-note",
                 classes="settings-pref-note",
             )

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from textual.widgets import OptionList
 
-from alex.config import CONFIG, ROOT, reload_config, workspace_path
+from alex.config import CONFIG, ROOT, data_path, reload_config, workspace_path
 from alex.core.images import split_images
 from alex.daemon.client import LinkError
 from alex.screens.permission import PermissionScreen
@@ -102,7 +102,7 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
 
     async def paste_clipboard_image(self, target=None) -> bool:
         """剪贴板是图片时存成文件并插入 ``[image-N]`` 占位符。"""
-        dest = ROOT / "data" / "pasted" / f"paste-{int(time.time() * 1000)}.png"
+        dest = data_path("pasted") / f"paste-{int(time.time() * 1000)}.png"
         try:
             path = await asyncio.to_thread(_facade().grab_clipboard_image, dest)
         except Exception:
