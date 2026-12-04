@@ -34,6 +34,7 @@ from alex.ui.app_input import InputMixin
 from alex.ui.app_startup import StartupMixin
 from alex.ui.app_style import APP_CSS
 from alex.ui.app_subagents import SubagentMixin
+from alex.ui.app_tabs import TabsMixin
 from alex.ui.boot import LoadingOverlay
 from alex.ui.constants import ASSISTANT, PROMPT_PLACEHOLDER, USER  # noqa: F401
 from alex.ui.panels import ChatLog, GoalCard, QueueCard
@@ -62,6 +63,7 @@ from alex.ui.widgets import (  # noqa: F401
 
 class AlexApp(
     StartupMixin,
+    TabsMixin,
     EventsMixin,
     ChatMixin,
     SubagentMixin,
@@ -78,7 +80,8 @@ class AlexApp(
         ("/model", "Switch model"),
         ("/permission", "Choose permission mode"),
         ("/settings", "Open settings"),
-        ("/cd", "Browse / change workspace"),
+        ("/cd", "Open a workspace tab"),
+        ("/ws", "List / switch workspaces"),
         ("/init memory", "Clear all memory"),
         ("/reload", "Reload config and tools"),
         ("/image", "Send an image file"),
@@ -91,7 +94,24 @@ class AlexApp(
     ]
 
     BINDINGS = [
-        ("ctrl+t", "cycle_theme", "Theme"),
+        # 工作区标签（浏览器式）：新建 / 关闭 / 直选 / 前后切换。
+        # Windows Terminal 会先吃掉 Ctrl+Tab 与 Ctrl+Shift+数字，这两组
+        # 到不了应用，所以直选用 Alt+数字、前后切换用 Alt+←/→。
+        ("ctrl+t", "new_tab", "New workspace"),
+        ("ctrl+w", "close_tab", "Close tab"),
+        ("alt+left", "tab_prev", "Previous tab"),
+        ("alt+right", "tab_next", "Next tab"),
+        ("alt+1", "select_tab(1)", "Tab 1"),
+        ("alt+2", "select_tab(2)", "Tab 2"),
+        ("alt+3", "select_tab(3)", "Tab 3"),
+        ("alt+4", "select_tab(4)", "Tab 4"),
+        ("alt+5", "select_tab(5)", "Tab 5"),
+        ("alt+6", "select_tab(6)", "Tab 6"),
+        ("alt+7", "select_tab(7)", "Tab 7"),
+        ("alt+8", "select_tab(8)", "Tab 8"),
+        ("alt+9", "select_tab(9)", "Last tab"),
+        # Ctrl+T 交给标签后，主题换到 F2（终端不会拦截功能键）
+        ("f2", "cycle_theme", "Theme"),
         ("ctrl+l", "clear_screen", "Clear"),
         ("ctrl+o", "toggle_debug", "Debug log"),
         ("ctrl+q", "quit", "Quit"),
@@ -125,6 +145,7 @@ class AlexApp(
         self._init_interaction_state()
         self._init_queue_goal_state()
         self._init_settings_state()
+        self._init_tabs_state()
 
     def _init_stream_state(self) -> None:
         # 会话状态的界面投影：历史、流式正文、思考与快照
@@ -263,11 +284,14 @@ class AlexApp(
     # ------------------------------------------------------------------ 布局
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
-            with Horizontal(id="topbar"):
-                yield Static("", id="meta")
-                yield Static("", id="tasks")
-                yield Static("", id="settings-spinner")
-                yield Static("Settings", id="settings-link", classes="source-link")
+            with Vertical(id="topbar"):
+                # 第一行是工作区标签（只有一个标签时折叠），第二行仍是 meta
+                yield Static("", id="tabbar")
+                with Horizontal(id="meta-row"):
+                    yield Static("", id="meta")
+                    yield Static("", id="tasks")
+                    yield Static("", id="settings-spinner")
+                    yield Static("Settings", id="settings-link", classes="source-link")
             yield ChatLog(id="chat")
             # 子代理列表与聊天区共用这块交互区，列表打开时聊天区让位
             yield Vertical(id="subagents")
@@ -299,9 +323,11 @@ class AlexApp(
         self.theme_changed_signal.subscribe(self, self._on_theme_changed)
         self.set_interval(0.15, self._flush_stream)
         self.set_interval(0.2, self._tick_spinner)
+        self.set_interval(0.2, self._tick_tabs_bar)
         self.set_interval(1.0, self._tick_task_status)
         prompt = self.query_one("#prompt", PromptInput)
         prompt.focus()
+        self._refresh_tabs_bar()
         # 初始化（尤其 MCP 子进程）放在后台，界面先渲染出来
         prompt.disabled = True
         self._meta_base = "Starting…"
@@ -367,8 +393,18 @@ def main() -> None:
         import mcp.client.stdio  # noqa: F401  绑定有效的 stderr
     else:
         # daemon 模式下 MCP 跑在 daemon 进程里，TUI 不必预热导入（省约 1.4s）；
-        # 先把 daemon 拉起来，让它的初始化与界面启动并行。
-        prewarm_daemon(ROOT)
+        # 先把 daemon 拉起来，让它的初始化与界面启动并行。预热的是上次
+        # 活动的那个工作区，否则会多拉一个用不上的 daemon。
+        warm = workspace_path()
+        try:
+            saved = _load_ui_state()
+            paths = [Path(str(item)) for item in (saved.get("ws_tabs") or [])]
+            index = int(saved.get("ws_tab_active") or 0)
+            if paths and 0 <= index < len(paths) and paths[index].is_dir():
+                warm = paths[index]
+        except Exception:
+            pass
+        prewarm_daemon(ROOT, warm)
 
     app = AlexApp()
     app._no_daemon = args.no_daemon

@@ -80,10 +80,29 @@ def run_dir() -> Path:
     return data_path("run", install_key())
 
 
-def workspace_key() -> str:
-    """当前工作区的稳定短键；同一个工作区任何时候都算出同一个值。"""
-    raw = os.path.normcase(str(workspace_path())).replace("\\", "/")
+def workspace_key(path: str | Path | None = None) -> str:
+    """工作区的稳定短键；同一个工作区任何时候都算出同一个值。
+
+    不给 ``path`` 时按当前工作区算，所以多标签下每个工作区各有一份
+    会话目录、事件日志与 daemon 注册文件，互不覆盖。
+    """
+    target = Path(path).expanduser() if path is not None else workspace_path()
+    raw = os.path.normcase(str(target)).replace("\\", "/")
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def daemon_file(workspace: str | Path | None = None) -> Path:
+    """某个工作区的 daemon 注册文件。
+
+    一个工作区一个 daemon 进程，注册文件也按工作区命名；同一个安装目录
+    下可以并存多个工作区的 daemon，互不踢下线。
+    """
+    return run_dir() / f"daemon-{workspace_key(workspace)}.json"
+
+
+def daemon_log(workspace: str | Path | None = None) -> Path:
+    """某个工作区的 daemon 日志，出问题时能按标签分辨。"""
+    return run_dir() / f"daemon-{workspace_key(workspace)}.log"
 
 
 def session_dir() -> Path:
@@ -149,12 +168,35 @@ def project_path(key: str) -> Path:
     return ROOT / CONFIG[key]
 
 
+_WORKSPACE_OVERRIDE: Path | None = None
+
+
+def set_workspace_override(path: str | Path | None) -> None:
+    """把当前进程钉在某个工作区（多标签时一个 daemon 进程只管一个工作区）。
+
+    为 ``None`` 时回到配置里的默认工作区。daemon 启动时按 ``--workspace``
+    设一次，之后 ``workspace_path()`` / ``workspace_key()`` / ``session_dir()``
+    全部跟着这个值走，不用把工作区一路参数化到 40 多个调用点。
+    """
+    global _WORKSPACE_OVERRIDE
+    _WORKSPACE_OVERRIDE = (
+        Path(path).expanduser().resolve() if path is not None else None
+    )
+
+
+def workspace_override() -> Path | None:
+    return _WORKSPACE_OVERRIDE
+
+
 def workspace_path(*, create: bool = False) -> Path:
     """当前工作区；未设置时默认使用项目根目录下的 agent_workspace。"""
-    raw = CONFIG.get("workdir") or "agent_workspace"
-    path = Path(raw).expanduser()
-    if not path.is_absolute():
-        path = ROOT / path
+    if _WORKSPACE_OVERRIDE is not None:
+        path = _WORKSPACE_OVERRIDE
+    else:
+        raw = CONFIG.get("workdir") or "agent_workspace"
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = ROOT / path
     if create:
         path.mkdir(parents=True, exist_ok=True)
     return path

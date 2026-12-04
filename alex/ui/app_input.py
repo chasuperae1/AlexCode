@@ -9,7 +9,7 @@ from pathlib import Path
 
 from textual.widgets import OptionList
 
-from alex.config import CONFIG, ROOT, data_path, reload_config, workspace_path
+from alex.config import CONFIG, ROOT, data_path
 from alex.core.images import split_images
 from alex.daemon.client import LinkError
 from alex.screens.permission import PermissionScreen
@@ -91,7 +91,7 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
         if value.startswith("/"):
             self._handle_command(value)
             return
-        text, images = split_images(value, workspace_path())
+        text, images = split_images(value, self._active_workspace())
         images = [*images, *self._pasted_images_in(text)]
         # 本轮用掉的占位符可以从映射里移除，避免长期累积
         for used_token in [token for token in self._pasted_images if token in text]:
@@ -251,24 +251,6 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
             self.notify(str(exc), severity="error", timeout=4)
             return
         self.notify(f"Permission mode: {mode}", timeout=4)
-
-
-
-    def _on_directory_picked(self, path: Path | None) -> None:
-        if path is not None:
-            self.run_worker(self._change_workspace(str(path)), exclusive=True)
-
-    async def _change_workspace(self, raw: str) -> None:
-        if self.link is None:
-            return
-        try:
-            result = await self._rpc("change_workspace", raw=raw)
-        except Exception as exc:
-            self.notify(str(exc), severity="error", timeout=6)
-            return
-        reload_config()  # daemon 侧已写盘，客户端需同步刷新本地 CONFIG
-        self._refresh_meta_line()
-        self.notify(f"Workspace: {result.get('workspace', raw)}", timeout=4)
 
     async def _init_memory(self) -> None:
         if self.link is None:

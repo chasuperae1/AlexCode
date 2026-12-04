@@ -1,0 +1,483 @@
+"""多工作区标签页：一个工作区一个 daemon，标签切换只换连接与界面投影。
+
+浏览器式标签：每个标签对应一个目录，各自连着自己的后台 daemon，所以
+切走之后那个工作区仍然在跑；切回来时用一次 ``snapshot`` 把界面重新铺满。
+
+键位（终端能可靠送到的部分）：
+``Ctrl+T`` 新建 · ``Ctrl+W`` 关闭 · ``Alt+1…8`` 直选 · ``Alt+9`` 最后一个 ·
+``Alt+←/→`` 前后切换。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from rich.text import Text
+
+from alex.config import ROOT, workspace_path
+from alex.daemon.client import DaemonClient, LinkError
+from alex.sound import chime
+from alex.ui.facade import _facade
+from alex.ui.state import _load_ui_state, _save_ui_state
+from alex.ui.view_state import ChatViewState
+
+# 标签行一次最多铺 5 个，多出来的收成 “+N”
+MAX_VISIBLE_TABS = 5
+# 上限只为避免一屏开十几个 daemon；到顶时给提示而不是静默拒绝
+MAX_TABS = 8
+# 标签名超过这个长度就截断，保证一排标签在同一行里放得下
+TAB_NAME_CHARS = 15
+
+
+@dataclass
+class WorkspaceTab:
+    """一个工作区标签。``link`` 为 None 表示还没连上（恢复的历史标签）。"""
+
+    workspace: Path
+    link: Any = None
+    busy: bool = False
+    unread: bool = False
+    need: bool = False
+    failed: bool = False
+
+    @property
+    def name(self) -> str:
+        label = self.workspace.name or self.workspace.drive or str(self.workspace)
+        return label if len(label) <= TAB_NAME_CHARS else label[: TAB_NAME_CHARS - 1] + "…"
+
+
+class TabsMixin:
+    """标签模型、标签行渲染、切换/新建/关闭与后台状态收集。"""
+
+    # ------------------------------------------------------------------ 状态
+    def _init_tabs_state(self) -> None:
+        self._tabs: list[WorkspaceTab] = []
+        self._tab_index = 0
+        self._loading_tabs = False
+
+        saved = _load_ui_state()
+        paths: list[Path] = []
+        for item in saved.get("ws_tabs") or []:
+            try:
+                path = Path(str(item)).expanduser()
+            except (OSError, ValueError):
+                continue
+            if path.is_dir() and path not in paths:
+                paths.append(path)
+        current = workspace_path()
+        if not paths:
+            paths = [current]
+        elif current not in paths:
+            # 配置里的工作区永远有一个标签，否则启动后无处落脚
+            paths.insert(0, current)
+        try:
+            active = int(saved.get("ws_tab_active") or 0)
+        except (TypeError, ValueError):
+            active = 0
+        self._tabs = [WorkspaceTab(workspace=path) for path in paths]
+        self._tab_index = min(max(active, 0), len(self._tabs) - 1)
+        # 启动直接落在上次的活动标签上，不用先闪一下默认工作区
+        self._workspace = str(self._tabs[self._tab_index].workspace) if self._tabs else ""
+
+    def _active_tab(self) -> WorkspaceTab | None:
+        if not self._tabs:
+            return None
+        index = min(max(self._tab_index, 0), len(self._tabs) - 1)
+        return self._tabs[index]
+
+    def _active_workspace(self) -> Path:
+        tab = self._active_tab()
+        return tab.workspace if tab is not None else workspace_path()
+
+    def _save_tabs(self) -> None:
+        _save_ui_state(
+            ws_tabs=[str(tab.workspace) for tab in self._tabs],
+            ws_tab_active=self._tab_index,
+        )
+
+    # ------------------------------------------------------------------ 渲染
+    def _tab_glyph(self, tab: WorkspaceTab, active: bool) -> tuple[str, str]:
+        """标签尾部的状态字形：只用文字色，不加背景块。"""
+        theme = self.current_theme
+        if tab.need:
+            return "!", f"bold {theme.warning}"
+        if tab.busy:
+            frame = self._spinner_frames[
+                self._spinner_index % len(self._spinner_frames)
+            ]
+            return frame, f"bold {theme.accent}"
+        if tab.failed:
+            return "×", f"bold {theme.error}"
+        if tab.unread and not active:
+            return "•", theme.accent
+        return "", ""
+
+    def _tabs_text(self) -> Text:
+        theme = self.current_theme
+        line = Text()
+        visible = self._tabs[:MAX_VISIBLE_TABS]
+        for index, tab in enumerate(visible):
+            active = index == self._tab_index
+            if index:
+                line.append("  ")
+            line.append(
+                "▎",
+                style=f"bold {theme.accent}" if active else theme.secondary,
+            )
+            line.append(
+                f"{index + 1} {tab.name}",
+                style=f"bold {theme.primary}" if active else theme.secondary,
+            )
+            glyph, style = self._tab_glyph(tab, active)
+            if glyph:
+                line.append(f" {glyph}", style=style)
+        if len(self._tabs) > MAX_VISIBLE_TABS:
+            line.append(f"  +{len(self._tabs) - MAX_VISIBLE_TABS}", style=theme.secondary)
+        if len(self._tabs) < MAX_TABS:
+            line.append("  +", style=theme.secondary)
+        return line
+
+    def _refresh_tabs_bar(self) -> None:
+        try:
+            bar = self.query_one("#tabbar")
+        except Exception:  # 控件还没挂上（启动早期）
+            return
+        if len(self._tabs) <= 1:
+            bar.set_class(False, "-visible")
+            bar.update("")
+            return
+        bar.set_class(True, "-visible")
+        bar.update(self._tabs_text())
+
+    def _tick_tabs_bar(self) -> None:
+        """只有有标签在跑时才每帧重画（spinner 要动），否则一行不动。"""
+        if self._tabs and any(tab.busy for tab in self._tabs):
+            self._refresh_tabs_bar()
+
+    # ------------------------------------------------------------------ 连接
+    async def _attach_tab(
+        self, tab: WorkspaceTab, resume: dict | None = None, *, startup: bool = True
+    ) -> None:
+        """连上这个标签的 daemon；事件一律带着标签身份回调。"""
+        link = await _facade().ensure_daemon(
+            ROOT, resume=resume, workspace=tab.workspace
+        )
+        tab.link = link
+        tab.failed = False
+        # 活动标签先挂上 self.link：握手快照会立刻触发一次 describe 预取，
+        # 没挂好就会走进“link 为 None → 重连”的分支
+        if tab is self._active_tab():
+            self.link = link
+        link.on_event(lambda kind, data: self._on_tab_event(tab, kind, data))
+        if isinstance(link, DaemonClient):
+            link.on_close(lambda: self._on_tab_closed(tab))
+            link.on_lost(lambda: self._on_tab_lost(tab))
+        if startup:
+            await link.startup()
+
+    def _on_tab_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
+        """所有连接的事件入口：按标签是不是当前那个决定落到哪里。"""
+        try:
+            self.call_later(self._dispatch_tab_event, tab, kind, data)
+        except Exception:  # 事件循环已关闭
+            self._dispatch_tab_event(tab, kind, data)
+
+    def _dispatch_tab_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
+        if tab is self._active_tab():
+            self._handle_event(kind, data)
+            return
+        self._note_background_event(tab, kind, data)
+
+    def _note_background_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
+        """后台标签只记状态，不碰界面：切回来时快照会把界面重建一次。"""
+        changed = False
+        if kind == "status":
+            busy = bool(data.get("busy"))
+            if tab.busy != busy:
+                tab.busy = busy
+                changed = True
+            if busy and tab.need:
+                tab.need = False
+                changed = True
+        elif kind == "snapshot":
+            payload = data.get("payload") if isinstance(data.get("payload"), dict) else data
+            tab.busy = bool(payload.get("busy"))
+            tab.need = bool(payload.get("pending_confirm") or payload.get("pending_ask"))
+            tab.failed = str(payload.get("phase") or "") == "failed"
+            changed = True
+        elif kind == "exchange_start":
+            tab.busy = True
+            tab.unread = False
+            tab.failed = False
+            changed = True
+        elif kind in {"confirm_request", "ask_request"}:
+            if not tab.need:
+                tab.need = True
+                chime("ask")
+                changed = True
+        elif kind in {"confirm_end", "ask_end"}:
+            if tab.need:
+                tab.need = False
+                changed = True
+        elif kind == "goal_card":
+            awaiting = str(data.get("phase") or "") in {
+                "awaiting_confirmation",
+                "clarifying",
+            }
+            if awaiting != tab.need:
+                tab.need = awaiting
+                if awaiting:
+                    chime("ask")
+                changed = True
+        elif kind == "reply_end":
+            # 一轮结束：等你的提示随之失效（该答的已经答完），记成未读
+            tab.need = False
+            tab.busy = False
+            tab.unread = True
+            changed = True
+        elif kind == "notice":
+            if str(data.get("severity") or "") == "error" and not tab.failed:
+                tab.failed = True
+                changed = True
+        if changed:
+            self._refresh_tabs_bar()
+
+    def _on_tab_closed(self, tab: WorkspaceTab) -> None:
+        tab.link = None
+        if tab is self._active_tab():
+            self._on_link_closed()
+
+    def _on_tab_lost(self, tab: WorkspaceTab) -> None:
+        if tab is self._active_tab():
+            self._on_link_lost()
+            return
+        # 后台标签的连接断了：不动界面，切回来时再重连
+        tab.link = None
+
+    # ------------------------------------------------------------------ 切换
+    def _screen_stack_depth(self) -> int:
+        try:
+            return len(self.screen_stack)
+        except Exception:  # 还没挂到 App 上
+            return 1
+
+    async def _activate_tab(self, index: int, *, force: bool = False) -> None:
+        target = self._tabs[min(max(index, 0), len(self._tabs) - 1)]
+        if target is self._active_tab() and not force and self.link is not None:
+            return
+        if self._screen_stack_depth() > 1:
+            # 设置页 / 目录选择器 / 审批弹窗盖在上面：先让用户处理完再切
+            return
+        if self._permission_pending or self._ask_payload or self._goal_confirming:
+            self.notify(
+                "Answer the pending prompt first",
+                severity="warning",
+                timeout=3,
+            )
+            return
+        if self._rewinding:
+            self.notify(
+                "Busy — wait for the restore to finish",
+                severity="warning",
+                timeout=2,
+            )
+            return
+        # 先连上（此时它还不是活动标签，握手快照只更新徽标），再切投影：
+        # 顺序反了的话旧标签的界面已经被清空，快照却还没到手，会闪一帧空白
+        if not isinstance(target.link, DaemonClient) or not target.link.is_open:
+            try:
+                await self._attach_tab(target)
+            except (LinkError, OSError, asyncio.TimeoutError) as exc:
+                target.failed = True
+                self.notify(
+                    f"Cannot open {target.name}: {exc}",
+                    severity="error",
+                    timeout=6,
+                )
+                self._refresh_tabs_bar()
+                return
+        self._tab_index = self._tabs.index(target)
+        self._save_tabs()
+        self.link = target.link
+        self._workspace = str(target.workspace)
+        self._reset_session_view()
+        try:
+            data = await self.link.rpc("snapshot")
+        except LinkError:
+            await self._reconnect(resume=True)
+            data = await self.link.rpc("snapshot")
+        self._apply_snapshot(data)
+        target.unread = False
+        target.need = False
+        self._refresh_tabs_bar()
+        self._save_tabs()
+
+    def _reset_session_view(self) -> None:
+        """换标签前清掉上一个会话的界面投影，避免两个工作区的内容交织。"""
+        self.view = ChatViewState()
+        self._window_start = None
+        self._window_end = None
+        self._stream_offset = 0
+        self._stream_frozen = []
+        self._stream_frozen_upto = 0
+        self._stream_md = None
+        self._stream_dirty = False
+        self._tool_args = {}
+        self._tool_names = {}
+        self._tool_rows = {}
+        self._thinking_box = None
+        self._thinking_static = None
+        self._concise_card = None
+        self._goal_card_widget = None
+        self._queue_card_widget = None
+        self._live_tool_data.clear()
+        self._live_runs.clear()
+        self._turn_text_streamed = False
+        self._turn_diff_cards = 0
+        self._permission_card = None
+        self._settings_cache = None
+
+    def _tab_step(self, delta: int) -> None:
+        if len(self._tabs) <= 1 or self._screen_stack_depth() > 1:
+            return
+        index = (self._tab_index + delta) % len(self._tabs)
+        self.run_worker(self._activate_tab(index), group="tabs", exclusive=False)
+
+    def action_tab_next(self) -> None:
+        self._tab_step(1)
+
+    def action_tab_prev(self) -> None:
+        self._tab_step(-1)
+
+    def action_select_tab(self, index: int) -> None:
+        if not self._tabs or self._screen_stack_depth() > 1:
+            return
+        target = len(self._tabs) - 1 if index == 9 else index - 1
+        self.run_worker(self._activate_tab(target), group="tabs", exclusive=False)
+
+    # ------------------------------------------------------------------ 新建
+    def action_new_tab(self) -> None:
+        if self._screen_stack_depth() > 1:
+            return
+        if self._no_daemon:
+            self.notify(
+                "--no-daemon runs in-process; tabs need the background session",
+                severity="warning",
+                timeout=4,
+            )
+            return
+        if len(self._tabs) >= MAX_TABS:
+            self.notify(
+                f"Tab limit reached ({MAX_TABS}) — close one first",
+                severity="warning",
+                timeout=4,
+            )
+            return
+        from alex.screens.dir_picker import DirectoryPicker
+
+        self.push_screen(
+            DirectoryPicker(self._active_workspace()),
+            self._on_new_tab_picked,
+        )
+
+    def _on_new_tab_picked(self, path: Path | None) -> None:
+        if path is not None:
+            self.run_worker(self._open_tab(path), group="tabs", exclusive=False)
+
+    async def _open_tab(self, path: Path | str) -> None:
+        """切到已有标签，或新开一个标签并切过去。"""
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            self.notify(f"Bad path: {exc}", severity="error", timeout=4)
+            return
+        if not target.is_dir():
+            self.notify(f"Not a directory: {target}", severity="error", timeout=4)
+            return
+        for index, tab in enumerate(self._tabs):
+            if tab.workspace == target:
+                await self._activate_tab(index, force=True)
+                return
+        if len(self._tabs) >= MAX_TABS:
+            self.notify(
+                f"Tab limit reached ({MAX_TABS}) — close one first",
+                severity="warning",
+                timeout=4,
+            )
+            return
+        self._tabs.append(WorkspaceTab(workspace=target))
+        self._save_tabs()
+        self._refresh_tabs_bar()
+        await self._activate_tab(len(self._tabs) - 1, force=True)
+
+    # ------------------------------------------------------------------ 关闭
+    def action_close_tab(self) -> None:
+        if self._screen_stack_depth() > 1:
+            return
+        tab = self._active_tab()
+        if tab is None:
+            return
+        if len(self._tabs) == 1:
+            self.notify("Last workspace — Ctrl+Q to quit", timeout=3)
+            return
+        if tab.busy:
+            # 直接拒绝：关闭一个还在跑的标签，用户多半只是想切走
+            self.notify(
+                f"{tab.name} is still running — Esc stops it, or switch away",
+                severity="warning",
+                timeout=4,
+            )
+            return
+        self.run_worker(self._close_tab(tab), group="tabs", exclusive=False)
+
+    async def _close_tab(self, tab: WorkspaceTab) -> None:
+        index = self._tabs.index(tab)
+        link = tab.link
+        if isinstance(link, DaemonClient):
+            try:
+                await link.close()
+            except Exception:
+                pass
+        self._tabs.remove(tab)
+        active = min(index, len(self._tabs) - 1) if index <= self._tab_index else self._tab_index
+        if index < self._tab_index:
+            active = self._tab_index - 1
+        self._tab_index = max(active, 0)
+        self._save_tabs()
+        self._refresh_tabs_bar()
+        await self._activate_tab(self._tab_index, force=True)
+
+    # ------------------------------------------------------------------ 恢复
+    async def _attach_restored_tabs(self) -> None:
+        """启动后把上次开着的标签接回来看状态；没 daemon 的等切过去再起。"""
+        from alex.config import daemon_file
+        from alex.daemon.protocol import read_session_file
+
+        for tab in list(self._tabs):
+            if tab is self._active_tab() or tab.link is not None:
+                continue
+            # 只有上次真的留下过 daemon 才值得连：连不上就不再为它拉起进程
+            if read_session_file(daemon_file(tab.workspace)) is None:
+                continue
+            try:
+                await self._attach_tab(tab)
+            except Exception:
+                tab.failed = True
+        self._refresh_tabs_bar()
+
+    def _tabs_summary(self) -> str:
+        rows = []
+        for index, tab in enumerate(self._tabs):
+            state = "running" if tab.busy else "idle"
+            if tab.need:
+                state = "needs you"
+            elif tab.unread and index != self._tab_index:
+                state = "unread"
+            elif tab.failed:
+                state = "failed"
+            mark = "▎" if index == self._tab_index else " "
+            rows.append(f"{mark}{index + 1} {tab.workspace}  [{state}]")
+        return "\n".join(rows)

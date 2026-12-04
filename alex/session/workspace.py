@@ -16,6 +16,7 @@ from alex.config import (
     project_path,
     reload_config,
     save_config,
+    set_workspace_override,
     split_key,
     toggle_key,
     workspace_path,
@@ -89,6 +90,9 @@ class WorkspaceMixin:
             raise SessionError("internal", f"Cannot use workspace: {exc}") from exc
         CONFIG["workdir"] = str(target)
         save_config()
+        # 进程被钉在某个工作区时，切换要同步覆盖值，否则 workspace_path()
+        # 仍然返回旧目录，快照与会话目录会算错。
+        set_workspace_override(target)
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         refreshed = False

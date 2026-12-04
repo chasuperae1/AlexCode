@@ -14,6 +14,17 @@ APP_CSS = """
         padding: 0 1;
         margin-top: 1;
     }
+    /* 工作区标签行：只有一个标签时折叠，省下这一行给聊天区 */
+    #tabbar {
+        width: 1fr;
+        height: 1;
+        color: $secondary;
+        display: none;
+    }
+    #tabbar.-visible { display: block; }
+    #meta-row {
+        height: 1;
+    }
     #meta {
         width: 1fr;
         height: 1;

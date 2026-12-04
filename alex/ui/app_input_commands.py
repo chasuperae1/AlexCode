@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from alex.config import workspace_path
 from alex.core.images import split_images
 from alex.screens.dir_picker import DirectoryPicker
 
@@ -17,6 +16,8 @@ class InputCommandMixin:
         "/permission": "_cmd_permission",
         "/settings": "_cmd_settings",
         "/cd": "_cmd_cd",
+        "/ws": "_cmd_ws",
+        "/tabs": "_cmd_ws",
         "/init": "_cmd_init",
         "/help": "_cmd_help",
         "/reload": "_cmd_reload",
@@ -83,15 +84,47 @@ class InputCommandMixin:
         self._open_settings()
 
     def _cmd_cd(self, arg: str) -> None:
-        if self._reject_when_busy("change workspace"):
-            return
+        """打开/切换工作区标签（不再就地改写当前会话的目录）。"""
         if arg:
-            self.run_worker(self._change_workspace(arg), exclusive=True)
+            self.run_worker(self._open_tab(arg), group="tabs", exclusive=False)
         else:
             self.push_screen(
-                DirectoryPicker(workspace_path(create=True)),
-                self._on_directory_picked,
+                DirectoryPicker(self._active_workspace()),
+                self._on_new_tab_picked,
             )
+
+    def _cmd_ws(self, arg: str) -> None:
+        """``/ws`` 列标签；``/ws <n>`` 切过去；``/ws new <path>`` 新开；``/ws close`` 关掉当前。"""
+        parts = arg.split(maxsplit=1)
+        if not parts:
+            self.notify(
+                self._tabs_summary()
+                + "\n/ws <n> switch · /ws new <path> · /ws close · Ctrl+T new · Ctrl+W close",
+                title="Workspaces",
+                timeout=8,
+            )
+            return
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if head == "new":
+            if not rest:
+                self.notify("Usage: /ws new <path>", severity="warning", timeout=3)
+            else:
+                self.run_worker(self._open_tab(rest), group="tabs", exclusive=False)
+        elif head in {"close", "x"}:
+            self.action_close_tab()
+        elif head.isdigit():
+            index = int(head)
+            if 1 <= index <= len(self._tabs):
+                self.run_worker(self._activate_tab(index - 1), group="tabs")
+            else:
+                self.notify(
+                    f"No tab {index} (have {len(self._tabs)})",
+                    severity="warning",
+                    timeout=3,
+                )
+        else:
+            self.run_worker(self._open_tab(rest or head), group="tabs", exclusive=False)
 
     def _cmd_init(self, arg: str) -> None:
         if arg.lower() != "memory":
@@ -105,7 +138,10 @@ class InputCommandMixin:
         self.notify(
             "/model choose model & reasoning · /permission choose permission mode"
             " · /settings skills / rules / memory / tokens / MCP"
-            " · /cd browse workspace · /init memory clear memory"
+            " · Ctrl+T new workspace tab · Ctrl+W close tab · Alt+1…9 / Alt+←→ switch"
+            " · /ws list & switch workspaces · F2 theme"
+            " · /cd open a workspace tab (no argument: browse)"
+            " · /init memory clear memory"
             " · paste an image path or /image <path> [prompt]"
             " · F6 / Alt+V / Ctrl+V paste clipboard screenshot"
             " · click a user message to restore it"
@@ -132,7 +168,7 @@ class InputCommandMixin:
                 timeout=4,
             )
             return
-        text, images = split_images(arg, workspace_path())
+        text, images = split_images(arg, self._active_workspace())
         if not images:
             self.notify(
                 f"Image not found: {arg.split()[0]}",

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from alex.config import run_dir
+from alex.config import daemon_file, daemon_log, workspace_path
 
 from alex.daemon.protocol import (
     CLIENT_PING_SECONDS,
@@ -415,16 +415,24 @@ class DaemonClient:
             pass
 
 
-def _spawn_daemon(root: Path) -> None:
+def _spawn_daemon(root: Path, workspace: Path) -> None:
     """以脱离控制台的方式拉起 daemon，关掉 cmd 不影响它。"""
-    log_path = run_dir() / "daemon.log"
+    log_path = daemon_log(workspace)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab", buffering=0)
     flags = 0
     if os.name == "nt":
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
-        [sys.executable, "-m", "alex.daemon", "--root", str(root)],
+        [
+            sys.executable,
+            "-m",
+            "alex.daemon",
+            "--root",
+            str(root),
+            "--workspace",
+            str(workspace),
+        ],
         cwd=str(root),
         stdin=subprocess.DEVNULL,
         stdout=log,
@@ -434,10 +442,11 @@ def _spawn_daemon(root: Path) -> None:
     )
 
 
-def prewarm_daemon(root: Path) -> None:
+def prewarm_daemon(root: Path, workspace: Path | None = None) -> None:
     """界面启动前先拉起 daemon：它的导入与初始化可与 TUI 启动并行。"""
-    if read_session_file(run_dir() / "daemon.json") is None:
-        _spawn_daemon(root)
+    target = workspace or workspace_path()
+    if read_session_file(daemon_file(target)) is None:
+        _spawn_daemon(root, target)
 
 
 def _is_stale(info: SessionInfo) -> bool:
@@ -519,15 +528,23 @@ async def ensure_daemon(
     timeout: float = 25.0,
     *,
     resume: dict[str, Any] | None = None,
+    workspace: Path | str | None = None,
 ) -> DaemonClient:
-    """连接已有 daemon；源码已更新或没有则拉起新实例。
+    """连接某个工作区已有的 daemon；源码已更新或没有则拉起新实例。
+
+    一个工作区一个 daemon：注册文件、锁、日志都按工作区键命名，多个
+    标签各自连接自己的 daemon，互不打断正在跑的回复。
 
     ``resume`` 是上次连接的令牌：同一个 daemon 还在时用它补事件，
     否则退回完整快照。
     """
-    session_path = run_dir() / "daemon.json"
+    target = Path(workspace).expanduser().resolve() if workspace else workspace_path()
+    session_path = daemon_file(target)
     info = read_session_file(session_path)
-    if info is not None and _is_stale(info):
+    if info is not None and (
+        _is_stale(info)
+        or (info.workspace and Path(info.workspace) != target)
+    ):
         await _retire_daemon(info)
         info = None
     if info is not None:
@@ -536,7 +553,7 @@ async def ensure_daemon(
         except LinkError as exc:  # 旧 daemon 已连不上：记一笔后拉起新的
             print(f"[alex] reconnect failed, spawning daemon: {exc!r}", file=sys.stderr)
 
-    _spawn_daemon(root)
+    _spawn_daemon(root, target)
     deadline = time.monotonic() + timeout
     last_spawn = time.monotonic()
     while time.monotonic() < deadline:
@@ -546,11 +563,13 @@ async def ensure_daemon(
             # 单实例锁可能被尚未退出的旧 daemon 占着，新实例会立即退出；
             # 一段时间仍没有会话文件就再拉一次，避免空等到超时
             if time.monotonic() - last_spawn >= 5.0:
-                _spawn_daemon(root)
+                _spawn_daemon(root, target)
                 last_spawn = time.monotonic()
             continue
         try:
             return await DaemonClient.connect(info, resume=resume)
         except LinkError:
             continue
-    raise LinkError(f"daemon did not start; see {run_dir() / 'daemon.log'}")
+    raise LinkError(
+        f"daemon did not start for {target}; see {daemon_log(target)}"
+    )

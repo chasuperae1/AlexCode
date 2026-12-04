@@ -3,6 +3,22 @@
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Multi-workspace tabs: one daemon per workspace, `Ctrl+T` opens a workspace, `Ctrl+W` closes it,
+  `Alt+1…9` / `Alt+←→` switch, `/ws` lists and switches. Switching away never stops a running
+  reply: the daemon keeps working without a client and the tab badge shows running / needs-you /
+  unread / failed. Tabs and the active one are remembered across restarts.
+- `--workspace` for `python -m alex.daemon`; session registration, single-instance lock and event
+  logs are keyed per workspace, so several workspaces can run at the same time.
+
+### Changed
+
+- `/cd` now opens or switches to a workspace tab instead of rebuilding the current session's
+  working directory; theme cycling moved from `Ctrl+T` to `F2`.
+
 ## [0.1.0] - 2026-11-23
 
 First public release. Development had been local and private until now; this version adds the

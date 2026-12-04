@@ -70,15 +70,17 @@ class SessionInfo:
     started_at: float
     version: int = PROTOCOL_VERSION
     stamp: str = ""
+    workspace: str = ""
 
     @classmethod
-    def new(cls, port: int) -> "SessionInfo":
+    def new(cls, port: int, workspace: str = "") -> "SessionInfo":
         return cls(
             port=port,
             token=secrets.token_hex(16),
             pid=os.getpid(),
             started_at=time.time(),
             stamp=source_stamp(),
+            workspace=workspace,
         )
 
     def to_dict(self) -> dict[str, Any]:

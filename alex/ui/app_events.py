@@ -8,7 +8,7 @@ from pathlib import Path
 from rich.text import Text
 
 from alex.config import reload_config
-from alex.daemon.client import LinkError
+from alex.daemon.client import DaemonClient, LinkError
 from alex.screens.ask_choice import AskChoice
 from alex.screens.confirm import DENY
 from alex.sound import chime
@@ -432,8 +432,21 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self._maybe_trim_window()
 
     async def on_unmount(self) -> None:
-        if self.link is not None:
-            await self.link.close()
+        # 每个标签各连着一个 daemon：退出时全部关掉，没在干活的 daemon
+        # 会在宽限期后自己退出，正在跑的会继续跑完
+        for tab in getattr(self, "_tabs", []):
+            link = getattr(tab, "link", None)
+            if isinstance(link, DaemonClient):
+                try:
+                    await link.close()
+                except Exception:
+                    pass
+            tab.link = None
+        if isinstance(self.link, DaemonClient):
+            try:
+                await self.link.close()
+            except Exception:
+                pass
 
     def on_resize(self, event) -> None:
         """窄屏时压缩聊天区左右留白。"""

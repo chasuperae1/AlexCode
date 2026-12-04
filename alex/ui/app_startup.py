@@ -55,11 +55,17 @@ class StartupMixin:
     async def _initialize(self) -> None:
         """连接会话（后台 daemon 或同进程），之后全部由事件驱动渲染。"""
         self._boot_set("daemon", "active", "connecting…")
+        tab = self._active_tab()
         try:
             if self._no_daemon:
                 self.link = LocalLink.create()
+                if tab is not None:
+                    tab.link = self.link
             else:
-                self.link = await _facade().ensure_daemon(ROOT)
+                if tab is None:
+                    raise LinkError("no workspace tab")
+                await self._attach_tab(tab)
+                self.link = tab.link
         except (LinkError, OSError, asyncio.TimeoutError) as exc:
             self._init_failed(str(exc))
             return
@@ -68,14 +74,19 @@ class StartupMixin:
             "done",
             "in-process" if isinstance(self.link, LocalLink) else "connected",
         )
-        self.link.on_event(self._on_session_event)
-        if isinstance(self.link, DaemonClient):
-            self.link.on_close(self._on_link_closed)
-            self.link.on_lost(self._on_link_lost)
         try:
-            await self.link.startup()
+            if isinstance(self.link, LocalLink):
+                self.link.on_event(self._on_session_event)
+                # 同进程模式没有握手：startup 会自己发一次 snapshot
+                await self.link.startup()
+            # 后台 daemon：_attach_tab 已经订阅事件并等过握手快照，不再重放一次
         except Exception as exc:
             self._init_failed(str(exc))
+            return
+        # 上次开着的其它标签：先接回来只更新状态徽标，等切过去再铺界面
+        if not self._no_daemon:
+            self.run_worker(self._attach_restored_tabs(), group="tabs")
+        self._refresh_tabs_bar()
 
     def _init_failed(self, message: str) -> None:
         """初始化失败：必须解除遮罩，否则界面永远停在连接中。"""
@@ -138,31 +149,29 @@ class StartupMixin:
         断链与 RPC 失败可能同时触发重连，用锁串行化，避免两条连接互相顶掉。
         """
         async with self._link_lock:
-            if isinstance(self.link, DaemonClient) and self.link.is_open:
+            tab = self._active_tab()
+            if tab is None:
+                raise LinkError("no workspace tab")
+            current = tab.link
+            if isinstance(current, DaemonClient) and current.is_open:
                 return  # 并发的另一次重连已经建好连接
-            old = self.link
             token = (
-                old.resume_token()
-                if resume and isinstance(old, DaemonClient)
+                current.resume_token()
+                if resume and isinstance(current, DaemonClient)
                 else None
             )
-            if isinstance(old, DaemonClient):
+            if isinstance(current, DaemonClient):
                 try:
-                    await old.close()
+                    await current.close()
                 except Exception:
                     pass
+            tab.link = None
             try:
-                if token is not None:
-                    self.link = await _facade().ensure_daemon(ROOT, resume=token)
-                else:
-                    self.link = await _facade().ensure_daemon(ROOT)
+                await self._attach_tab(tab, resume=token, startup=False)
             except (LinkError, OSError, asyncio.TimeoutError) as exc:
                 self.link = None
                 raise LinkError(f"reconnect failed: {exc}") from exc
-            self.link.on_event(self._on_session_event)
-            if isinstance(self.link, DaemonClient):
-                self.link.on_close(self._on_link_closed)
-                self.link.on_lost(self._on_link_lost)
+            self.link = tab.link
             await self.link.startup()
         self.notify("Reconnected to the background session", timeout=2)
 

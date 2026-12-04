@@ -19,7 +19,16 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from alex.config import CONFIG, ROOT, data_path, run_dir, workspace_key
+from alex.config import (
+    CONFIG,
+    ROOT,
+    daemon_file,
+    daemon_log,
+    data_path,
+    set_workspace_override,
+    workspace_key,
+    workspace_path,
+)
 from alex.daemon.protocol import (
     EVENT_BUFFER_SIZE,
     MAX_LINE_BYTES,
@@ -92,8 +101,17 @@ class _Client:
 
 
 class Daemon:
-    def __init__(self, root: Path, session: AgentSession | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        session: AgentSession | None = None,
+        workspace: Path | None = None,
+    ) -> None:
         self.root = root
+        # 一个 daemon 进程只服务一个工作区；注册文件、锁、日志都按它命名，
+        # 多个工作区的 daemon 才能同时活着而不互相踢。
+        self.workspace = Path(workspace).resolve() if workspace else workspace_path()
+        self.session_path = daemon_file(self.workspace)
         self.session = session or AgentSession(self._emit)
         if session is not None:
             session.emit = self._emit
@@ -372,7 +390,7 @@ class Daemon:
         if self._log_file is not None:
             self._close_log_file()
         if self.info is not None:
-            clear_session_file(run_dir() / "daemon.json", pid=os.getpid())
+            clear_session_file(self.session_path, pid=os.getpid())
         # 队列里剩下的事件写完再退出，避免最后几条日志丢掉
         await self._close_log()
 
@@ -496,7 +514,7 @@ class Daemon:
 
     # ------------------------------------------------------------ 主流程
     async def run(self) -> None:
-        self._log_dir = data_path("sessions", workspace_key(), "events")
+        self._log_dir = data_path("sessions", workspace_key(self.workspace), "events")
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._log_queue = asyncio.Queue(maxsize=LOG_QUEUE_SIZE)
         self._log_task = asyncio.create_task(
@@ -509,8 +527,8 @@ class Daemon:
             self._handle_client, "127.0.0.1", 0, limit=MAX_LINE_BYTES
         )
         port = self._server.sockets[0].getsockname()[1]
-        self.info = SessionInfo.new(port)
-        write_session_file(run_dir() / "daemon.json", self.info)
+        self.info = SessionInfo.new(port, str(self.workspace))
+        write_session_file(self.session_path, self.info)
 
         init_task = asyncio.create_task(self.session.initialize())
         watchdog = asyncio.create_task(self._idle_watchdog())
@@ -525,9 +543,7 @@ class Daemon:
                 self._server.close()
             await self._close_log()
             if self.info is not None:
-                clear_session_file(
-                    run_dir() / "daemon.json", pid=os.getpid()
-                )
+                clear_session_file(self.session_path, pid=os.getpid())
 
     async def _idle_watchdog(self) -> None:
         """长时间没有任何客户端连接时退出，避免拉起失败后留下僵尸进程。"""
@@ -536,10 +552,10 @@ class Daemon:
             await self.shutdown("no_client")
 
 
-def _acquire_lock(root: Path):
-    """同机同项目只允许一个 daemon。"""
+def _acquire_lock(root: Path, workspace: Path):
+    """同一个安装目录下的同一个工作区只允许一个 daemon。"""
     name = "Local\\AlexDaemon-" + hashlib.sha1(
-        str(root).encode("utf-8")
+        f"{root}|{workspace_key(workspace)}".encode("utf-8")
     ).hexdigest()[:16]
     if os.name == "nt":
         handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
@@ -552,22 +568,32 @@ def _acquire_lock(root: Path):
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="alex.daemon")
     parser.add_argument("--root", default=str(ROOT))
+    # 每个工作区一个 daemon：不给时退回配置里的默认工作区
+    parser.add_argument("--workspace", default=None)
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
+    workspace = (
+        Path(args.workspace).expanduser().resolve()
+        if args.workspace
+        else workspace_path()
+    )
+    workspace.mkdir(parents=True, exist_ok=True)
+    # 进程级钉死工作区，后面所有 workspace_path()/session_dir() 都跟着它
+    set_workspace_override(workspace)
 
-    log_path = run_dir() / "daemon.log"
+    log_path = daemon_log(workspace)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "a", encoding="utf-8", buffering=1)
     sys.stderr = log_file
     # 这里已是真实文件句柄，MCP 的 stdio 客户端在 build_mcps 时再导入即可，
     # 不必提前预热阻塞 daemon.json 的发布。
 
-    lock = _acquire_lock(root)
+    lock = _acquire_lock(root, workspace)
     if lock is None:
         print("[alex] daemon lock held by another instance; exiting", flush=True)
         return
 
-    daemon = Daemon(root)
+    daemon = Daemon(root, workspace=workspace)
     try:
         asyncio.run(daemon.run())
     except KeyboardInterrupt:  # Ctrl+C 退出属正常
