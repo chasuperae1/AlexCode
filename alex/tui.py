@@ -284,9 +284,9 @@ class AlexApp(
     # ------------------------------------------------------------------ 布局
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
+            # 标签行是窗口的第一层壳，落在信息框外面
+            yield Static("", id="tabbar")
             with Vertical(id="topbar"):
-                # 第一行是工作区标签（只有一个标签时折叠），第二行仍是 meta
-                yield Static("", id="tabbar")
                 with Horizontal(id="meta-row"):
                     yield Static("", id="meta")
                     yield Static("", id="tasks")

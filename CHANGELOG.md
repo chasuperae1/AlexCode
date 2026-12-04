@@ -13,6 +13,11 @@ Semantic Versioning.
   Switching away never stops a running reply: the daemon keeps working without a client and the
   tab badge shows running / needs-you / unread / failed. Tabs and the active one are remembered
   across restarts.
+- Each tab carries its own `×` (only when there is more than one workspace) to close that specific
+  workspace; closing a tab that is still running is refused, same as `Ctrl+W`.
+- Badge glyphs are explicit now: braille spinner while running, `?` when the workspace is waiting for
+  a choice or a confirmation, filled `●` once it finished and you have not looked at it yet, `✗` on
+  failure.
 - `--workspace` for `python -m alex.daemon`; session registration, single-instance lock and event
   logs are keyed per workspace, so several workspaces can run at the same time.
 
@@ -20,6 +25,21 @@ Semantic Versioning.
 
 - `/cd` now opens or switches to a workspace tab instead of rebuilding the current session's
   working directory; theme cycling moved from `Ctrl+T` to `F2`.
+- The tab strip got a readable active state: the current workspace is drawn as a solid accent
+  block with dark text, the others stay muted, one space between name and `×`, two between tabs.
+- The workspace tab strip moved out of the top info box: it now sits directly under the
+  window edge as its own layer, and the box only wraps the model / approval / path row.
+  Same chrome height, clearer hierarchy (tabs are the window shell, the box is state).
+- The bottom chrome no longer reserves blank rows: the gap above `Jump to latest`, the gap
+  around the status bar and the gap under it are gone, so the chat log gains three rows on the
+  same terminal height (24 → 27 rows on a 40-row window).
+
+### Fixed
+
+- The background daemon is spawned with a hidden console (`CREATE_NO_WINDOW` instead of
+  `DETACHED_PROCESS`), so the stdio MCP servers it starts inherit that console instead of each
+  getting a brand-new console window. Launching Alex (or opening a new workspace tab) no longer
+  leaves extra black `cmd` windows on screen.
 
 ## [0.1.0] - 2026-11-23
 

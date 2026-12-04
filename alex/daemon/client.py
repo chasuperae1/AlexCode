@@ -416,13 +416,19 @@ class DaemonClient:
 
 
 def _spawn_daemon(root: Path, workspace: Path) -> None:
-    """以脱离控制台的方式拉起 daemon，关掉 cmd 不影响它。"""
+    """拉起 daemon：关掉 cmd 不影响它，也不给它任何可见的控制台窗口。
+
+    这里不能用 DETACHED_PROCESS：那样 daemon 完全没有控制台，它再拉起
+    stdio MCP 子进程时 Windows 会给每个子进程分配一个新的控制台，于是
+    桌面上多出几个黑屏的 cmd 窗口。CREATE_NO_WINDOW 给 daemon 一个隐藏
+    的控制台，子进程继承同一个控制台，就不会再弹窗。
+    """
     log_path = daemon_log(workspace)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab", buffering=0)
     flags = 0
     if os.name == "nt":
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
         [
             sys.executable,

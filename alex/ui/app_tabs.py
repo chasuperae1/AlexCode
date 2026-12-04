@@ -30,6 +30,8 @@ MAX_VISIBLE_TABS = 5
 MAX_TABS = 8
 # 标签名超过这个长度就截断，保证一排标签在同一行里放得下
 TAB_NAME_CHARS = 15
+# 标签行贴着窗口顶边，缩进两格后正好和框里的 meta 文本同列
+TABBAR_INSET = 2
 
 
 @dataclass
@@ -59,6 +61,7 @@ class TabsMixin:
         self._loading_tabs = False
         # 标签行的可点击区域（列区间 → 标签下标；-1 是 +，-2 是 +N）
         self._tab_hits: list[tuple[int, int, int]] = []
+        self._tab_close_hits: list[tuple[int, int, int]] = []
         self._tab_new_hit: tuple[int, int] | None = None
         self._tab_more_hit: tuple[int, int] | None = None
 
@@ -104,19 +107,22 @@ class TabsMixin:
 
     # ------------------------------------------------------------------ 渲染
     def _tab_glyph(self, tab: WorkspaceTab, active: bool) -> tuple[str, str]:
-        """标签尾部的状态字形：只用文字色，不加背景块。"""
+        """标签尾部的状态字形：只用文字色，不加背景块。
+
+        在跑 → 盲文转圈；等你在选择/确认 → ``?``；跑完了还没看 → 实心圆点。
+        """
         theme = self.current_theme
         if tab.need:
-            return "!", f"bold {theme.warning}"
+            return "?", f"bold {theme.warning}"
         if tab.busy:
             frame = self._spinner_frames[
                 self._spinner_index % len(self._spinner_frames)
             ]
             return frame, f"bold {theme.accent}"
         if tab.failed:
-            return "×", f"bold {theme.error}"
+            return "✗", f"bold {theme.error}"
         if tab.unread and not active:
-            return "•", theme.accent
+            return "●", theme.accent
         return "", ""
 
     def _tabs_text(self) -> Text:
@@ -124,9 +130,17 @@ class TabsMixin:
         theme = self.current_theme
         line = Text()
         hits: list[tuple[int, int, int]] = []
+        close_hits: list[tuple[int, int, int]] = []
         self._tab_new_hit = None
         self._tab_more_hit = None
-        col = 0
+        self._tab_close_hits = []
+        # 标签行在信息框外面，往里缩两格，和框里的 meta 文本对齐
+        inset = TABBAR_INSET
+        if inset:
+            line.append(" " * inset)
+        col = inset
+        # 只有一个工作区时不给叉号：关掉它就没有界面了
+        closable = len(self._tabs) > 1
         visible = self._tabs[:MAX_VISIBLE_TABS]
         for index, tab in enumerate(visible):
             active = index == self._tab_index
@@ -134,19 +148,21 @@ class TabsMixin:
                 line.append("  ")
                 col += 2
             start = col
-            line.append(
-                "▎",
-                style=f"bold {theme.accent}" if active else theme.secondary,
-            )
-            label = f"{index + 1} {tab.name}"
-            line.append(
-                label,
-                style=f"bold {theme.primary}" if active else theme.secondary,
-            )
-            col += 1 + len(label)
+            # 活动标签铺一条底色：别的标签都是灰字，当前这个是一块“亮片”
+            if active:
+                label = f" {index + 1} {tab.name} "
+                line.append(label, style=f"bold {theme.background} on {theme.accent}")
+            else:
+                label = f" {index + 1} {tab.name}"
+                line.append(label, style=theme.secondary)
+            col += len(label)
             glyph, style = self._tab_glyph(tab, active)
             if glyph:
                 line.append(f" {glyph}", style=style)
+                col += 2
+            if closable:
+                line.append(" ×", style=theme.secondary)
+                close_hits.append((col, col + 2, index))
                 col += 2
             hits.append((start, col, index))
         if len(self._tabs) > MAX_VISIBLE_TABS:
@@ -161,6 +177,7 @@ class TabsMixin:
             line.append(plus, style=theme.secondary)
             col += len(plus)
         self._tab_hits = hits
+        self._tab_close_hits = close_hits
         return line
 
     def _refresh_tabs_bar(self) -> None:
@@ -173,10 +190,14 @@ class TabsMixin:
         bar.update(self._tabs_text())
 
     def _on_tabbar_click(self, event) -> None:
-        """点标签切过去；点末尾 + 新建；点 +N 列出全部标签。"""
+        """点 × 关掉那个标签；点标签切过去；点末尾 + 新建；点 +N 列出全部。"""
         if self._screen_stack_depth() > 1:
             return
         x = int(event.x)
+        for start, end, index in self._tab_close_hits:
+            if start <= x < end:
+                self._close_tab_at(index)
+                return
         for start, end, index in self._tab_hits:
             if start <= x < end:
                 if index != self._tab_index:
@@ -460,12 +481,18 @@ class TabsMixin:
     def action_close_tab(self) -> None:
         if self._screen_stack_depth() > 1:
             return
-        tab = self._active_tab()
-        if tab is None:
+        self._close_tab_at(self._tab_index)
+
+    def _close_tab_at(self, index: int) -> None:
+        """关掉第 ``index`` 个标签：叉号点哪关哪，Ctrl+W 关当前。"""
+        if self._screen_stack_depth() > 1:
             return
-        if len(self._tabs) == 1:
+        if len(self._tabs) <= 1:
             self.notify("Last workspace — Ctrl+Q to quit", timeout=3)
             return
+        if not 0 <= index < len(self._tabs):
+            return
+        tab = self._tabs[index]
         if tab.busy:
             # 直接拒绝：关闭一个还在跑的标签，用户多半只是想切走
             self.notify(
@@ -478,6 +505,7 @@ class TabsMixin:
 
     async def _close_tab(self, tab: WorkspaceTab) -> None:
         index = self._tabs.index(tab)
+        was_active = tab is self._active_tab()
         link = tab.link
         if isinstance(link, DaemonClient):
             try:
@@ -485,10 +513,14 @@ class TabsMixin:
             except Exception:
                 pass
         self._tabs.remove(tab)
-        active = min(index, len(self._tabs) - 1) if index <= self._tab_index else self._tab_index
         if index < self._tab_index:
-            active = self._tab_index - 1
-        self._tab_index = max(active, 0)
+            self._tab_index -= 1
+        self._save_tabs()
+        self._refresh_tabs_bar()
+        if not was_active:
+            # 关的是旁边的标签：当前界面不动，只把编号和落盘的状态收一下
+            return
+        self._tab_index = min(index, len(self._tabs) - 1)
         self._save_tabs()
         self._refresh_tabs_bar()
         await self._activate_tab(self._tab_index, force=True)

@@ -8,13 +8,13 @@ APP_CSS = """
         height: 1fr;
         padding: 0;
     }
+    /* 信息框：标签行已经移到框外，这里只包 model / 审批 / 路径这一行 */
     #topbar {
         height: auto;
         border: round $primary 30%;
         padding: 0 1;
-        margin-top: 1;
     }
-    /* 工作区标签行：只有一个标签时折叠，省下这一行给聊天区 */
+    /* 工作区标签行：窗口最上面一层壳，在信息框外面，常驻可点 */
     #tabbar {
         width: 1fr;
         height: 1;
@@ -74,7 +74,7 @@ APP_CSS = """
         border: round $primary 30%;
         margin-top: 1;
     }
-    #bottom { height: auto; background: $background; margin-top: 1; }
+    #bottom { height: auto; background: $background; }
     #commands {
         height: auto;
         max-height: 8;
@@ -108,7 +108,6 @@ APP_CSS = """
     #statusbar {
         height: 1;
         padding: 0 1;
-        margin: 1 0 1 0;
     }
     #workspace-line {
         width: 1fr;
