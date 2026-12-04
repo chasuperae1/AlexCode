@@ -8,9 +8,11 @@ Semantic Versioning.
 ### Added
 
 - Multi-workspace tabs: one daemon per workspace, `Ctrl+T` opens a workspace, `Ctrl+W` closes it,
-  `Alt+1…9` / `Alt+←→` switch, `/ws` lists and switches. Switching away never stops a running
-  reply: the daemon keeps working without a client and the tab badge shows running / needs-you /
-  unread / failed. Tabs and the active one are remembered across restarts.
+  `Alt+1…9` / `Alt+←→` switch, `/ws` lists and switches. The tab row is always visible: clicking a
+  tab switches to it, the trailing `+` opens a workspace, `+N` lists the tabs that did not fit.
+  Switching away never stops a running reply: the daemon keeps working without a client and the
+  tab badge shows running / needs-you / unread / failed. Tabs and the active one are remembered
+  across restarts.
 - `--workspace` for `python -m alex.daemon`; session registration, single-instance lock and event
   logs are keyed per workspace, so several workspaces can run at the same time.
 

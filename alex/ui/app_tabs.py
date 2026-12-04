@@ -57,6 +57,10 @@ class TabsMixin:
         self._tabs: list[WorkspaceTab] = []
         self._tab_index = 0
         self._loading_tabs = False
+        # 标签行的可点击区域（列区间 → 标签下标；-1 是 +，-2 是 +N）
+        self._tab_hits: list[tuple[int, int, int]] = []
+        self._tab_new_hit: tuple[int, int] | None = None
+        self._tab_more_hit: tuple[int, int] | None = None
 
         saved = _load_ui_state()
         paths: list[Path] = []
@@ -116,28 +120,46 @@ class TabsMixin:
         return "", ""
 
     def _tabs_text(self) -> Text:
+        """画出标签行，同时记下每一段的列区间：鼠标点击靠它命中。"""
         theme = self.current_theme
         line = Text()
+        hits: list[tuple[int, int, int]] = []
+        self._tab_new_hit = None
+        self._tab_more_hit = None
+        col = 0
         visible = self._tabs[:MAX_VISIBLE_TABS]
         for index, tab in enumerate(visible):
             active = index == self._tab_index
             if index:
                 line.append("  ")
+                col += 2
+            start = col
             line.append(
                 "▎",
                 style=f"bold {theme.accent}" if active else theme.secondary,
             )
+            label = f"{index + 1} {tab.name}"
             line.append(
-                f"{index + 1} {tab.name}",
+                label,
                 style=f"bold {theme.primary}" if active else theme.secondary,
             )
+            col += 1 + len(label)
             glyph, style = self._tab_glyph(tab, active)
             if glyph:
                 line.append(f" {glyph}", style=style)
+                col += 2
+            hits.append((start, col, index))
         if len(self._tabs) > MAX_VISIBLE_TABS:
-            line.append(f"  +{len(self._tabs) - MAX_VISIBLE_TABS}", style=theme.secondary)
+            extra = f"  +{len(self._tabs) - MAX_VISIBLE_TABS}"
+            self._tab_more_hit = (col, col + len(extra))
+            line.append(extra, style=theme.secondary)
+            col += len(extra)
         if len(self._tabs) < MAX_TABS:
-            line.append("  +", style=theme.secondary)
+            plus = "  +"
+            self._tab_new_hit = (col, col + len(plus))
+            line.append(plus, style=theme.secondary)
+            col += len(plus)
+        self._tab_hits = hits
         return line
 
     def _refresh_tabs_bar(self) -> None:
@@ -145,12 +167,31 @@ class TabsMixin:
             bar = self.query_one("#tabbar")
         except Exception:  # 控件还没挂上（启动早期）
             return
-        if len(self._tabs) <= 1:
-            bar.set_class(False, "-visible")
-            bar.update("")
-            return
+        # 常驻：只有一个工作区时也显示，末尾的 + 是鼠标新建的入口
         bar.set_class(True, "-visible")
         bar.update(self._tabs_text())
+
+    def _on_tabbar_click(self, event) -> None:
+        """点标签切过去；点末尾 + 新建；点 +N 列出全部标签。"""
+        if self._screen_stack_depth() > 1:
+            return
+        x = int(event.x)
+        for start, end, index in self._tab_hits:
+            if start <= x < end:
+                if index != self._tab_index:
+                    self.run_worker(
+                        self._activate_tab(index), group="tabs", exclusive=False
+                    )
+                return
+        if self._tab_new_hit is not None:
+            start, end = self._tab_new_hit
+            if start <= x < end:
+                self.action_new_tab()
+                return
+        if self._tab_more_hit is not None:
+            start, end = self._tab_more_hit
+            if start <= x < end:
+                self.notify(self._tabs_summary(), title="Workspaces", timeout=8)
 
     def _tick_tabs_bar(self) -> None:
         """只有有标签在跑时才每帧重画（spinner 要动），否则一行不动。"""

@@ -474,6 +474,9 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             self._jump_to_latest()
         elif widget_id == "settings-link":
             self._open_settings()
+        elif widget_id == "tabbar":
+            event.stop()
+            self._on_tabbar_click(event)
         elif widget_id == "task-status":
             event.stop()
             self.toggle_subagents()
