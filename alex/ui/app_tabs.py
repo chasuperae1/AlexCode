@@ -154,7 +154,8 @@ class TabsMixin:
             self._tab_more_hit = (col, col + len(extra))
             line.append(extra, style=theme.secondary)
             col += len(extra)
-        if len(self._tabs) < MAX_TABS:
+        # 同进程模式没有后台会话，开不了第二个工作区，就不画这个开不出来的 +
+        if not self._no_daemon and len(self._tabs) < MAX_TABS:
             plus = "  +"
             self._tab_new_hit = (col, col + len(plus))
             line.append(plus, style=theme.secondary)
@@ -405,9 +406,10 @@ class TabsMixin:
             return
         if self._no_daemon:
             self.notify(
-                "--no-daemon runs in-process; tabs need the background session",
+                "Tabs need the background session — restart without --no-daemon "
+                "(just `python -m alex.tui`)",
                 severity="warning",
-                timeout=4,
+                timeout=6,
             )
             return
         if len(self._tabs) >= MAX_TABS:

@@ -86,6 +86,13 @@ class StartupMixin:
         # 上次开着的其它标签：先接回来只更新状态徽标，等切过去再铺界面
         if not self._no_daemon:
             self.run_worker(self._attach_restored_tabs(), group="tabs")
+        else:
+            self.notify(
+                "In-process mode (--no-daemon): one workspace only — "
+                "restart without the flag to get workspace tabs",
+                severity="warning",
+                timeout=6,
+            )
         self._refresh_tabs_bar()
 
     def _init_failed(self, message: str) -> None:

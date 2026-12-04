@@ -3,6 +3,12 @@ chcp 65001 >nul
 cd /d "%~dp0"
 set PYTHONUTF8=1
 
+rem Modes:
+rem   start.bat           background session (default) - workspace tabs work
+rem   start.bat debug     in-process (--no-daemon) - one workspace, no tabs
+rem   start.bat plain     plain REPL
+rem   start.bat restart   stop the running Alex window, then start normally
+
 rem Find a Python interpreter even when PATH is not inherited by double-click.
 set "PYTHON="
 set "PYTHON_ARGS="
@@ -27,15 +33,40 @@ if not defined PYTHON (
     exit /b 1
 )
 
-rem Double-click to launch the TUI. Run "start.bat plain" for the plain REPL.
+if /i "%~1"=="restart" call :stop_tui
+
 if /i "%~1"=="plain" (
+    echo Mode: plain REPL
     "%PYTHON%" %PYTHON_ARGS% -m alex.cli
-) else (
-    "%PYTHON%" %PYTHON_ARGS% -m alex.tui
+    goto :after
 )
 
+if /i "%~1"=="debug" goto :debug
+if /i "%~1"=="nodaemon" goto :debug
+
+rem Default: text UI on top of a background daemon. This is the only mode that
+rem can hold several workspace tabs, so keep it the default.
+echo Mode: background session - workspace tabs enabled
+"%PYTHON%" %PYTHON_ARGS% -m alex.tui
+goto :after
+
+:debug
+echo Mode: in-process (--no-daemon) - single workspace, tabs are off.
+echo       Run start.bat without the "debug" argument to get workspace tabs.
+"%PYTHON%" %PYTHON_ARGS% -m alex.tui --no-daemon
+
+:after
 if errorlevel 1 (
     echo.
     echo Launch failed. Check API_KEY in .env and installed dependencies.
+    echo If it says Alex is already running, use: start.bat restart
     pause
 )
+exit /b 0
+
+:stop_tui
+echo Stopping the running Alex window...
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*alex.tui*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+rem ping instead of timeout: timeout refuses to run when stdin is redirected
+ping -n 2 127.0.0.1 >nul
+exit /b 0
