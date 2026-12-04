@@ -44,17 +44,29 @@ def _parse_skill_record(text: str) -> tuple[str, float] | None:
 
 
 def _align_checkpoints(
-    history: list[tuple[str, str]], checkpoints: list[Checkpoint]
+    history: list[tuple[str, str]],
+    checkpoints: list[Checkpoint],
+    offset: int = 0,
 ) -> tuple[dict[int, Checkpoint], list[Checkpoint]]:
-    """重启后 history 会丢掉 tool 行，按末尾用户消息对齐 checkpoint。"""
-    user_indices = [
+    """按回合起点把用户消息和 checkpoint 对上。
+
+    ``history_start`` 是会话历史里的全局下标，``history`` 是已加载窗口的
+    本地下标，两者差一个 ``offset``。只有起点真的落在某条用户消息上的
+    checkpoint 才来认领它：回滚（/undo）之后被丢掉的那几轮仍留在列表里，
+    按位置“取尾巴”会让整条链错一位，点第 2 条消息反而回到第 3 条。
+    """
+    user_positions = {
         position for position, item in enumerate(history) if item[0] == USER
-    ]
-    ordered = sorted(
-        checkpoints, key=lambda item: (item.history_start, item.exchange_id)
-    )
-    tail = ordered[-len(user_indices):] if user_indices else []
-    mapping = dict(zip(user_indices[-len(tail):], tail))
+    }
+    # 同一个起点出现多条时（旧数据的地板值、回滚后重答），后来的回合为准。
+    by_start: dict[int, Checkpoint] = {}
+    for checkpoint in sorted(checkpoints, key=lambda item: item.exchange_id):
+        by_start[int(checkpoint.history_start) - offset] = checkpoint
+    mapping = {
+        position: by_start[position]
+        for position in user_positions
+        if position in by_start
+    }
     return mapping, list(checkpoints)
 
 
@@ -166,7 +178,7 @@ class HistoryMixin:
             context.set_width(self._md_build_width, broadcast=False)
 
         checkpoint_by_user, remaining = _align_checkpoints(
-            self.view.history, self.view.checkpoints
+            self.view.history, self.view.checkpoints, self.view.history_offset
         )
         build = _HistoryBuild(
             theme=self.current_theme,
@@ -317,7 +329,7 @@ class HistoryMixin:
         # 新页先在旧内容旁边构造好（Markdown 预排版），再分帧前插。
         self._md_build_width = int(body.content_region.width or body.size.width or 0)
         checkpoint_by_user, remaining = _align_checkpoints(
-            history, self.view.checkpoints
+            history, self.view.checkpoints, self.view.history_offset
         )
         build = _HistoryBuild(
             theme=self.current_theme,
@@ -462,7 +474,7 @@ class HistoryMixin:
                 body.content_region.width or body.size.width or 0
             )
             checkpoint_by_user, remaining = _align_checkpoints(
-                history, self.view.checkpoints
+                history, self.view.checkpoints, self.view.history_offset
             )
             build = _HistoryBuild(
                 theme=self.current_theme,
@@ -938,8 +950,14 @@ class HistoryMixin:
             exchange_id = mapped.exchange_id
             build.remaining.remove(mapped)
         else:
+            # 没按起点认领到：退一步按全局起点 / 原文匹配。滚掉的那几轮起点
+            # 已经落到当前历史之外，不能被同名 prompt 借走，否则又是错位回滚。
+            start = self.view.history_offset + index
+            limit = self.view.history_offset + len(self.view.history)
             for position, checkpoint in enumerate(build.remaining):
-                if checkpoint.history_start == index or self._same_prompt(
+                if checkpoint.history_start > limit:
+                    continue
+                if checkpoint.history_start == start or self._same_prompt(
                     content, checkpoint.prompt
                 ):
                     exchange_id = checkpoint.exchange_id
