@@ -113,6 +113,14 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
+        # 前台标签的徽标也要跟着自己的会话走：以前只在后台事件里写 tab.busy，
+        # 当前 Agent 在跑时标签反而不转圈，切走再切回来还是旧值。
+        tab = self._active_tab() if getattr(self, "_tabs", None) else None
+        if tab is not None and tab.busy != busy:
+            tab.busy = busy
+            if busy:
+                tab.unread = False
+            self._refresh_tabs_bar()
         if not busy:
             self._stop_armed = False
             self._stopping = False
@@ -273,10 +281,14 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             self._boot_frame += 1
             self._refresh_loading()
             return
-        if not self._busy:
+        # 帧跟着“有没有标签在跑”走，而不是只看当前标签：A 在后台跑、B 在前台
+        # 空闲时，A 的盲文也得转。标签行的重画由这里一起驱动，避免两个定时器
+        # 各推进一半、彼此错位。
+        if not self._spinner_running():
             return
         self._spinner_index += 1
         self._refresh_meta_line()
+        self._tick_tabs_bar()
 
     async def _open_model_picker(self) -> None:
         if self.link is None:

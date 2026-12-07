@@ -71,6 +71,18 @@ Semantic Versioning.
 
 ### Fixed
 
+- The final reply can no longer be stored twice. The Responses API often appends a metadata-only
+  reasoning block after the body; that `thinking_start` made the already-streamed text look like an
+  intermediate answer and it was saved, then the end of turn appended the same text again — after a
+  reload the reply (and its trailing table) appeared twice. The turn now remembers which text it
+  already wrote: when the final answer is that same paragraph it only fixes the record's kind
+  instead of appending a second row, and that duplicate is no longer replayed to the UI either.
+  Text that was already spoken *before* a tool call is excluded from this check, so genuinely
+  repeating yourself after a tool still produces two records.
+- Tab badges follow their own session now. The focused tab used to update only the global busy flag,
+  so a running agent could show no spinner at all and a tab you switched back to reused its cached
+  state. Braille frames advance while any tab is running, not only the selected one, and `reply_end`
+  no longer clears the busy state before the queue or the turn has actually finished.
 - The background daemon is spawned with a hidden console (`CREATE_NO_WINDOW` instead of
   `DETACHED_PROCESS`), so the stdio MCP servers it starts inherit that console instead of each
   getting a brand-new console window. Launching Alex (or opening a new workspace tab) no longer

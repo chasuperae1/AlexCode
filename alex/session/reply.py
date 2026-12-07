@@ -53,6 +53,9 @@ class _ReplyRun:
     before: str | None
     final_text: str = ""
     interrupted: bool = False
+    # 本轮已经落进 history 的最后一段正文：(下标, 文本)。收尾时最终答复
+    # 若就是这一段，只改类型、不再追加，否则同一段正文会出现两遍。
+    persisted_text: tuple[int, str] | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     cache_tokens: int = 0
@@ -294,8 +297,26 @@ class ReplyMixin:
         kind = (
             "verifier_text" if getattr(self, "_verifier_reply", False) else ASSISTANT
         )
-        if run.final_text:
+        # 正文可能在思考块开始时就被提前存过（Responses 接口在正文之后常补
+        # 一个只有元数据、没有文字的推理块，_persist_intermediate_text 会把它
+        # 当成“中间回复说完”）。同一段正文只能有一行：已经存过就只改类型，
+        # 不然重建聊天记录时整段回答会连表格一起出现两遍。
+        text = run.final_text.strip()
+        saved = run.persisted_text
+        duplicate = bool(
+            text
+            and saved is not None
+            and saved[1] == text
+            and 0 <= saved[0] < len(self.history)
+            and self.history[saved[0]][1].strip() == text
+        )
+        if duplicate:
+            index = saved[0]
+            if kind != self.history[index][0]:
+                self.history[index] = (kind, self.history[index][1])
+        elif run.final_text:
             self.history.append((kind, run.final_text))
+        run.persisted_text = None
         self._activity = ""
         self._stopping = False
         from alex.core.agent import save_state
@@ -341,7 +362,8 @@ class ReplyMixin:
         if run.final_text or has_stats:
             self._save_history()
         records: list[list[Any]] = []
-        if run.final_text:
+        # 正文已经作为中间回复落过时不再回传，界面那边同一条记录也只会有一份
+        if run.final_text and not duplicate:
             records.append([kind, run.final_text])
         if has_stats:
             records.append(["stats", stats_payload])
@@ -385,22 +407,29 @@ class ReplyMixin:
 
     # ---- 事件处理 ----
 
-    def _persist_intermediate_text(self) -> None:
+    def _persist_intermediate_text(
+        self, run: _ReplyRun, *, before_tool: bool = False
+    ) -> None:
         """工具/新一轮思考之前，把已流式显示的 assistant 文本落进 history。
 
         模型一次工具循环里可能出现“先说话 → 调工具 → 再说话”，这些中间
         文本原先只存在于当前 TUI，重建聊天区后会消失；这里按 assistant
-        消息保存，最终回答仍由 _finish_reply 追加。
+        消息保存，最终回答仍由 _close_turn 追加。
+
+        ``before_tool`` 为真时不记位置：工具之后再说同样的话是另一次发言，
+        收尾不该把它并回这一段。只有“正文后跟空推理块”这种假边界才需要
+        在收尾时认出来并合并。
         """
         text = self.stream_text.strip()
         if not text:
             return
         self.history.append((ASSISTANT, text))
+        run.persisted_text = None if before_tool else (len(self.history) - 1, text)
         self._save_history()
         self.stream_text = ""
 
     def _on_thinking_start(self, event: Any, run: _ReplyRun) -> None:
-        self._persist_intermediate_text()
+        self._persist_intermediate_text(run)
         self.thinking = ""
         self.emit("thinking_start", {})
         self._set_activity("Thinking…")
@@ -425,7 +454,7 @@ class ReplyMixin:
     def _on_tool_call_start(self, event: Any, run: _ReplyRun) -> None:
         # 工具调用消息本身也进上下文，先让顶栏跟上再等结果
         self._refresh_meta_soon()
-        self._persist_intermediate_text()
+        self._persist_intermediate_text(run, before_tool=True)
         if event.tool_call_name not in READONLY_TOOLS:
             run.mutated = True
         self._tool_started[event.tool_call_id] = time.monotonic()

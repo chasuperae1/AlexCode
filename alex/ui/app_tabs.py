@@ -215,9 +215,15 @@ class TabsMixin:
             if start <= x < end:
                 self.notify(self._tabs_summary(), title="Workspaces", timeout=8)
 
+    def _spinner_running(self) -> bool:
+        """任一标签在跑就该推进动画帧，不看当前选中的是谁。"""
+        if getattr(self, "_busy", False):
+            return True
+        return any(tab.busy for tab in getattr(self, "_tabs", ()))
+
     def _tick_tabs_bar(self) -> None:
-        """只有有标签在跑时才每帧重画（spinner 要动），否则一行不动。"""
-        if self._tabs and any(tab.busy for tab in self._tabs):
+        """有标签在跑时按帧重画一次；由 ``_tick_spinner`` 统一驱动。"""
+        if any(tab.busy for tab in getattr(self, "_tabs", ())):
             self._refresh_tabs_bar()
 
     # ------------------------------------------------------------------ 连接
@@ -249,64 +255,80 @@ class TabsMixin:
             self._dispatch_tab_event(tab, kind, data)
 
     def _dispatch_tab_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
-        if tab is self._active_tab():
-            self._handle_event(kind, data)
-            return
-        self._note_background_event(tab, kind, data)
+        """所有事件先落到标签自己的状态，再决定要不要画到界面上。
 
-    def _note_background_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
-        """后台标签只记状态，不碰界面：切回来时快照会把界面重建一次。"""
+        前台标签过去只把事件交给聊天界面，而聊天界面更新的是全局
+        ``self._busy``，标签徽标读的却是 ``tab.busy``：当前 Agent 明明在跑，
+        标签却不转圈；切回来时还会沿用缓存值。状态投影必须跟标签绑定，
+        前台后台走同一口径，只有“要不要重绘聊天区”才分前后台。
+        """
+        active = tab is self._active_tab()
+        was_need = tab.need
+        changed = self._sync_tab_state(tab, kind, data, active=active)
+        if active:
+            self._handle_event(kind, data)
+        elif tab.need and not was_need:
+            # 后台标签开始等你：只在真正变成“需要你”的那一下响一次
+            chime("ask")
+        if changed:
+            self._refresh_tabs_bar()
+
+    def _sync_tab_state(
+        self, tab: WorkspaceTab, kind: str, data: dict, *, active: bool
+    ) -> bool:
+        """把一条会话事件投影成标签徽标状态，返回是否有变化。
+
+        只改 ``tab`` 上的字段，不碰界面、不发声：前台由聊天界面处理，
+        后台由调用方补一次提示。``busy`` 只认 ``status``：``reply_end`` 只是
+        一条回复结束，队列里还有任务时后面马上会补一条 ``status(busy=True)``。
+        """
         changed = False
+
+        def set_flag(name: str, value: bool) -> None:
+            nonlocal changed
+            if getattr(tab, name) != value:
+                setattr(tab, name, value)
+                changed = True
+
         if kind == "status":
             busy = bool(data.get("busy"))
-            if tab.busy != busy:
-                tab.busy = busy
-                changed = True
-            if busy and tab.need:
-                tab.need = False
-                changed = True
+            set_flag("busy", busy)
+            if busy:
+                set_flag("unread", False)
+            if str(data.get("phase") or "") == "failed":
+                set_flag("failed", True)
         elif kind == "snapshot":
             payload = data.get("payload") if isinstance(data.get("payload"), dict) else data
-            tab.busy = bool(payload.get("busy"))
-            tab.need = bool(payload.get("pending_confirm") or payload.get("pending_ask"))
-            tab.failed = str(payload.get("phase") or "") == "failed"
-            changed = True
+            set_flag("busy", bool(payload.get("busy")))
+            set_flag(
+                "need",
+                bool(payload.get("pending_confirm") or payload.get("pending_ask")),
+            )
+            set_flag("failed", str(payload.get("phase") or "") == "failed")
         elif kind == "exchange_start":
-            tab.busy = True
-            tab.unread = False
-            tab.failed = False
-            changed = True
+            set_flag("busy", True)
+            set_flag("unread", False)
+            set_flag("failed", False)
         elif kind in {"confirm_request", "ask_request"}:
-            if not tab.need:
-                tab.need = True
-                chime("ask")
-                changed = True
+            set_flag("need", True)
         elif kind in {"confirm_end", "ask_end"}:
-            if tab.need:
-                tab.need = False
-                changed = True
+            set_flag("need", False)
         elif kind == "goal_card":
             awaiting = str(data.get("phase") or "") in {
                 "awaiting_confirmation",
                 "clarifying",
             }
-            if awaiting != tab.need:
-                tab.need = awaiting
-                if awaiting:
-                    chime("ask")
-                changed = True
+            set_flag("need", awaiting)
         elif kind == "reply_end":
-            # 一轮结束：等你的提示随之失效（该答的已经答完），记成未读
-            tab.need = False
-            tab.busy = False
-            tab.unread = True
-            changed = True
+            # 忙碌留给紧随其后的 status 收口；这里只把“等你”收掉并记未读。
+            # 前台正在看，不算未读。
+            set_flag("need", False)
+            if not active:
+                set_flag("unread", True)
         elif kind == "notice":
-            if str(data.get("severity") or "") == "error" and not tab.failed:
-                tab.failed = True
-                changed = True
-        if changed:
-            self._refresh_tabs_bar()
+            if str(data.get("severity") or "") == "error":
+                set_flag("failed", True)
+        return changed
 
     def _on_tab_closed(self, tab: WorkspaceTab) -> None:
         tab.link = None

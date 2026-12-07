@@ -322,8 +322,8 @@ class AlexApp(
         # 主题重渲染只在 Textual 应用完主题后做一次：块不再各自订阅信号
         self.theme_changed_signal.subscribe(self, self._on_theme_changed)
         self.set_interval(0.15, self._flush_stream)
+        # 标签行的帧也由 _tick_spinner 一起推进，别再挂一个同时刻的定时器
         self.set_interval(0.2, self._tick_spinner)
-        self.set_interval(0.2, self._tick_tabs_bar)
         self.set_interval(1.0, self._tick_task_status)
         prompt = self.query_one("#prompt", PromptInput)
         prompt.focus()
