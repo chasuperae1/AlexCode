@@ -18,11 +18,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import stat
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -115,17 +117,98 @@ def session_file() -> Path:
     return session_dir() / "default.json"
 
 
+def _copy_value(value):
+    """配置值的深拷贝：json 能表达的配置项都走一遍序列化。"""
+    return json.loads(json.dumps(value))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + ``os.replace``：读者只会看到旧文件或完整的新文件。
+
+    直接 ``write_text`` 覆盖时，另一个进程正好读到一半就会拿到截断的 JSON，
+    后面所有解析都跟着失败。
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def _config_lock(timeout: float = 2.0):
+    """config.json 的跨进程互斥。
+
+    每个工作区各有自己的 daemon，却共用同一份 config.json；读-改-写
+    交错时后写的一方会覆盖先写的改动。拿不到锁也照常继续（原子替换仍能
+    保证文件完整），只是退化成"最后写入者胜"。
+    """
+    lock_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
+    handle = None
+    locked = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+        handle.seek(0)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield
+    finally:
+        if handle is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
+
+
 def _read_config() -> dict:
     if not CONFIG_PATH.exists() and CONFIG_EXAMPLE_PATH.exists():
-        CONFIG_PATH.write_text(
+        _atomic_write_text(
+            CONFIG_PATH,
             CONFIG_EXAMPLE_PATH.read_text(encoding="utf-8"),
-            encoding="utf-8",
         )
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{CONFIG_PATH} must contain a JSON object")
+    return data
 
 
 # 原地更新，保证其他模块 import 到的引用在 /reload 后仍然有效
 CONFIG = _read_config()
+
+# 磁盘上最后一次读到/写下的内容。save_config 用它算出本进程改过哪些键，
+# 只把这些键合进磁盘的最新内容，别的标签的改动不会被陈旧副本抹掉。
+_LOADED: dict = _copy_value(CONFIG)
 
 # 框架要求 max_iters 是一个正整数；0 / 负数在配置里表示“不限制”，
 # 实际传给框架时换成这个哨兵值。用整数而不是 inf：框架会拿它做
@@ -143,17 +226,64 @@ def iteration_limit(value: object) -> int:
 
 
 def reload_config() -> None:
-    """重新读取 config.json。"""
+    """重新读取 config.json。
+
+    先读成候选再替换：解析失败时抛出异常，内存里的旧配置原样保留。
+    以前是 ``CONFIG.clear()`` 之后才读，一次手滑的 JSON 就会让整个进程
+    带着空字典继续跑。
+    """
+    candidate = _read_config()
     CONFIG.clear()
-    CONFIG.update(_read_config())
+    CONFIG.update(candidate)
+    _LOADED.clear()
+    _LOADED.update(_copy_value(candidate))
 
 
 def save_config() -> None:
-    """把内存中的配置写回 config.json。"""
-    CONFIG_PATH.write_text(
-        json.dumps(CONFIG, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    """把内存里本进程改过的键合并回磁盘，并原子替换整个文件。
+
+    多个工作区的 daemon 共用一份 config.json：先读磁盘最新内容、只覆盖
+    本进程改动过的键，再写临时文件替换，既不会拿陈旧副本抹掉别的标签的
+    修改，也不会让读者读到写了一半的 JSON。
+    """
+    with _config_lock():
+        try:
+            disk = _read_config()
+        except Exception:
+            # 磁盘文件坏了也要能把当前内存配置写回去，不能因此拒绝保存
+            disk = {}
+        merged = _copy_value(disk)
+        for key in set(_LOADED) | set(CONFIG):
+            if key not in CONFIG:
+                merged.pop(key, None)
+            elif key not in _LOADED or CONFIG[key] != _LOADED[key]:
+                merged[key] = _copy_value(CONFIG[key])
+        _atomic_write_text(
+            CONFIG_PATH,
+            json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
+        )
+        CONFIG.clear()
+        CONFIG.update(merged)
+        _LOADED.clear()
+        _LOADED.update(_copy_value(merged))
+
+
+def config_snapshot() -> tuple[dict, dict]:
+    """内存配置与磁盘基线的快照，供调用方在失败时整体回滚。"""
+    return _copy_value(CONFIG), _copy_value(_LOADED)
+
+
+def restore_config(snapshot: tuple[dict, dict]) -> None:
+    """把内存配置与磁盘基线一起退回快照。
+
+    只退内存不够：save_config 会拿内存和基线算差集，基线没退回去的话，
+    下一次保存会把旧值当成"本进程的改动"写回磁盘，反而抹掉用户刚改的配置。
+    """
+    memory, loaded = snapshot
+    CONFIG.clear()
+    CONFIG.update(memory)
+    _LOADED.clear()
+    _LOADED.update(loaded)
 
 
 def project_path(key: str) -> Path:

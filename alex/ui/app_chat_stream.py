@@ -1,4 +1,4 @@
-﻿"""聊天流的流式/思考/工具行渲染。"""
+"""聊天流的流式/思考/工具行渲染。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,15 @@ from rich.text import Text
 from textual.containers import Vertical
 from textual.widgets import Collapsible, Static
 
+from alex.ui.chat_blocks import (
+    event_line,
+    skill_line,
+    thinking_box,
+    thinking_record,
+    thinking_text,
+    tool_line,
+    tool_row,
+)
 from alex.ui.markdown import MarkdownStatic
 from alex.ui.activity import SHELL_TOOLS
 from alex.ui.constants import ASSISTANT
@@ -30,7 +39,7 @@ class ChatStreamMixin:
 
     @staticmethod
     def _thinking_text(text: str, theme) -> Text:
-        return Text(text, style=theme.secondary)
+        return thinking_text(text, theme)
 
     # ---------------------------------------------------------- 简洁模式收口
     @property
@@ -105,10 +114,7 @@ class ChatStreamMixin:
             if card is not None:
                 card.set_activity("thinking")
             return
-        body = Static("", classes="debug-body")
-        box = Collapsible(
-            body, title="Thinking…", collapsed=True, classes="debug"
-        )
+        box, body = thinking_box("", self.current_theme)
         self._chat().add_widget(box)
         self._thinking_box = box
         self._thinking_static = body
@@ -143,13 +149,7 @@ class ChatStreamMixin:
         if box is None:
             if not text:
                 return
-            body = Static(self._thinking_text(text, theme), classes="debug-body")
-            box = Collapsible(
-                body,
-                title=f"Thinking · {len(text):,} chars",
-                collapsed=True,
-                classes="debug",
-            )
+            box = thinking_record(text, theme)
             self._chat().add_widget(box)
             return
         if not text:
@@ -167,19 +167,8 @@ class ChatStreamMixin:
 
     @staticmethod
     def _tool_line(text: str, ok: bool, theme) -> Text:
-        """完成后的工具行：✓/✗ + 内容，Subagent 名称用主色。"""
-        line = Text()
-        line.append(
-            "✓ " if ok else "✗ ", style=theme.success if ok else theme.error
-        )
-        if text.startswith("Subagent"):
-            head, sep, tail = text.partition(" · ")
-            line.append(head, style=theme.primary)
-            if sep:
-                line.append(sep + tail, style=theme.foreground)
-        else:
-            line.append(text, style=theme.foreground)
-        return line
+        """完成后的工具行：与子会话页共用 ``chat_blocks.tool_line``。"""
+        return tool_line(text, ok, theme)
 
     def _rules_summary_widget(self) -> Collapsible | None:
         """开发者模式顶部的 rules 折叠行，只显示数量与文件大小。"""
@@ -217,13 +206,7 @@ class ChatStreamMixin:
     def _skill_line(
         self, name: str, size: int, elapsed: float, theme
     ) -> Text:
-        line = Text()
-        line.append("◆ ", style=theme.warning)
-        line.append(
-            f"Skill {name} · read {format_bytes(size)} · {elapsed:.1f}s",
-            style=theme.warning,
-        )
-        return line
+        return skill_line(name, size, elapsed, theme)
 
     def _start_tool_row(self, tool_id: str, data: dict) -> None:
         """工具开始：立刻追加一行，完成时原地更新为结果。"""
@@ -243,7 +226,7 @@ class ChatStreamMixin:
         kind = str(data.get("kind", "tool"))
         line = self._event_line(kind, str(data.get("label", "")), theme)
         line.append(" …", style=theme.secondary)
-        row = Static(line, classes=self._tool_row_classes())
+        row = tool_row(line, classes=self._tool_row_classes())
         self._chat().add_widget(row)
         if tool_id:
             self._tool_rows[tool_id] = row
@@ -486,19 +469,8 @@ class ChatStreamMixin:
 
 
     @staticmethod
-
     def _event_line(kind: str, content: str, theme) -> Text:
-        """事件流的一行：工具 / MCP / 技能 / 规则 / 结果。"""
-        styles = {
-            "tool": ("▸ ", theme.secondary),
-            "mcp": ("▸ ", theme.accent),
-            "skill": ("◆ ", theme.warning),
-            "rule": ("· ", theme.secondary),
-            "result": ("  ✓ ", theme.success),
-            "error": ("  ✗ ", theme.error),
-        }
-        prefix, color = styles.get(kind, ("· ", theme.secondary))
-        return Text(f"{prefix}{content}", style=color)
+        return event_line(kind, content, theme)
 
     def _verifier_label(self, theme=None):
         """验收者角色行：实时挂载与历史重建共用同一份。"""

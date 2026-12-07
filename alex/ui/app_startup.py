@@ -64,8 +64,9 @@ class StartupMixin:
             else:
                 if tab is None:
                     raise LinkError("no workspace tab")
-                await self._attach_tab(tab)
-                self.link = tab.link
+                self.link = await self._attach_tab(tab)
+                if self.link is None:
+                    raise LinkError("workspace tab closed")
         except (LinkError, OSError, asyncio.TimeoutError) as exc:
             self._init_failed(str(exc))
             return
@@ -118,16 +119,21 @@ class StartupMixin:
             timeout=8,
         )
 
-    def _on_link_lost(self) -> None:
-        """传输层断开（超限行、心跳超时）：后台重连，用 resync 补事件。"""
+    def _on_link_lost(self, tab=None) -> None:
+        """传输层断开（超限行、心跳超时）：后台重连，用 resync 补事件。
+
+        带上触发它的标签：等重连 worker 跑起来时活动标签可能已经换了。
+        """
         if self._healing:
             return
         self._healing = True
+        self._healing_tab = tab or self._active_tab()
         self.run_worker(self._heal_link(), group="link", exclusive=True)
 
     async def _heal_link(self) -> None:
+        tab = self._healing_tab
         try:
-            await self._reconnect(resume=True)
+            await self._reconnect(resume=True, tab=tab)
         except (LinkError, OSError, asyncio.TimeoutError) as exc:
             self.notify(
                 f"Reconnect failed: {exc}",
@@ -137,6 +143,7 @@ class StartupMixin:
             )
         finally:
             self._healing = False
+            self._healing_tab = None
 
     async def _rpc(self, method: str, **params):
         """调用会话；连接失效时自动重连并重试一次。"""
@@ -150,36 +157,40 @@ class StartupMixin:
             await self._reconnect(resume=True)
             return await self.link.rpc(method, **params)
 
-    async def _reconnect(self, resume: bool = False) -> None:
-        """重建连接；resume 让同一个 daemon 用 resync 补发断开期间的事件。
+    async def _reconnect(self, resume: bool = False, tab=None) -> None:
+        """重建某条标签连接；resume 让同一个 daemon 用 resync 补发断开期间的事件。
 
-        断链与 RPC 失败可能同时触发重连，用锁串行化，避免两条连接互相顶掉。
+        断链与 RPC 失败可能同时触发重连，用锁串行化。旧连接的拆卸、续连令牌
+        和新连接都交给 ``_attach_tab`` 在标签锁里完成：以前这里在锁外先拆、
+        再 ``startup=False`` 自己握手，两条重连撞上就会各自留一条连接。
         """
         async with self._link_lock:
-            tab = self._active_tab()
-            if tab is None:
+            target = tab or self._active_tab()
+            if target is None:
                 raise LinkError("no workspace tab")
-            current = tab.link
-            if isinstance(current, DaemonClient) and current.is_open:
-                return  # 并发的另一次重连已经建好连接
+            current = target.link
             token = (
                 current.resume_token()
                 if resume and isinstance(current, DaemonClient)
                 else None
             )
-            if isinstance(current, DaemonClient):
-                try:
-                    await current.close()
-                except Exception:
-                    pass
-            tab.link = None
+            if token is not None and getattr(current, "_pending_ui", 0):
+                # 旧连接还有已读但没派发的事件：续连位置算不准，
+                # 退回完整快照，别用超前的接收序号把这几条跳过去
+                token = None
             try:
-                await self._attach_tab(tab, resume=token, startup=False)
+                link = await self._attach_tab(target, resume=token)
             except (LinkError, OSError, asyncio.TimeoutError) as exc:
                 self.link = None
                 raise LinkError(f"reconnect failed: {exc}") from exc
-            self.link = tab.link
-            await self.link.startup()
+            if link is None:
+                raise LinkError("workspace tab closed")
+            active = target is self._active_tab()
+            if active:
+                self.link = link
+        if not active:
+            # 后台标签自己接回来就好，不要打断当前工作区的界面
+            return
         self.notify("Reconnected to the background session", timeout=2)
 
     def _on_session_event(self, kind: str, data: dict) -> None:

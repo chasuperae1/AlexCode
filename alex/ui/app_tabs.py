@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,12 @@ TABBAR_INSET = 2
 
 @dataclass
 class WorkspaceTab:
-    """一个工作区标签。``link`` 为 None 表示还没连上（恢复的历史标签）。"""
+    """一个工作区标签。``link`` 为 None 表示还没连上（恢复的历史标签）。
+
+    一个标签同时只能有一条有效连接：``attach_lock`` 把建连、重连、关闭串行化，
+    恢复和切换撞在一起时也不会各连一条、后完成的把先完成的挤掉。
+    ``closing`` 在关闭的第一个 await 之前就立起来，建连那边看到它就不再挂回标签。
+    """
 
     workspace: Path
     link: Any = None
@@ -44,11 +49,31 @@ class WorkspaceTab:
     unread: bool = False
     need: bool = False
     failed: bool = False
+    attach_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, repr=False, compare=False
+    )
+    closing: bool = False
 
     @property
     def name(self) -> str:
         label = self.workspace.name or self.workspace.drive or str(self.workspace)
         return label if len(label) <= TAB_NAME_CHARS else label[: TAB_NAME_CHARS - 1] + "…"
+
+
+def _usable(link: Any) -> bool:
+    """这条连接还能直接用吗（测试里的假连接也走这一口径）。"""
+    return link is not None and bool(getattr(link, "is_open", False))
+
+
+async def _shutdown_link(link: Any) -> None:
+    """关掉一条不再属于任何标签的连接；关不掉只说明它已经没了。"""
+    close = getattr(link, "close", None)
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception:
+        pass
 
 
 class TabsMixin:
@@ -227,41 +252,101 @@ class TabsMixin:
             self._refresh_tabs_bar()
 
     # ------------------------------------------------------------------ 连接
-    async def _attach_tab(
-        self, tab: WorkspaceTab, resume: dict | None = None, *, startup: bool = True
-    ) -> None:
-        """连上这个标签的 daemon；事件一律带着标签身份回调。"""
-        link = await _facade().ensure_daemon(
-            ROOT, resume=resume, workspace=tab.workspace
+    def _tab_open(self, tab: WorkspaceTab) -> bool:
+        """标签还在、没在关、应用也没在退：只有这时才值得把连接挂上去。"""
+        return (
+            not self._exiting
+            and not tab.closing
+            and tab in self._tabs
         )
-        tab.link = link
-        tab.failed = False
-        # 活动标签先挂上 self.link：握手快照会立刻触发一次 describe 预取，
-        # 没挂好就会走进“link 为 None → 重连”的分支
-        if tab is self._active_tab():
-            self.link = link
-        link.on_event(lambda kind, data: self._on_tab_event(tab, kind, data))
-        if isinstance(link, DaemonClient):
-            link.on_close(lambda: self._on_tab_closed(tab))
-            link.on_lost(lambda: self._on_tab_lost(tab))
-        if startup:
-            await link.startup()
 
-    def _on_tab_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
-        """所有连接的事件入口：按标签是不是当前那个决定落到哪里。"""
+    async def _attach_tab(
+        self, tab: WorkspaceTab, resume: dict | None = None
+    ) -> Any:
+        """连上这个标签的 daemon，并保证同一标签只有一条有效连接。
+
+        恢复、切换、重连以前各自在锁外 ``ensure_daemon()``：两路撞在一起时
+        后完成的覆盖 ``tab.link``，先完成的没人关，还在往界面投事件。现在
+        建连、注册回调、``startup()`` 全在标签自己的锁里，锁一直持有到握手
+        完成；回调一律带着 ``(tab, link)``，旧连接的迟到消息按身份丢掉。
+        """
+        async with tab.attach_lock:
+            if not self._tab_open(tab):
+                return None
+            if _usable(tab.link):
+                return tab.link
+            link = await _facade().ensure_daemon(
+                ROOT, resume=resume, workspace=tab.workspace
+            )
+            # 建连期间标签可能已经被关掉、或应用正在退出：这条连接不挂回去
+            if not self._tab_open(tab):
+                await _shutdown_link(link)
+                return None
+            old = tab.link
+            tab.link = link
+            tab.failed = False
+            # 活动标签先挂上 self.link：握手快照会立刻触发一次 describe 预取，
+            # 没挂好就会走进“link 为 None → 重连”的分支
+            if tab is self._active_tab():
+                self.link = link
+            link.on_event(lambda kind, data: self._on_tab_event(tab, link, kind, data))
+            if isinstance(link, DaemonClient):
+                link.on_close(lambda: self._on_tab_closed(tab, link))
+                link.on_lost(lambda: self._on_tab_lost(tab, link))
+            try:
+                await link.startup()
+            except BaseException:
+                # 握手失败：别把半条连接留在标签和界面上
+                if tab.link is link:
+                    tab.link = None
+                if self.link is link:
+                    self.link = None
+                await _shutdown_link(link)
+                raise
+            # 握手期间也可能被关掉：这条连接同样不能挂回标签
+            if not self._tab_open(tab):
+                if tab.link is link:
+                    tab.link = None
+                if self.link is link:
+                    self.link = None
+                await _shutdown_link(link)
+                return None
+            # 新连接就绪之后才拆旧的，续连令牌在调用方那里已经取走
+            if old is not None and old is not link:
+                await _shutdown_link(old)
+            return link
+
+    def _on_tab_event(
+        self, tab: WorkspaceTab, link: Any, kind: str, data: dict
+    ) -> None:
+        """连接的事件入口：把来源连接一起带进调度，执行时再验身份。"""
+        # 记一笔“已读但还没派发”：重连时用它判断续连令牌还准不准
+        link._pending_ui = int(getattr(link, "_pending_ui", 0)) + 1
         try:
-            self.call_later(self._dispatch_tab_event, tab, kind, data)
+            self.call_later(self._dispatch_tab_event, tab, kind, data, link)
         except Exception:  # 事件循环已关闭
-            self._dispatch_tab_event(tab, kind, data)
+            self._dispatch_tab_event(tab, kind, data, link)
 
-    def _dispatch_tab_event(self, tab: WorkspaceTab, kind: str, data: dict) -> None:
-        """所有事件先落到标签自己的状态，再决定要不要画到界面上。
+    def _dispatch_tab_event(
+        self, tab: WorkspaceTab, kind: str, data: dict, link: Any = None
+    ) -> None:
+        """事件先落到标签自己的状态，再决定要不要画到界面上。
 
         前台标签过去只把事件交给聊天界面，而聊天界面更新的是全局
         ``self._busy``，标签徽标读的却是 ``tab.busy``：当前 Agent 明明在跑，
         标签却不转圈；切回来时还会沿用缓存值。状态投影必须跟标签绑定，
         前台后台走同一口径，只有“要不要重绘聊天区”才分前后台。
+
+        ``call_later`` 会把回调推迟到下一帧，期间标签可能已经被切走、关掉，
+        连接也可能已经被换掉：所以身份检查必须放在这里，而不是入队时。
         """
+        if link is not None:
+            link._pending_ui = max(0, int(getattr(link, "_pending_ui", 0)) - 1)
+        if tab.closing or tab not in self._tabs or self._exiting:
+            return
+        if link is not None and tab.link is not link:
+            # 旧连接退场后的迟到事件：不改徽标、不清状态、不触发重连
+            return
         active = tab is self._active_tab()
         was_need = tab.need
         changed = self._sync_tab_state(tab, kind, data, active=active)
@@ -330,14 +415,20 @@ class TabsMixin:
                 set_flag("failed", True)
         return changed
 
-    def _on_tab_closed(self, tab: WorkspaceTab) -> None:
+    def _on_tab_closed(self, tab: WorkspaceTab, link: Any) -> None:
+        """连接自己关掉了；只有仍然是这条连接时才轮到它说话。"""
+        if tab.link is not link:
+            return
         tab.link = None
         if tab is self._active_tab():
             self._on_link_closed()
 
-    def _on_tab_lost(self, tab: WorkspaceTab) -> None:
+    def _on_tab_lost(self, tab: WorkspaceTab, link: Any) -> None:
+        if tab.link is not link:
+            return
         if tab is self._active_tab():
-            self._on_link_lost()
+            # 保留这条连接，重连时要拿它的续连令牌
+            self._on_link_lost(tab)
             return
         # 后台标签的连接断了：不动界面，切回来时再重连
         tab.link = None
@@ -371,29 +462,38 @@ class TabsMixin:
             )
             return
         # 先连上（此时它还不是活动标签，握手快照只更新徽标），再切投影：
-        # 顺序反了的话旧标签的界面已经被清空，快照却还没到手，会闪一帧空白
-        if not isinstance(target.link, DaemonClient) or not target.link.is_open:
-            try:
-                await self._attach_tab(target)
-            except (LinkError, OSError, asyncio.TimeoutError) as exc:
-                target.failed = True
-                self.notify(
-                    f"Cannot open {target.name}: {exc}",
-                    severity="error",
-                    timeout=6,
-                )
-                self._refresh_tabs_bar()
-                return
+        # 顺序反了的话旧标签的界面已经被清空，快照却还没到手，会闪一帧空白。
+        # 建连统一走 _attach_tab：锁里已有可用连接就复用，不会再开第二条。
+        try:
+            link = await self._attach_tab(target)
+        except (LinkError, OSError, asyncio.TimeoutError) as exc:
+            target.failed = True
+            self.notify(
+                f"Cannot open {target.name}: {exc}",
+                severity="error",
+                timeout=6,
+            )
+            self._refresh_tabs_bar()
+            return
+        # 等握手的这段时间里标签可能被关掉，也可能已经被另一条强制切换抢走
+        if link is None or not self._tab_open(target):
+            return
         self._tab_index = self._tabs.index(target)
         self._save_tabs()
-        self.link = target.link
+        self.link = link
         self._workspace = str(target.workspace)
         self._reset_session_view()
         try:
-            data = await self.link.rpc("snapshot")
+            data = await link.rpc("snapshot")
         except LinkError:
-            await self._reconnect(resume=True)
-            data = await self.link.rpc("snapshot")
+            await self._reconnect(resume=True, tab=target)
+            link = target.link
+            if not _usable(link):
+                return
+            data = await link.rpc("snapshot")
+        # 回包晚到：界面已经属于别的标签或换过连接，这份快照只能丢掉
+        if self.link is not link or target is not self._active_tab():
+            return
         self._apply_snapshot(data)
         target.unread = False
         target.need = False
@@ -515,6 +615,8 @@ class TabsMixin:
         if not 0 <= index < len(self._tabs):
             return
         tab = self._tabs[index]
+        if tab.closing:
+            return
         if tab.busy:
             # 直接拒绝：关闭一个还在跑的标签，用户多半只是想切走
             self.notify(
@@ -523,17 +625,22 @@ class TabsMixin:
                 timeout=4,
             )
             return
+        # 先立关闭旗再排 worker：从这一刻起建连就不会再把连接挂回来
+        tab.closing = True
         self.run_worker(self._close_tab(tab), group="tabs", exclusive=False)
 
     async def _close_tab(self, tab: WorkspaceTab) -> None:
+        if tab not in self._tabs:
+            return
         index = self._tabs.index(tab)
         was_active = tab is self._active_tab()
-        link = tab.link
-        if isinstance(link, DaemonClient):
-            try:
-                await link.close()
-            except Exception:
-                pass
+        # 第一个 await 之前就立旗：正在建连的那一路握手完会看见它，
+        # 新拿到的连接会就地关掉，不会挂回一个已经不存在的标签
+        tab.closing = True
+        async with tab.attach_lock:
+            link = tab.link
+            tab.link = None
+            await _shutdown_link(link)
         self._tabs.remove(tab)
         if index < self._tab_index:
             self._tab_index -= 1
@@ -554,7 +661,7 @@ class TabsMixin:
         from alex.daemon.protocol import read_session_file
 
         for tab in list(self._tabs):
-            if tab is self._active_tab() or tab.link is not None:
+            if tab is self._active_tab() or _usable(tab.link):
                 continue
             # 只有上次真的留下过 daemon 才值得连：连不上就不再为它拉起进程
             if read_session_file(daemon_file(tab.workspace)) is None:

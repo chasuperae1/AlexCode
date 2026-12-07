@@ -143,6 +143,9 @@ class WorkspaceMixin:
             return {"workspace": str(target)}
         except Exception as exc:
             CONFIG["workdir"] = old
+            # 覆盖值也要跟着退回：它决定 workspace_path()/session_dir() 算哪个
+            # 目录，只回滚配置会让内存与磁盘指向两个不同工作区
+            set_workspace_override(old)
             save_config()
             raise SessionError("internal", f"Workspace switch failed: {exc}") from exc
         finally:
@@ -225,6 +228,20 @@ class WorkspaceMixin:
         from alex.core.agent import build_agent, build_model
         from alex.core.tools import TrackedLocalBackend
 
+        # 先把候选配置写进内存并组装运行时组件，成功后再统一提交（落盘）。
+        # 组装失败就回滚内存：不能出现"配置文件已指向新模型、会话还是旧
+        # agent"的半切换状态，用户下次启动也不该被这次失败带走
+        before_model = json.loads(json.dumps(CONFIG["model"]))
+        had_choices = "reasoning_choices" in CONFIG
+        before_choices = json.loads(json.dumps(CONFIG.get("reasoning_choices", {})))
+
+        def rollback() -> None:
+            CONFIG["model"] = before_model
+            if had_choices:
+                CONFIG["reasoning_choices"] = before_choices
+            else:
+                CONFIG.pop("reasoning_choices", None)
+
         CONFIG["model"].pop("reasoning", None)
         CONFIG["model"].update(profile)
         if level is not None:
@@ -233,21 +250,33 @@ class WorkspaceMixin:
             setting["current"] = level
             CONFIG["model"]["reasoning"] = setting
             CONFIG.setdefault("reasoning_choices", {})[name] = level
-        save_config()
         await self._stop_meta_refresh()
-        self._stats_epoch += 1
         refreshed = False
         try:
             model = build_model(on_retry=self._on_model_retry)
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
-            self._backend = backend
-            self.agent, self.toolkit, _ = await build_agent(
+            agent, toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
                 on_continue=self._on_continue_requested,
             )
+        except BaseException:
+            rollback()
+            raise
+        # 组件都装配好了先落盘，再一次性接上：任何一步失败，运行中的
+        # agent 和配置文件都停在旧模型上，不会出现两边指向不同版本
+        try:
+            save_config()
+        except BaseException:
+            rollback()
+            raise
+        self._backend = backend
+        self.agent = agent
+        self.toolkit = toolkit
+        self._stats_epoch += 1
+        try:
             await self._update_meta()
             refreshed = True
             return {"model": name, "changed": True, "reasoning": level}

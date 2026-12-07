@@ -43,6 +43,9 @@ agent_workspace/
 # ---------------------------------------------------------------
 config/config.json
 config/mcp_servers.json
+# config 保存用的跨进程锁与临时文件：崩溃残留也不该进仓库
+config/*.lock
+config/.*.tmp
 
 # ---------------------------------------------------------------
 # Personal data and local extensions

@@ -8,6 +8,7 @@ from typing import Any
 from rich.text import Text
 from textual.containers import Vertical
 
+from alex.core.tool_output import merge_tool_item
 from alex.ui.activity import (
     SubagentNotice,
     SubagentRow,
@@ -92,6 +93,7 @@ class SubagentMixin:
             return
         if str(data.get("phase") or "") == "start":
             record["steps"] = int(record.get("steps") or 0) + 1
+        state = str(data.get("state") or "")
         self._append_transcript(
             record,
             {
@@ -99,8 +101,18 @@ class SubagentMixin:
                 "call_id": str(data.get("call_id") or ""),
                 "name": str(data.get("name") or "Tool"),
                 "phase": str(data.get("phase") or ""),
-                "state": str(data.get("state") or ""),
+                "state": state,
                 "elapsed": float(data.get("elapsed") or 0.0),
+                # 可选字段：老快照没有，子页按普通工具行降级
+                "ok": bool(data.get("ok", state == "success")),
+                "command": str(data.get("command") or ""),
+                "cwd": str(data.get("cwd") or ""),
+                "stdout": str(data.get("stdout") or ""),
+                "exit_code": data.get("exit_code"),
+                "line_count": int(data.get("line_count") or 0),
+                "diff": str(data.get("diff") or ""),
+                "path": str(data.get("path") or ""),
+                "error": str(data.get("error") or ""),
             },
         )
         self._refresh_subagent_board()
@@ -433,10 +445,27 @@ class SubagentMixin:
         self._subagent_screen = screen
         self.push_screen(screen)
 
-    def _subagent_child_choice(self, choice: str) -> None:
+    def _subagent_child_choice(
+        self, choice: str, request_id: str = "", subagent_id: str = ""
+    ) -> None:
+        """子页点了权限按钮：先校验归属，再把结果交给主区的确认流程。
+
+        校验三件事，缺一不可：
+        1. ``request_id`` 必须是这个子代理当前挂着的那个请求（旧卡、过了
+           一轮的请求一律丢弃）；
+        2. 主区确实在等同一个 request_id（否则已经解决或被别处接管）；
+        3. future 尚未完成——同一个请求只提交一次，双击不会发两次 RPC。
+        """
+        record = self._subagents.get(str(subagent_id or ""))
+        permission = (record or {}).get("permission") or {}
+        if not request_id or str(permission.get("request_id") or "") != request_id:
+            return
+        if request_id != str(getattr(self, "_confirm_request_id", "") or ""):
+            return
         future = getattr(self, "_confirm_future", None)
-        if future is not None and not future.done():
-            future.set_result(choice)
+        if future is None or future.done():
+            return
+        future.set_result(choice)
 
     def _refresh_subagent_screen(self, subagent_id: str) -> None:
         screen = self._subagent_screen
@@ -502,6 +531,8 @@ class SubagentMixin:
                 str(transcript[-1].get("delta") or "")
                 + str(item.get("delta") or "")
             )
+        elif merge_tool_item(transcript, item):
+            pass
         else:
             transcript.append(dict(item))
         if len(transcript) > 400:

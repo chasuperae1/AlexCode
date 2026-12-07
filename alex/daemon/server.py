@@ -123,6 +123,9 @@ class Daemon:
         self._busy = False
         self._had_client = False
         self._shutdown = asyncio.Event()
+        # 唯一的关闭任务：事件只表示“有人要求退出”，真正收尾（落盘、监听器、
+        # 日志）都在这一个任务里，run() 返回前必须把它等完
+        self._shutdown_task: asyncio.Task | None = None
         self._exit_task: asyncio.Task | None = None
         self._log_file = None
         self._log_dir: Path | None = None
@@ -366,9 +369,24 @@ class Daemon:
         await self.shutdown("task_finished")
 
     async def shutdown(self, reason: str) -> None:
-        if self._shutdown.is_set():
-            return
-        self._shutdown.set()
+        """请求退出，并等唯一的清理任务真正结束。
+
+        退出请求可能来自空闲看门狗、客户端重启、init 失败等多个调用方：
+        事件只负责通知，清理只做一次，所有调用方等的是同一个任务，谁也不会
+        先返回、把还没收完的落盘和 MCP 清理留给 asyncio.run() 去取消。
+        """
+        task = self._shutdown_task
+        if task is None:
+            self._shutdown.set()
+            task = asyncio.create_task(
+                self._shutdown_cleanup(reason), name="shutdown"
+            )
+            self._shutdown_task = task
+        # shield：某个调用方被取消（例如又排了一次退出）不该中断清理
+        await asyncio.shield(task)
+
+    async def _shutdown_cleanup(self, reason: str) -> None:
+        """关闭流程的唯一实现：由 shutdown() 触发，run() 负责等它结束。"""
         for client in list(self._clients):
             client.send({"type": MSG_BYE, "reason": reason})
             client.close()
@@ -536,14 +554,26 @@ class Daemon:
             await init_task
             if self.session.phase == "failed":
                 await self.shutdown("init_failed")
-            await self._shutdown.wait()
+            else:
+                await self._shutdown.wait()
+                # 只等到事件就返回的话，清理可能还在跑；asyncio.run() 会把
+                # 未完成的落盘/MCP 清理直接取消掉，这里必须等它收完
+                await self.shutdown("run_exit")
         finally:
             watchdog.cancel()
-            if self._server is not None:
-                self._server.close()
-            await self._close_log()
-            if self.info is not None:
-                clear_session_file(self.session_path, pid=os.getpid())
+            task = self._shutdown_task
+            if task is None:
+                # 没走正常退出（例如被取消）：就地补做一次完整清理
+                task = asyncio.create_task(
+                    self._shutdown_cleanup("run_cancelled"), name="shutdown"
+                )
+                self._shutdown_task = task
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # 退出流程自身被取消也不能把清理丢在半路：等它收完再放行取消
+                await asyncio.shield(task)
+                raise
 
     async def _idle_watchdog(self) -> None:
         """长时间没有任何客户端连接时退出，避免拉起失败后留下僵尸进程。"""

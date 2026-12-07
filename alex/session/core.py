@@ -11,12 +11,15 @@ from typing import Any, Callable
 
 from alex.config import (
     CONFIG,
+    config_snapshot,
     project_path,
     reload_config,
+    restore_config,
     workspace_path,
 )
 from alex.core.images import display_text
 from alex.core.snapshots import Checkpoint, SnapshotStore
+from alex.core.tool_output import merge_tool_item
 
 from alex.session.common import (
     ASSISTANT,
@@ -110,8 +113,12 @@ class CoreMixin(BootMixin):
         self._progress_state: dict[str, str] = {"text": "", "tone": "primary"}
         self._pending_confirm: dict[str, Any] | None = None
         self._pending_future: asyncio.Future | None = None
-        # shell 权限卡在 history 里的位置：换主题 / 重开 TUI 后据此重建
-        self._shell_card_index: int | None = None
+        # shell 权限卡按 tool_call_id 记账：同一轮里两次同名命令交错时，
+        # 结果写回的是各自那张卡，而不是"最后记录的那张"
+        self._shell_cards: dict[str, int] = {}
+        # 还没回填结果的卡片下标；确认时拿不到 call_id 的卡先留在这里，
+        # 结账时再按 工具名 + 命令 认领
+        self._shell_cards_open: list[int] = []
         # 并行子代理可能同时请求确认：串行化为一次一个
         self._confirm_lock = asyncio.Lock()
         self._pending_ask: dict[str, Any] | None = None
@@ -463,6 +470,8 @@ class CoreMixin(BootMixin):
                 str(transcript[-1].get("delta") or "")
                 + str(item.get("delta") or "")
             )
+        elif merge_tool_item(transcript, item):
+            pass
         else:
             transcript.append(dict(item))
         if len(transcript) > 400:
@@ -546,6 +555,16 @@ class CoreMixin(BootMixin):
                     "phase": str(data.get("phase") or ""),
                     "state": str(data.get("state") or ""),
                     "elapsed": float(data.get("elapsed") or 0.0),
+                    # 下面几项可选：旧快照没有就留空，界面按普通工具行降级
+                    "ok": bool(data.get("ok", True)),
+                    "command": str(data.get("command") or ""),
+                    "cwd": str(data.get("cwd") or ""),
+                    "stdout": str(data.get("stdout") or ""),
+                    "exit_code": data.get("exit_code"),
+                    "line_count": int(data.get("line_count") or 0),
+                    "diff": str(data.get("diff") or ""),
+                    "path": str(data.get("path") or ""),
+                    "error": str(data.get("error") or ""),
                 },
             )
             self.emit(kind, data)
@@ -716,19 +735,25 @@ class CoreMixin(BootMixin):
         # 先把旧统计任务停干净再换 agent：旧采样既不能继续跑，也不能在
         # finally 里复活。成功、失败、取消都由 finally 恢复暂停闸。
         await self._stop_meta_refresh()
-        self._stats_epoch += 1
         try:
+            # 组件全部组装成功后再一次性接上：失败/取消时 _model、_backend
+            # 与 agent 必须一起保持不变，不能出现模块已换、agent 还是旧的
             model = build_model(on_retry=self._on_model_retry)
-            self._model = model
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
-            self._backend = backend
-            self.agent, self.toolkit, _ = await build_agent(
+            agent, toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
                 on_continue=self._on_continue_requested,
             )
+            # 都装配成功才接上：上面任何一步失败/取消，_model、_backend 与
+            # agent 都保持原样，不会出现模块已换、agent 还是旧的
+            self._model = model
+            self._backend = backend
+            self.agent = agent
+            self.toolkit = toolkit
+            self._stats_epoch += 1
         finally:
             self._resume_meta_refresh()
 
@@ -736,6 +761,10 @@ class CoreMixin(BootMixin):
         """按最新配置重建 agent（技能/规则开关），不重启 MCP。"""
         if self._turn_open():
             raise SessionError("busy", "a reply is still running")
+        # 与 switch_model 同一条规则：配置先读成候选、运行时组件装配成功
+        # 才算数；失败就把内存配置（连同磁盘基线）一起退回，运行中的 agent
+        # 和界面看到的模型名不会和配置文件指向两个版本
+        snapshot = config_snapshot()
         reload_config()
         try:
             await self._rebuild_agent()
@@ -743,6 +772,7 @@ class CoreMixin(BootMixin):
         except BaseException:
             # 重建失败/取消时旧任务已在 _rebuild_agent 里停掉，重新开放
             # 统计闸并让当前仍存活的 agent 重新采样一次。
+            restore_config(snapshot)
             self._refresh_meta_soon()
             raise
         return {"model": CONFIG["model"]["name"]}

@@ -6,10 +6,11 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from textual.widgets import Collapsible, Static
+from textual.widgets import Static
 
 from alex.core.snapshots import Checkpoint
 from alex.daemon.client import LinkError
+from alex.ui.chat_blocks import thinking_record
 from alex.ui.constants import ASSISTANT, DEBUG_KINDS, USER
 from alex.ui.activity import SHELL_TOOLS, SubagentRow
 from alex.ui.chat_window import (
@@ -873,17 +874,8 @@ class HistoryMixin:
             return
         # 思考单独折叠；工具 / 子代理每行一条，保持原始顺序
         if kind == "think":
-            build.widgets.append(
-                Collapsible(
-                    Static(
-                        self._thinking_text(content, build.theme),
-                        classes="debug-body",
-                    ),
-                    title=f"Thinking · {len(content):,} chars",
-                    collapsed=True,
-                    classes="debug",
-                )
-            )
+            # 与实时路径同一个折叠组件：历史、实时、子页的折叠交互一致
+            build.widgets.append(thinking_record(content, build.theme))
             return
         if kind in ("result", "error"):
             parsed = _parse_skill_record(content) if kind == "result" else None

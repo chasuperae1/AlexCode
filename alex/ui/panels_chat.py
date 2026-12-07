@@ -12,6 +12,7 @@ from termui.widgets import SPINNER_FRAMES
 from alex.ui.markdown import MarkdownStatic
 from alex.ui.widgets import ChangesSummary, UserMessage
 from alex.ui.activity import SubagentNotice, SubagentRow
+from alex.ui.chat_blocks import block_css
 
 
 class CompactionStatus(Static):
@@ -163,24 +164,11 @@ class ChatLog(VerticalScroll):
         height: auto;
         width: 1fr;
     }
-    ChatLog .md {
-        background: $background;
-        margin: 0 0 1 0;
-        padding: 0;
-    }
+
     ChatLog .stream-hidden {
         color: $text-muted;
     }
-    ChatLog .role {
-        color: $primary;
-        text-style: bold;
-        margin-top: 1;
-    }
-    ChatLog .role-user {
-        color: $accent;
-        text-style: bold;
-        margin-top: 1;
-    }
+
     ChatLog .user-bubble {
         background: $primary 18%;
         border: round $primary 18%;
@@ -253,27 +241,7 @@ class ChatLog(VerticalScroll):
         margin: 0 0 1 0;
         padding: 0;
     }
-    ChatLog .debug {
-        background: $background;
-        border: none;
-        padding-left: 0;
-        margin: 1 2 0 0;
-    }
-    ChatLog .debug:focus-within {
-        background-tint: $background 0%;
-    }
-    ChatLog .debug CollapsibleTitle {
-        background: $background;
-    }
-    ChatLog .debug CollapsibleTitle:hover,
-    ChatLog .debug CollapsibleTitle:focus {
-        background: $background;
-        color: $foreground;
-    }
-    ChatLog .debug-body {
-        height: auto;
-        padding: 0 1;
-    }
+
     ChatLog .rule-summary CollapsibleTitle {
         color: $text-muted;
     }
@@ -288,20 +256,7 @@ class ChatLog(VerticalScroll):
     ChatLog .turn-summary CollapsibleTitle:focus {
         color: $foreground;
     }
-    ChatLog .tool-line {
-        height: auto;
-        padding: 0 1;
-        margin: 0;
-    }
-    ChatLog .tool-line-verifier {
-        padding: 0 1 0 3;
-    }
-    ChatLog .role-verifier {
-        color: $secondary;
-        text-style: bold;
-        margin-top: 1;
-    }
-    """
+    """ + block_css("ChatLog")
 
     def compose(self) -> ComposeResult:
         yield Vertical(id="chat-body")

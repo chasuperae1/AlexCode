@@ -14,6 +14,7 @@ from alex.screens.confirm import DENY
 from alex.sound import chime
 from alex.ui.constants import PROMPT_PLACEHOLDER
 from alex.ui.activity import SHELL_TOOLS
+from alex.ui.chat_blocks import permission_class as _permission_card_class
 from alex.ui.panels import ChatLog, CompactionStatus
 from alex.ui.widgets import PermissionDiffCard, PromptInput, ShellPermissionCard
 
@@ -23,9 +24,7 @@ from alex.ui.app_history import HistoryMixin
 
 def permission_card_class(tool_name: str):
     """shell 类工具用独立的命令卡；文件类工具仍走 diff 卡。"""
-    return (
-        ShellPermissionCard if tool_name in SHELL_TOOLS else PermissionDiffCard
-    )
+    return _permission_card_class(tool_name)
 
 
 class EventsMixin(EventRouterMixin, HistoryMixin):
@@ -432,21 +431,28 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self._maybe_trim_window()
 
     async def on_unmount(self) -> None:
+        # 先立退出旗：还在建连的那一路握手回来会把新连接就地关掉，
+        # 不会在退出过程中又挂回一个标签
+        self._exiting = True
+        tabs = list(getattr(self, "_tabs", []))
+        for tab in tabs:
+            tab.closing = True
         # 每个标签各连着一个 daemon：退出时全部关掉，没在干活的 daemon
         # 会在宽限期后自己退出，正在跑的会继续跑完
-        for tab in getattr(self, "_tabs", []):
+        for tab in tabs:
             link = getattr(tab, "link", None)
+            tab.link = None
             if isinstance(link, DaemonClient):
                 try:
                     await link.close()
                 except Exception:
                     pass
-            tab.link = None
         if isinstance(self.link, DaemonClient):
             try:
                 await self.link.close()
             except Exception:
                 pass
+        self.link = None
 
     def on_resize(self, event) -> None:
         """窄屏时压缩聊天区左右留白。"""

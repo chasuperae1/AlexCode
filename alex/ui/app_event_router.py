@@ -35,6 +35,7 @@ class EventRouterMixin:
         "tool_start": "_on_tool_start",
         "tool_label": "_on_tool_label",
         "tool_result": "_on_tool_result",
+        "retry_start": "_on_retry_start",
         "reply_end": "_on_reply_end",
         # 子代理可见性
         "subagent_start": "_on_subagent_start",
@@ -221,6 +222,15 @@ class EventRouterMixin:
         self.view.add_text(data.get("delta", ""))
         self._turn_text_streamed = True
         self._begin_stream()
+        self._stream_dirty = True
+
+    def _on_retry_start(self, data: dict) -> None:
+        """流断在半截：封住当前正文块，下一段回答另起一块显示。"""
+        self._close_stream_block()
+        attempt = data.get("attempt")
+        total = data.get("attempts")
+        reason = str(data.get("reason") or "")
+        self._set_activity(f"Retrying {attempt}/{total} · {reason}")
         self._stream_dirty = True
 
     def _on_tool_start(self, data: dict) -> None:

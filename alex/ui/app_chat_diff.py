@@ -12,6 +12,7 @@ from alex.core.snapshots import Checkpoint
 from alex.screens.diff import DiffScreen, diff_lines, parse_diff
 from alex.screens.message_actions import REVERT
 from alex.ui.activity import SHELL_TOOLS
+from alex.ui.chat_blocks import diff_card
 from alex.ui.panels import ChatLog
 from alex.ui.widgets import (
     ChangesSummary,
@@ -71,41 +72,26 @@ class ChatDiffMixin:
             if not self._concise and raw_name in SHELL_TOOLS:
                 self._append_shell_result_card(data)
             return
-        try:
-            files = parse_diff(diff_text)
-            if not files:
-                return
-            lines = diff_lines(diff_text, dark=self.current_theme.dark)
-            if len(files) == 1 and lines:
-                # 路径与 +/− 数已经在卡片标题上，正文不再重复这一行
-                lines = lines[1:]
-        except Exception:
+        card = diff_card(diff_text, self.current_theme)
+        if card is None:
             return
-        additions = sum(item.additions for item in files)
-        deletions = sum(item.deletions for item in files)
-        path = files[0].path or "(unknown)"
-        if len(files) > 1:
-            extra = len(files) - 1
-            path = f"{path}  +{extra} more file{'s' if extra != 1 else ''}"
         if self._concise:
-            card = self._concise_card_widget()
-            if card is not None:
-                card.add_diff(path, additions, deletions, len(files))
+            files = parse_diff(diff_text)
+            additions = sum(item.additions for item in files)
+            deletions = sum(item.deletions for item in files)
+            path = files[0].path or "(unknown)"
+            if len(files) > 1:
+                path = f"{path}  +{len(files) - 1} more"
+            card_concise = self._concise_card_widget()
+            if card_concise is not None:
+                card_concise.add_diff(path, additions, deletions, len(files))
             self._turn_diff_cards += len(files)
             return
         try:
             chat = self._chat()
         except Exception:
             return
-        chat.add_widget(
-            ToolDiffCard(
-                path,
-                (additions, deletions),
-                lines,
-                time.strftime("%H:%M:%S"),
-                self.current_theme,
-            )
-        )
+        chat.add_widget(card)
         self._turn_diff_cards += 1
 
     def _append_shell_result_card(self, data: dict) -> None:

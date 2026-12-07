@@ -1,88 +1,74 @@
-"""模型调用的重试层：按 opencode 的口径把暂时性故障吃掉。
+"""模型调用的重试层：把 opencode 的调度策略搬到 Python。
 
-框架自带的 ``ChatModelBase.__call__`` 有一层重试，但它只覆盖"请求还没返回、
-异常在 ``__call__`` 里抛出"的情况；流一旦建立，之后的读取错误会被直接抛给会话
-（``upstream stream failed`` 就属于这一类）。这里补两层：
+opencode 的重试不是一个 ``for`` 循环加 ``sleep``，而是四张互相独立的预算表
+（``packages/core/src/model-retry.ts``）：
 
-1. 建流之前的失败（429 / 5xx / 连接错误）按退避重试，读 ``retry-after``；
-2. 建流成功但**还没吐出任何内容**就断了，整次请求重来。
+1. **一般失败**：指数退避 2s→4s→8s，单次间隔封顶 10s，最多 10 次，
+   全程约 84 秒，最后做 0.8–1.2 的抖动；
+2. **provider 主动要求等待**（429 / 5xx 带 ``retry-after``）：取
+   ``max(退避, 服务端值)``，服务端值封顶 15 分钟 —— 限流窗口通常就是几十秒，
+   按自己的指数退避去猜只会一直撞墙；
+3. **到不了 provider**（ENOTFOUND / EAI_AGAIN / ENETUNREACH / EHOSTUNREACH /
+   ENETDOWN）：从第一次失败起最长 1 小时、间隙封顶 30 秒。断网/VPN 掉线
+   恢复得比 84 秒慢得多，用一般预算会过早放弃；``ECONNREFUSED`` 不算，
+   那是本地配置错了，重试没有意义；
+4. **超时**：单独限 3 次，不和一般预算混在一起 —— 网关超时往往是请求真的
+   卡死了，重 10 次只会把时间翻十倍。
 
-只要已经吐过内容就不再重试，否则界面上的文字会重复一遍。
+判定本身交给 :mod:`alex.core.ai_errors`；这里只负责“等多久、还能等几次”。
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
-import re
+import time
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
 from typing import Any, Callable
+
+from alex.core.ai_errors import AIReason, classify, describe
 
 DEFAULT_ATTEMPTS = 10
 """包含第一次在内的总尝试次数，对齐 opencode 的 10 次。"""
 
 DEFAULT_BASE_SECONDS = 2.0
-DEFAULT_MAX_SECONDS = 30.0
+DEFAULT_MAX_SECONDS = 10.0
+"""单次等待上限，对齐 opencode 的 10 秒（不是 v1 的 30 秒）。"""
+
 DEFAULT_MAX_RETRY_AFTER = 900.0
 """provider 要求的等待上限（15 分钟）。"""
 
-_NOT_RETRYABLE_HINTS = (
-    "context_length_exceeded",
-    "maximum context length",
-    "context window",
-    "insufficient_quota",
-    "invalid_api_key",
-    "invalid_request_error",
-    "content_policy",
-    "content_filter",
-)
+DEFAULT_UNREACHABLE_WINDOW = 3600.0
+"""网络不可达时，从第一次失败起最多等 1 小时。"""
 
-_STATUS_NOT_RETRYABLE = {400, 401, 403, 404, 405, 422}
+DEFAULT_UNREACHABLE_CAP = 30.0
+"""网络不可达时，单次等待上限 30 秒。"""
 
-_TRANSPORT_NAMES = {
-    "APIConnectionError",
-    "APITimeoutError",
-    "RateLimitError",
-    "InternalServerError",
-    "ConnectError",
-    "ConnectTimeout",
-    "ReadTimeout",
-    "WriteTimeout",
-    "PoolTimeout",
-    "RemoteProtocolError",
-    "BrokenResourceError",
-    "ClosedResourceError",
-    "EndOfStream",
-    "IncompleteRead",
-    "StreamConsumedError",
-    "StreamError",
-}
+DEFAULT_TIMEOUT_ATTEMPTS = 3
+"""超时类失败单独限次，对齐 opencode 的 ``MAX_TIMEOUT_RETRIES``。"""
 
-_TRANSPORT_HINTS = (
-    "stream ended",
-    "stream failed",
-    "incomplete stream",
-    "connection reset",
-    "connection aborted",
-    "connection closed",
-    "temporarily unavailable",
-    "server disconnected",
-    "bad gateway",
-    "service unavailable",
-    "gateway timeout",
-    "overloaded",
-    "timed out",
-)
+JITTER = 0.2
+"""抖动幅度：0.8–1.2 倍，避免一群客户端同时回到 provider。"""
 
 
 @dataclass(frozen=True)
 class RetryPolicy:
     attempts: int = DEFAULT_ATTEMPTS
     base: float = DEFAULT_BASE_SECONDS
+    #: 单次等待上限（一般失败）。字段名沿用旧配置的 ``cap``。
     cap: float = DEFAULT_MAX_SECONDS
     max_retry_after: float = DEFAULT_MAX_RETRY_AFTER
+    unreachable_window: float = DEFAULT_UNREACHABLE_WINDOW
+    unreachable_cap: float = DEFAULT_UNREACHABLE_CAP
+    timeout_attempts: int = DEFAULT_TIMEOUT_ATTEMPTS
+
+    @property
+    def max_wait(self) -> float:
+        """一次调用最坏情况下的等待总时长，日志里用得上。"""
+        total = 0.0
+        for index in range(1, self.attempts):
+            total += min(self.cap, self.base * (2 ** (index - 1)))
+        return total * (1 + JITTER)
 
 
 def policy_from_config(cfg: dict | None = None) -> RetryPolicy:
@@ -102,6 +88,13 @@ def policy_from_config(cfg: dict | None = None) -> RetryPolicy:
         base=number("retry_base_seconds", DEFAULT_BASE_SECONDS),
         cap=number("retry_max_seconds", DEFAULT_MAX_SECONDS),
         max_retry_after=number("retry_max_after_seconds", DEFAULT_MAX_RETRY_AFTER),
+        unreachable_window=number(
+            "retry_unreachable_seconds", DEFAULT_UNREACHABLE_WINDOW
+        ),
+        unreachable_cap=number("retry_unreachable_max_seconds", DEFAULT_UNREACHABLE_CAP),
+        timeout_attempts=max(
+            1, int(number("retry_timeout_attempts", DEFAULT_TIMEOUT_ATTEMPTS))
+        ),
     )
 
 
@@ -109,105 +102,123 @@ async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
-def _status_code(exc: BaseException) -> int | None:
-    for attr in ("status_code", "status"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int):
-            return value
-    response = getattr(exc, "response", None)
-    value = getattr(response, "status_code", None)
-    return value if isinstance(value, int) else None
+def reason_for(exc: BaseException, model: Any = None) -> AIReason:
+    """归因，并尊重 provider 自己声明的可重试异常类型。"""
+    reason = classify(exc, from_model=True)
+    if reason.retryable or reason.kind != "unknown":
+        # 已经能明确归类的失败不改判：上下文溢出、鉴权、内容政策即使
+        # provider 把它声明成“可重试异常类型”，也不该重试。
+        return reason
+    declared = getattr(model, "_get_retryable_exceptions", None)
+    if declared is not None:
+        try:
+            types = declared()
+        except Exception:  # provider 覆盖实现抛错时保持原判定
+            types = ()
+        if types and isinstance(exc, tuple(types)):
+            # provider 明确把这类异常标成“可重试”，但文本归因没认出来时，
+            # 以 provider 的声明为准（与 opencode 里 retryHint 优先等价）。
+            return AIReason(
+                kind="provider",
+                message=reason.message,
+                status=reason.status,
+                code=reason.code,
+                retry_after_ms=reason.retry_after_ms,
+                retry_hint=True,
+                transport_code=reason.transport_code,
+                from_model=True,
+                partial=reason.partial,
+                timed_out=reason.timed_out,
+            )
+    return reason
 
 
 def is_retryable(exc: BaseException, model: Any = None) -> bool:
     """暂时性故障返回 True；鉴权、额度、超长上下文一律不重试。"""
-    text = str(exc).lower()
-    if any(hint in text for hint in _NOT_RETRYABLE_HINTS):
-        return False
-
-    status = _status_code(exc)
-    if status in _STATUS_NOT_RETRYABLE:
-        return False
-
-    classified = getattr(model, "_get_retryable_exceptions", None)
-    if classified is not None:
-        try:
-            types = classified()
-        except Exception:  # provider 覆盖实现抛错时退回名字判断
-            types = ()
-        if types and isinstance(exc, tuple(types)):
-            return True
-
-    if status is not None:
-        return status >= 500 or status in {408, 409, 425, 429}
-
-    if type(exc).__name__ in _TRANSPORT_NAMES:
-        return True
-    if isinstance(exc, (ConnectionError, TimeoutError)):
-        return True
-    return any(hint in text for hint in _TRANSPORT_HINTS)
+    return reason_for(exc, model).retryable
 
 
 def retry_after_seconds(exc: BaseException) -> float | None:
     """读 provider 的 retry-after 头/正文提示，拿不到返回 None。"""
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is not None:
-        for key in ("retry-after-ms",):
-            raw = headers.get(key)
-            if raw:
-                try:
-                    return max(0.0, float(raw) / 1000.0)
-                except (TypeError, ValueError):
-                    pass
-        raw = headers.get("retry-after")
-        if raw:
-            try:
-                return max(0.0, float(raw))
-            except (TypeError, ValueError):
-                try:
-                    stamp = parsedate_to_datetime(str(raw))
-                except (TypeError, ValueError):
-                    stamp = None
-                if stamp is not None:
-                    if stamp.tzinfo is None:
-                        stamp = stamp.replace(tzinfo=timezone.utc)
-                    return max(
-                        0.0,
-                        (stamp - datetime.now(timezone.utc)).total_seconds(),
-                    )
+    reason = classify(exc)
+    if reason.retry_after_ms is None:
+        return None
+    return reason.retry_after_ms / 1000.0
 
-    match = re.search(r"try again in ([0-9.]+)\s*(ms|s)", str(exc), re.I)
-    if match:
-        value = float(match.group(1))
-        return value / 1000.0 if match.group(2).lower() == "ms" else value
-    return None
+
+def backoff(attempt: int, policy: RetryPolicy) -> float:
+    """``attempt`` 从 1 起：2s、4s、8s、10s、10s…"""
+    return min(policy.cap, policy.base * (2 ** max(0, attempt - 1)))
+
+
+def jittered(seconds: float) -> float:
+    return seconds * (1 + random.uniform(-JITTER, JITTER))
+
+
+def delay_for(reason: AIReason, attempt: int, policy: RetryPolicy) -> float:
+    """按失败类型选预算表，算出这次该等多久。"""
+    wait = backoff(attempt, policy)
+
+    if reason.unreachable:
+        # 断网：间隙封顶 30 秒，但整段预算由 ``_Budget`` 按 1 小时窗口截断。
+        return jittered(min(policy.unreachable_cap, wait))
+
+    if reason.kind in ("rate_limit", "provider") and reason.retry_after_ms:
+        # provider 说了等多久时才抬高间隔；没有提示就走普通指数退避。
+        server = min(reason.retry_after_ms / 1000.0, policy.max_retry_after)
+        return jittered(max(wait, server))
+
+    return jittered(wait)
 
 
 def retry_delay(exc: BaseException, attempt: int, policy: RetryPolicy) -> float:
-    """退避：优先 provider 的 retry-after，否则指数退避加一点抖动。"""
-    server = retry_after_seconds(exc)
-    if server is not None:
-        return min(server, policy.max_retry_after)
-    base = min(policy.cap, policy.base * (2 ** max(0, attempt - 1)))
-    return base + random.uniform(0, base * 0.2)
+    return delay_for(classify(exc), attempt, policy)
 
 
-def _reason(exc: BaseException) -> str:
-    text = " ".join(str(exc).split())
-    if len(text) > 120:
-        text = text[:117] + "…"
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _chunk_starts_output(chunk: Any) -> bool:
+    """这一块是否算“已经给用户看过东西”。
+
+    opencode 用 ``outputStarted`` 决定重试时是原地续跑还是另起一条；它看的
+    是真正的正文/工具调用，而不是“收到过任意一个数据包”。很多 provider 会
+    在正文之后补一个只有元数据的推理块或 usage 块，把它当成“已输出”会让
+    一次本可以原地重试的失败被直接判死。
+    """
+    if isinstance(chunk, str):
+        return bool(chunk.strip())
+    if isinstance(chunk, dict):
+        kind = str(chunk.get("type") or "")
+        if kind in _OUTPUT_BLOCK_TYPES:
+            return True
+        text = chunk.get("text")
+        return isinstance(text, str) and bool(text.strip())
+    content = getattr(chunk, "content", None)
+    if isinstance(content, (list, tuple)):
+        for block in content:
+            if isinstance(block, dict):
+                kind = str(block.get("type") or "")
+            else:
+                kind = str(getattr(block, "type", "") or "")
+            if kind in _OUTPUT_BLOCK_TYPES:
+                return True
+    text = getattr(chunk, "text", None)
+    return isinstance(text, str) and bool(text.strip())
+
+
+_OUTPUT_BLOCK_TYPES = frozenset({"text", "tool_use", "tool_call", "tool_result"})
 
 
 class _Budget:
-    """一次模型调用内共享的尝试次数：建流与流重开都从这里取号。"""
+    """一次模型调用内共享的尝试次数与各类预算。"""
 
-    __slots__ = ("attempts", "used")
+    __slots__ = ("attempts", "used", "timeouts", "unreachable_since")
 
-    def __init__(self, attempts: int) -> None:
-        self.attempts = attempts
+    def __init__(self, policy: RetryPolicy) -> None:
+        self.attempts = policy.attempts
         self.used = 0
+        self.timeouts = 0
+        self.unreachable_since: float | None = None
 
     def take(self) -> int:
         self.used += 1
@@ -245,7 +256,7 @@ class RetryingModel:
         **kwargs: Any,
     ) -> Any:
         constants = (messages, tools, tool_choice, kwargs)
-        budget = _Budget(self._policy.attempts)
+        budget = _Budget(self._policy)
         first = await self._open(*constants, budget=budget)
         if not hasattr(first, "__aiter__"):
             return first
@@ -285,7 +296,7 @@ class RetryingModel:
                 await self._wait(exc, budget)
 
     async def _call_with_retry(self, call: Callable[[], Any]) -> Any:
-        budget = _Budget(self._policy.attempts)
+        budget = _Budget(self._policy)
         while True:
             budget.take()
             try:
@@ -302,16 +313,18 @@ class RetryingModel:
         stream = first
         while True:
             try:
-                has_chunk = False
+                output_started = False
                 async for chunk in stream:
-                    has_chunk = True
+                    if _chunk_starts_output(chunk):
+                        output_started = True
                     yield chunk
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                # 已经吐过内容就不再重试：重来会让界面上的文字重复一遍
-                if has_chunk or not self._can_retry(exc, budget):
+                # 已经给用户看过正文/工具调用就不再重试：重来会让界面上的
+                # 文字重复一遍。这种“半截”失败交给会话层决定要不要另起一条。
+                if output_started or not self._can_retry(exc, budget):
                     raise
                 await self._close_stream(stream)
                 await self._wait(exc, budget)
@@ -322,13 +335,29 @@ class RetryingModel:
     def _can_retry(self, exc: BaseException, budget: _Budget) -> bool:
         if budget.exhausted:
             return False
-        return is_retryable(exc, self._inner)
+        reason = reason_for(exc, self._inner)
+        if not reason.retryable:
+            return False
+        if reason.timed_out or reason.kind == "timeout":
+            budget.timeouts += 1
+            if budget.timeouts > self._policy.timeout_attempts:
+                return False
+        if reason.unreachable:
+            now = time.monotonic()
+            if budget.unreachable_since is None:
+                budget.unreachable_since = now
+            elif now - budget.unreachable_since > self._policy.unreachable_window:
+                return False
+        return True
 
     async def _wait(self, exc: BaseException, budget: _Budget) -> None:
-        delay = retry_delay(exc, budget.used, self._policy)
+        reason = reason_for(exc, self._inner)
+        delay = delay_for(reason, budget.used, self._policy)
         if self._on_retry is not None:
             try:
-                self._on_retry(budget.used, budget.attempts, delay, _reason(exc))
+                self._on_retry(
+                    budget.used, budget.attempts, delay, describe(reason)
+                )
             except Exception:  # 展示层出错不能影响重试
                 pass
         await _sleep(delay)

@@ -16,14 +16,13 @@ from alex.config import (
     skill_scopes,
     workspace_path,
 )
+from alex.core.tool_output import SHELL_TOOLS as _SHELL_TOOLS
+from alex.core.tool_output import tool_label
 
 from alex.session.common import (
     SessionError,
     record_payload,
 )
-
-# 与 alex.ui.activity.SHELL_TOOLS 保持一致；这里不引 UI 模块，避免会话层依赖界面
-_SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
 
 
 def skill_name_from_path(path: str) -> str:
@@ -126,6 +125,24 @@ class ToolsMixin:
                     )
             return choice
 
+    def _shell_call_id(self, payload: dict[str, Any]) -> str:
+        """给一张权限卡找到它对应的 tool_call_id；认不出来就留空。
+
+        确认发生在工具执行前，参数已经拼完：拿同名的、还没结账的调用按
+        命令正文比对，只有一个候选才绑定。两个完全一样的命令同时跑时
+        无法从内容区分，留空，等结账时按先来先回填的顺序认领。
+        """
+        tool = str(payload.get("tool") or "")
+        command = str(payload.get("command") or "")
+        matches = []
+        for call_id, name in self._tool_names.items():
+            if name != tool or call_id in self._shell_cards:
+                continue
+            if command and self._tool_arg(call_id, "command") != command:
+                continue
+            matches.append(call_id)
+        return matches[0] if len(matches) == 1 else ""
+
     def _record_shell_card(self, payload: dict[str, Any], state: str) -> None:
         """把 shell 权限卡写进 history：换主题或重开 TUI 后还能按原样重建。"""
         if not payload or str(payload.get("tool") or "") not in _SHELL_TOOLS:
@@ -147,8 +164,12 @@ class ToolsMixin:
             )
         }
         entry["state"] = state
-        self._shell_card_index = len(self.history)
+        entry["call_id"] = self._shell_call_id(payload)
+        index = len(self.history)
         self.history.append(("shell_card", json.dumps(entry, ensure_ascii=False)))
+        self._shell_cards_open.append(index)
+        if entry["call_id"]:
+            self._shell_cards[entry["call_id"]] = index
         self._save_history()
         self._emit_shell_card(entry)
 
@@ -160,20 +181,64 @@ class ToolsMixin:
             {**payload, **record_payload("shell_card", payload)},
         )
 
+    def _take_open_shell_card(self, tool_name: str, command: str) -> int | None:
+        """认领一张还没回填结果的卡：优先命令完全一致的那张，按记录顺序。"""
+        for offset, index in enumerate(self._shell_cards_open):
+            if index >= len(self.history):
+                continue
+            kind, raw = self.history[index]
+            if kind != "shell_card":
+                continue
+            try:
+                candidate = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(candidate, dict):
+                continue
+            if str(candidate.get("tool") or "") != tool_name:
+                continue
+            bound = str(candidate.get("call_id") or "")
+            if bound and bound in self._shell_cards:
+                # 已经属于另一次调用，别抢
+                continue
+            if command and str(candidate.get("command") or "") != command:
+                continue
+            self._shell_cards_open.pop(offset)
+            return index
+        return None
+
     def _finish_shell_card(
         self,
         tool_name: str,
         ok: bool,
         text: str,
         *,
+        call_id: str = "",
         stats: dict[str, Any] | None = None,
         payload: dict[str, Any] | None = None,
     ) -> bool:
-        """工具跑完后回填卡片状态；返回 True 表示该结果已由 shell 卡承载。"""
+        """工具跑完后回填卡片状态；返回 True 表示该结果已由 shell 卡承载。
+
+        卡片按 tool_call_id 认领：两个同名命令交错返回时，各自的结果只会
+        写进自己那张卡；确认阶段没能绑定 call_id 的卡，再按 工具名 + 命令
+        从上到下认领。
+        """
         if tool_name not in _SHELL_TOOLS:
             return False
         stats = stats or {}
-        index = self._shell_card_index
+        command = (
+            self._tool_arg(call_id, "command")
+            if call_id
+            else str((payload or {}).get("command") or "")
+        )
+        index = self._shell_cards.pop(call_id, None) if call_id else None
+        if index is not None:
+            if index not in self._shell_cards_open:
+                index = None
+            else:
+                self._shell_cards_open.remove(index)
+        if index is None:
+            index = self._take_open_shell_card(tool_name, command)
         entry: dict[str, Any] | None = None
         if index is not None and index < len(self.history):
             kind, raw = self.history[index]
@@ -207,6 +272,7 @@ class ToolsMixin:
                 )
             }
             entry["tool"] = tool_name
+            entry["call_id"] = call_id
             entry["state"] = "done" if ok else "failed"
             entry["result_text"] = text
             entry.update(stats)
@@ -216,6 +282,7 @@ class ToolsMixin:
             self._save_history()
             self._emit_shell_card(entry)
             return True
+        entry["call_id"] = call_id
         if entry.get("state") == "denied":
             # 用户拒绝后命令没有执行，结果事件不能把 denied 覆盖成 failed
             return True
@@ -228,7 +295,6 @@ class ToolsMixin:
             "shell_card",
             json.dumps(entry, ensure_ascii=False),
         )
-        self._shell_card_index = None
         self._save_history()
         self._emit_shell_card(entry)
         return True
@@ -247,7 +313,6 @@ class ToolsMixin:
             value = ConfirmChoice(choice)
         except ValueError as exc:
             raise SessionError("internal", f"unknown choice: {choice}") from exc
-        self._shell_card_index = None
         self._record_shell_card(
             self._pending_confirm,
             "denied" if value == ConfirmChoice.DENY else "allowed",
@@ -616,18 +681,7 @@ class ToolsMixin:
 
     @staticmethod
     def _tool_label(name: str) -> tuple[str, str]:
-        local = {"Read", "Write", "Edit", "Glob", "Grep", "PowerShell", "Bash", "Cmd"}
-        if name.startswith("mcp__"):
-            parts = name.split("__", 2)
-            server = parts[1] if len(parts) > 1 else "mcp"
-            tool = parts[2] if len(parts) > 2 else name
-            return "mcp", f"MCP {server} · {tool}"
-        if name == "Skill":
-            return "skill", "Load skill"
-        if name == "Subagent":
-            return "tool", "Subagent"
-        if name in local or name.startswith("Task"):
-            return "tool", f"Tool {name}"
-        return "tool", f"Tool {name}"
+        # 映射表与子代理页共用一份，避免两处各写一遍然后慢慢漂移
+        return tool_label(name)
 
 

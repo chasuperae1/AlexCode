@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from alex.config import CONFIG, ROOT, data_path, workspace_path
+from alex.core.ai_errors import classify, describe
 from alex.core.images import build_user_message
+from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 
 from alex.session.common import (
@@ -184,33 +186,40 @@ class ReplyMixin:
         }
         try:
             await self._ensure_baseline(run)
-            source = events
-            if source is None:
-                source = self.agent.reply_stream(
-                    build_user_message(
-                        content, images, vision=self._model_supports_vision()
-                    ),
-                    yield_final_msg=True,
-                )
-            async for event in source:
-                if not isinstance(
-                    event, (ThinkingBlockDeltaEvent, TextBlockDeltaEvent)
-                ):
-                    self._flush_deltas()
-                handler = handlers.get(type(event))
-                if handler is not None:
-                    # 大多数处理器是同步的；ReplyStart 需要在压缩前量一次
-                    # 真实用量，故允许处理器返回可等待对象。
-                    result = handler(event, run)
-                    if inspect.isawaitable(result):
-                        await result
-                elif hasattr(event, "get_text_content"):
-                    # 一轮里可能有多次收尾（续跑），保留最后一段非空正文，
-                    # 别让收尾的空消息把前面说过的话抹掉
-                    text = event.get_text_content()
-                    if text and text.strip():
-                        run.final_text = text
-                await self._check_compaction(run)
+            attempt_no = 1
+            while True:
+                source = self._turn_stream(content, images, events, attempt_no)
+                try:
+                    async for event in source:
+                        if not isinstance(
+                            event, (ThinkingBlockDeltaEvent, TextBlockDeltaEvent)
+                        ):
+                            self._flush_deltas()
+                        handler = handlers.get(type(event))
+                        if handler is not None:
+                            # 大多数处理器是同步的；ReplyStart 需要在压缩前量一次
+                            # 真实用量，故允许处理器返回可等待对象。
+                            result = handler(event, run)
+                            if inspect.isawaitable(result):
+                                await result
+                        elif hasattr(event, "get_text_content"):
+                            # 一轮里可能有多次收尾（续跑），保留最后一段非空正文，
+                            # 别让收尾的空消息把前面说过的话抹掉
+                            text = event.get_text_content()
+                            if text and text.strip():
+                                run.final_text = text
+                        await self._check_compaction(run)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # 模型层只负责“还没输出就断”的重试；已经吐过正文的失败会
+                    # 原样冒到这里。照 opencode 的做法，把半截回答留下、另起
+                    # 一条 assistant 消息继续，而不是整轮判死。
+                    reason = classify(exc, from_model=True)
+                    if not self._retry_worthwhile(reason, attempt_no, events):
+                        raise
+                    attempt_no = await self._retry_turn(run, reason, attempt_no)
         except asyncio.CancelledError:
             run.interrupted = True
             raise
@@ -218,6 +227,96 @@ class ReplyMixin:
             self._report_failure(exc, images, run)
         finally:
             await self._finish_reply(run, content)
+
+    def _turn_stream(
+        self,
+        content: str,
+        images: list[Path],
+        events: Any,
+        attempt_no: int,
+    ) -> Any:
+        """本轮事件源。第二次起传 ``None``：不追加用户消息，接着上下文跑。"""
+        if events is not None:
+            return events
+        if attempt_no == 1:
+            return self.agent.reply_stream(
+                build_user_message(content, images, vision=self._model_supports_vision()),
+                yield_final_msg=True,
+            )
+        return self.agent.reply_stream(None, yield_final_msg=True)
+
+    def _retry_worthwhile(
+        self,
+        reason: Any,
+        attempt_no: int,
+        events: Any,
+    ) -> bool:
+        """会话层要不要再开一条。
+
+        opencode 的判定是“可重试 且（没输出过 或 流被打断）”。没输出过的
+        情况已经由模型层用自己的预算重试过，到这里的都是“半截”：只有确认
+        是流断了、且没有工具悬在半路（重放会重复执行），才另起一条。
+        """
+        if events is not None:  # 注入的事件流是回放，重来没有意义
+            return False
+        if not reason.retryable or reason.kind in ("context_overflow", "invalid_reasoning"):
+            return False
+        if attempt_no >= policy_from_config(CONFIG.get("model") or {}).attempts:
+            return False
+        if not reason.interrupted_stream:
+            # 鉴权/配额/内容政策/明确 4xx：再试一次也一样
+            return False
+        if not self.stream_text.strip():
+            # 一个字都没输出：模型层已经按它自己的预算试过，钳到这里结束
+            return False
+        if self._tool_started:
+            # 工具调用还没拿到结果，重放会把工具再执行一遍
+            return False
+        return True
+
+    async def _retry_turn(self, run: _ReplyRun, reason: Any, attempt_no: int) -> int:
+        """封住半截回答 → 通知界面 → 等 → 返回下一次的序号。"""
+        policy = policy_from_config(CONFIG.get("model") or {})
+        next_no = attempt_no + 1
+        self._flush_deltas()
+        self._seal_partial(run)
+        delay = delay_for(reason, next_no - 1, policy)
+        reason_text = describe(reason)
+        # 界面按绝对时间算倒计时：sleep 本身会被节流，不适合拿来显示
+        at = time.time() + delay
+        self.emit(
+            "retry_start",
+            {
+                "attempt": next_no,
+                "attempts": policy.attempts,
+                "delay": delay,
+                "at": at,
+                "reason": reason_text,
+            },
+        )
+        self._set_activity(
+            f"Retrying {next_no}/{policy.attempts} in {delay:.0f}s · {reason_text}"
+        )
+        await asyncio.sleep(delay)
+        self._reset_attempt(run)
+        return next_no
+
+    def _seal_partial(self, run: _ReplyRun) -> None:
+        """把已经显示的半截正文留在历史里，作为独立的一条 assistant。"""
+        text = self.stream_text.strip()
+        if text:
+            kind = "verifier_text" if getattr(self, "_verifier_reply", False) else ASSISTANT
+            self.history.append((kind, text))
+            self._save_history()
+        self.stream_text = ""
+        self.thinking = ""
+        run.persisted_text = None
+
+    def _reset_attempt(self, run: _ReplyRun) -> None:
+        """一次新的尝试：只保留本轮累计的用量，正文从头开始。"""
+        run.final_text = ""
+        self.stream_text = ""
+        self.thinking = ""
 
     def _begin_turn(self) -> None:
         self._stopping = False
@@ -233,6 +332,9 @@ class ReplyMixin:
         self._before_content.clear()
         self._tool_labels.clear()
         self._tool_names.clear()
+        # 上一轮的卡片账已结清；新的一轮从空账本开始
+        self._shell_cards.clear()
+        self._shell_cards_open.clear()
         self._emit_status()
 
     async def _ensure_baseline(self, run: _ReplyRun) -> None:
@@ -539,11 +641,13 @@ class ReplyMixin:
                 "allow_always": False,
                 "rules": [],
             }
-        # shell 权限卡已经在 history 里占位，完成后原地改状态，不再追加一行重复结果
+        # shell 权限卡已经在 history 里占位，完成后按 tool_call_id 原地改状态，
+        # 同名命令交错返回也不会写进对方的卡
         card_logged = self._finish_shell_card(
             name,
             ok,
             text,
+            call_id=event.tool_call_id,
             stats=stats,
             payload=payload,
         )

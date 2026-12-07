@@ -10,8 +10,7 @@ from rich.text import Text
 from textual.widgets import Static
 
 from alex.core.formatting import format_duration  # noqa: F401 (re-exported)
-
-SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
+from alex.core.tool_output import SHELL_TOOLS  # noqa: F401 (re-exported)
 LONG_RUNNING_SECONDS = 300.0
 MIN_VISIBLE_SECONDS = 1.0
 

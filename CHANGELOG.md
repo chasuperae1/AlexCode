@@ -29,12 +29,25 @@ Semantic Versioning.
   rerun with a larger timeout instead of reading it as a command failure.
 - `goal_max_iters` default raised from 3 to 10 so `/goal` keeps fixing instead of giving up.
 
-- Model calls now retry transient failures (HTTP 408/409/425/429/5xx, connection resets, and
-  streams that die before emitting anything) up to 10 attempts with exponential backoff and
-  `retry-after` / `retry-after-ms` support. Auth errors, quota errors, content-policy refusals and
-  context-overflow are never retried. A stream that already emitted text is not replayed, so the
-  UI never shows duplicated output. The status bar shows
-  `Retrying n/10 in Ns · reason` while waiting, and the new knobs live under `model.retry_*`.
+- Model retries were rebuilt to opencode's shape (`packages/ai/src/schema/errors.ts`,
+  `packages/ai/src/provider-error.ts`, `packages/core/src/model-retry.ts`). `alex/core/ai_errors.py`
+  first classifies every failure into a reason — rate-limit, quota, auth, content-policy,
+  context-overflow, payload-too-large, invalid-reasoning, provider, transport, incomplete-stream,
+  invalid-request, unknown — in the same priority order as `provider-error.ts`. A 429 whose body
+  says "too many tokens" stays a rate limit instead of being read as context overflow, and
+  `x-should-retry` overrides every other rule. Scheduling then uses four separate budgets:
+  10 attempts / 2s base / 10s gap cap / `retry-after` honoured up to 15 minutes; network
+  unreachable (`ENOTFOUND`, `EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`) gets its own
+  1-hour window with a 30s gap cap (`ECONNREFUSED` deliberately excluded); timeouts are capped at
+  3 attempts. Jitter is 0.8–1.2. "Output started" now means real text or a tool call, so a
+  metadata-only reasoning or usage chunk no longer blocks a retry. Knobs:
+  `model.retry_attempts`, `retry_base_seconds`, `retry_max_seconds`, `retry_max_after_seconds`,
+  `retry_unreachable_seconds`, `retry_unreachable_max_seconds`, `retry_timeout_attempts`.
+- The session layer now retries the case it used to drop: a stream that died after emitting text.
+  The half answer stays as its own assistant message, `retry_start` closes the stream block in the
+  UI and starts the countdown, and the next attempt runs `reply_stream(None)` so the user message is
+  not injected twice. No retry while a tool call is still in flight (that would run the tool
+  again), and none for terminal reasons.
 - MCP config now accepts opencode's shape alongside the old one: `type` may be `local`/`remote`
   (or `stdio`/`http`), `command` may be an array, and `environment` / `cwd` / `enabled` /
   `timeout` (ms, default 30000) are honoured. `timeout` bounds both connecting and tool calls.
@@ -87,6 +100,29 @@ Semantic Versioning.
   `DETACHED_PROCESS`), so the stdio MCP servers it starts inherit that console instead of each
   getting a brand-new console window. Launching Alex (or opening a new workspace tab) no longer
   leaves extra black `cmd` windows on screen.
+- Daemon shutdown no longer races its own cleanup. Setting the exit event used to be the whole
+  signal: `run()` returned as soon as it fired and `asyncio.run()` then cancelled the still-running
+  session save, MCP teardown and log flush. `shutdown()` now only notifies, a single cleanup task
+  does the closing, and `run()` waits for that same task before returning — a repeat request from
+  the idle watchdog, a client restart or a failed init all join it instead of starting a second one.
+- `config.json` can no longer be emptied by a bad read or clobbered by a stale copy.
+  `reload_config()` loads and validates the candidate first, so malformed JSON raises while the
+  in-memory config keeps its previous values instead of becoming `{}`. `save_config()` writes a
+  temporary file and `os.replace`s it, holding a short cross-process lock, and merges only the keys
+  this process changed into the file's latest contents — another workspace's daemon can no longer
+  be silently overwritten. The lock and temp files are git-ignored.
+- Switching models commits the runtime and the file together. The old order saved the new model
+  before assembling it, so a failed `build_model` / `build_agent` left the config pointing at a
+  model the session never adopted. The candidate config is now applied in memory, the agent is
+  assembled, the config is persisted, and only then is the runtime swapped; any failure restores
+  the previous model block (and reasoning choices) without touching disk. `change_workspace` also
+  restores its workspace override on failure, and `rebuild_agent` rolls the reloaded config back —
+  including the save baseline — when the rebuild fails.
+- Two same-named shell calls no longer trade results. A session kept a single
+  `_shell_card_index`, so with two `Cmd` cards open the first result landed in the second card and
+  the first card stayed `allowed` forever. Cards are now keyed by `tool_call_id` (bound at confirm
+  time by tool name + command, or claimed in order at completion when ambiguous), the result event
+  fills the card it belongs to, and a denied card still refuses to be rewritten as `failed`.
 
 ## [0.1.0] - 2026-11-23
 

@@ -382,10 +382,23 @@ levels: main agent + one sub agent).
         from agentscope.event import (
             TextBlockDeltaEvent,
             ThinkingBlockDeltaEvent,
+            ToolCallDeltaEvent,
             ToolCallStartEvent,
             ToolResultEndEvent,
         )
         from agentscope.message import Msg
+
+        from alex.core.tool_output import (
+            PATCH_TOOLS,
+            SHELL_TOOLS,
+            change_diff,
+            command_of,
+            cwd_of,
+            parse_args,
+            read_before,
+            result_text,
+            shell_summary,
+        )
 
         workspace = workspace_path(create=True)
         basic = (
@@ -428,8 +441,22 @@ levels: main agent + one sub agent).
         text_parts: list[str] = []
         tool_started: dict[str, float] = {}
         tool_names: dict[str, str] = {}
+        tool_args: dict[str, str] = {}
+        tool_before: dict[str, tuple[str, str] | None] = {}
         steps = 0
         final_text = ""
+
+        def capture(tool_call_id: str) -> None:
+            """参数拼完、工具还没执行时读原文，结束时才能还原 diff。"""
+            name = tool_names.get(tool_call_id, "")
+            if name not in PATCH_TOOLS or tool_call_id in tool_before:
+                return
+            args = parse_args(tool_args.get(tool_call_id, ""))
+            if not args:
+                return
+            tool_before[tool_call_id] = read_before(workspace, str(
+                args.get("file_path") or args.get("path") or ""
+            ).strip())
 
         def handle(event: Any) -> None:
             nonlocal steps
@@ -438,6 +465,11 @@ levels: main agent + one sub agent).
                 coalescer.add("text", event.delta)
             elif isinstance(event, ThinkingBlockDeltaEvent):
                 coalescer.add("thinking", event.delta)
+            elif isinstance(event, ToolCallDeltaEvent):
+                tool_args[event.tool_call_id] = (
+                    tool_args.get(event.tool_call_id, "") + event.delta
+                )
+                capture(event.tool_call_id)
             elif isinstance(event, ToolCallStartEvent):
                 steps += 1
                 progress["steps"] = steps
@@ -458,16 +490,35 @@ levels: main agent + one sub agent).
                 elapsed = time.monotonic() - tool_started.pop(
                     event.tool_call_id, time.monotonic()
                 )
-                emit(
-                    "subagent_tool",
-                    {
-                        "call_id": event.tool_call_id,
-                        "name": tool_names.pop(event.tool_call_id, "Tool"),
-                        "phase": "end",
-                        "state": str(state),
-                        "elapsed": elapsed,
-                    },
-                )
+                name = tool_names.pop(event.tool_call_id, "Tool")
+                ok = str(state) == "success"
+                args = parse_args(tool_args.pop(event.tool_call_id, ""))
+                payload: dict[str, Any] = {
+                    "call_id": event.tool_call_id,
+                    "name": name,
+                    "phase": "end",
+                    "state": str(state),
+                    "elapsed": elapsed,
+                    "ok": ok,
+                }
+                text = result_text(getattr(agent.state, "context", None), event.tool_call_id)
+                if name in SHELL_TOOLS:
+                    payload.update(shell_summary(text, ok))
+                    payload["command"] = command_of(args)
+                    payload["cwd"] = cwd_of(args)
+                    payload["tool"] = name
+                elif name in PATCH_TOOLS:
+                    before = tool_before.pop(event.tool_call_id, None)
+                    diff = change_diff(name, args, before)
+                    if diff:
+                        payload["diff"] = diff
+                        payload["path"] = str(
+                            args.get("file_path") or args.get("path") or ""
+                        ).strip()
+                if not ok and text:
+                    # 失败原因单独带出：普通工具行之外还能看一行错因
+                    payload["error"] = text.strip()[:400]
+                emit("subagent_tool", payload)
             elif isinstance(event, Msg):
                 content = event.get_text_content()
                 if content:

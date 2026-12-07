@@ -10,15 +10,14 @@ from rich.text import Text
 from textual.widgets import Static
 
 from alex.screens.message_actions import COPY, REVERT, MessageActionsScreen
+from alex.ui.chat_blocks import BlockContext, content_widgets, markdown_block, role_block
 from alex.ui.constants import ASSISTANT, USER
 from alex.ui.files import (
     Attachment,
-    FileAttachmentCard,
     copy_file_to_clipboard,
     open_file,
     split_file_links,
 )
-from alex.ui.markdown import MarkdownStatic
 from alex.ui.panels import ChatLog, GoalCard, QueueCard
 from alex.ui.widgets import PromptInput, UserMessage
 
@@ -67,11 +66,7 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
                 )
             )
         elif kind == ASSISTANT:
-            widgets.append(
-                Static(
-                    Text("Alex", style=f"bold {theme.primary}"), classes="role"
-                )
-            )
+            widgets.append(role_block("Alex", theme))
             widgets.extend(self._assistant_content_widgets(content))
         elif kind == "queue":
             line = Text(content, style=f"bold {theme.secondary}")
@@ -108,31 +103,31 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
             widgets.append(Static(line, classes="ask-history"))
         return widgets
 
+    def _block_context(self) -> BlockContext:
+        """宿主差异：历史重建时带已知宽度，实时流式先挂载再排。"""
+        width = int(getattr(self, "_md_build_width", 0) or 0)
+        return BlockContext(
+            width=width,
+            app=self if width > 0 else None,
+            context=getattr(self, "render_context", None),
+        )
+
     def _markdown_widget(self, content: str, classes: str = "md"):
         """历史重建时按已知宽度先把这块 Markdown 排好，其余场景保持挂载后再排。"""
-        width = int(getattr(self, "_md_build_width", 0) or 0)
-        return MarkdownStatic(
+        return markdown_block(
             content,
+            self.current_theme,
             classes=classes,
-            app=self if width > 0 else None,
-            width=width if width > 0 else 0,
-            # 构造阶段还没挂到 app 上，显式带上上下文才能走渲染缓存
-            context=getattr(self, "render_context", None),
+            ctx=self._block_context(),
         )
 
     def _assistant_content_widgets(self, content: str) -> list:
         """把回答里的文件链接换成附件卡，其余文字仍走 Markdown。"""
-        parts = split_file_links(content)
-        if not any(isinstance(part, Attachment) for part in parts):
-            return [self._markdown_widget(content)] if content else []
-        widgets: list = []
-        for part in parts:
-            if isinstance(part, Attachment):
-                widgets.append(FileAttachmentCard(part, self.current_theme))
-                continue
-            if part.strip():
-                widgets.append(self._markdown_widget(part))
-        return widgets
+        return content_widgets(
+            content,
+            self.current_theme,
+            ctx=self._block_context(),
+        )
 
     def _render_stream_segment(self, content: str) -> None:
         """流式正文收尾：有文件链接时在正文位置换成卡片并移除流式块。"""
@@ -145,12 +140,7 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
         if not any(isinstance(part, Attachment) for part in parts):
             md.update(content)
             return
-        widgets: list = []
-        for part in parts:
-            if isinstance(part, Attachment):
-                widgets.append(FileAttachmentCard(part, self.current_theme))
-            elif part.strip():
-                widgets.append(self._markdown_widget(part))
+        widgets = content_widgets(content, self.current_theme, ctx=self._block_context())
         parent = md.parent
         if parent is not None and widgets:
             parent.mount_all(widgets, before=md)

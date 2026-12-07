@@ -193,8 +193,11 @@ class AlexApp(
         self._mcp_tools_by_server: dict[str, list[str]] = {}
         self.link = None
         self._no_daemon = False
+        # 退出中：建连回来的新连接不再挂回标签
+        self._exiting = False
         # 断链后的后台重连：同一时刻只跑一条，_rpc 兜底重连时共用这把锁
         self._healing = False
+        self._healing_tab = None
         self._link_lock = asyncio.Lock()
         self._busy = False
         self._backend = None

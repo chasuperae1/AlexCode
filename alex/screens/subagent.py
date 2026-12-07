@@ -1,11 +1,15 @@
 """子代理子会话整页。
 
-列表本身在交互区里（``alex/ui/subagent_board.py``），这里只保留点进某一个
-子代理后打开的只读子会话页。
+页面本身只负责：拿到记录、按 key 维护一张块表、把权限卡交回宿主。
+块怎么长——角色行、Markdown、折叠思考、工具行、结果卡——全部复用主聊天区
+的 ``alex.ui.chat_blocks``，所以同类记录在两处的排版、颜色和折叠行为一致。
+
+列表在 ``alex/ui/app_subagents.py`` 里，这里只保留点进单个子代理后的页面。
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable
 
 from rich.text import Text
@@ -16,9 +20,23 @@ from textual.screen import ModalScreen
 from textual.widgets import Static
 
 from alex.core.formatting import format_duration
-from alex.ui.activity import SHELL_TOOLS
+from alex.core.tool_output import SHELL_TOOLS, merge_tool_item
+from alex.ui.chat_blocks import (
+    block_css,
+    diff_card,
+    event_line,
+    markdown_block,
+    permission_card,
+    role_block,
+    shell_result_card,
+    thinking_box,
+    thinking_record,
+    thinking_text,
+    tool_label,
+    tool_line,
+    tool_row,
+)
 from alex.ui.markdown import MarkdownStatic
-from alex.ui.widgets import PermissionDiffCard, ShellPermissionCard
 
 
 class SubagentScreen(ModalScreen[None]):
@@ -28,7 +46,8 @@ class SubagentScreen(ModalScreen[None]):
         Binding("escape", "back", "Back", priority=True),
     ]
 
-    DEFAULT_CSS = """
+    DEFAULT_CSS = (
+        """
     SubagentScreen { background: $background; }
     SubagentScreen #subagent-page {
         width: 100%;
@@ -61,27 +80,6 @@ class SubagentScreen(ModalScreen[None]):
         height: auto;
         width: 1fr;
     }
-    SubagentScreen .subagent-role {
-        height: auto;
-        margin-top: 1;
-        color: $primary;
-        text-style: bold;
-    }
-    SubagentScreen .subagent-think {
-        height: auto;
-        padding: 0 1;
-        color: $text-muted;
-        text-style: italic;
-    }
-    SubagentScreen .subagent-tool {
-        height: auto;
-        padding: 0 1;
-        color: $foreground;
-    }
-    SubagentScreen .subagent-md {
-        height: auto;
-        margin: 0 0 1 0;
-    }
     SubagentScreen .subagent-steps {
         height: auto;
         margin: 1 0 1 0;
@@ -102,12 +100,14 @@ class SubagentScreen(ModalScreen[None]):
         color: $text-muted;
     }
     """
+        + block_css("#subagent-chat")
+    )
 
     def __init__(
         self,
         record: dict[str, Any],
         theme,
-        on_permission: Callable[[str], None] | None = None,
+        on_permission: Callable[[str, str, str], None] | None = None,
     ) -> None:
         super().__init__()
         self.subagent_id = str(record.get("id") or "")
@@ -116,8 +116,10 @@ class SubagentScreen(ModalScreen[None]):
         self._on_permission = on_permission
         self._dirty = False
         self._perm_request_id = ""
-        # 已挂出的正文块：结构化增删/更新用，避免每 0.15s 全量重挂
-        self._chat_rendered: list[tuple[str, str, object]] = []
+        # 已提交过的权限请求：同一张卡只提交一次，双击也不会发两次 RPC
+        self._perm_submitted: set[str] = set()
+        # 块表：key → 控件；顺序独立保存，局部更新不动别的块
+        self._blocks: list[dict[str, Any]] = []
         self._static_cache: dict[str, str] = {}
 
     # ------------------------------------------------------------ 布局
@@ -156,7 +158,10 @@ class SubagentScreen(ModalScreen[None]):
         text = Text()
         text.append("◂ main", style=f"bold {theme.primary}")
         text.append(" / ", style=theme.secondary)
-        text.append(str(self._record.get("label") or "Subagent"), style=f"bold {theme.foreground}")
+        text.append(
+            str(self._record.get("label") or "Subagent"),
+            style=f"bold {theme.foreground}",
+        )
         model = str(self._record.get("model") or "")
         if model:
             text.append(f" · {model}", style=theme.secondary)
@@ -176,7 +181,9 @@ class SubagentScreen(ModalScreen[None]):
         return Text(label, style=theme.secondary)
 
     def _hint_text(self) -> Text:
-        return Text("read-only · no input · esc back to main", style=self._theme.secondary)
+        return Text(
+            "read-only · no input · esc back to main", style=self._theme.secondary
+        )
 
     def _status_text(self) -> Text:
         theme = self._theme
@@ -224,49 +231,64 @@ class SubagentScreen(ModalScreen[None]):
         self._static_cache[selector] = key
         widget.update(text)
 
-    def _chat_descriptors(self) -> list[tuple[str, str, object]]:
-        """正文块的 (类型, 签名, 内容)；签名不变就不重挂。"""
+    # ------------------------------------------------------ 块表（核心）
+    def _specs(self) -> list[dict[str, Any]]:
+        """按顺序列出这一页应有的块。
+
+        工具块按 ``call_id`` 定位：同名工具交错调用时各占一块，start 与
+        end 落在同一个 key 上，所以只会在原位更新，不会串卡。
+        """
         theme = self._theme
-        items: list[tuple[str, str, object]] = []
-        role = Text("Task · from main", style=f"bold {theme.accent}")
-        items.append(("role", role.plain, role))
+        specs: list[dict[str, Any]] = [{"key": "role", "kind": "role"}]
         prompt = str(self._record.get("prompt") or "").strip()
         if prompt:
-            items.append(("md", prompt, prompt))
-        transcript = self._record.get("transcript") or []
+            specs.append(
+                {"key": "prompt", "kind": "md", "text": prompt}
+            )
+        transcript = list(self._record.get("transcript") or [])
         text_seen = False
-        for item in transcript:
+        for index, item in enumerate(transcript):
             kind = str(item.get("kind") or "")
             if kind == "think":
                 delta = str(item.get("delta") or "").strip()
                 if delta:
-                    think = Text(f"◌ Thought: {delta}", style=theme.secondary)
-                    items.append(("think", think.plain, think))
+                    specs.append(
+                        {"key": f"m{index}", "kind": "think", "text": delta}
+                    )
             elif kind == "text":
                 delta = str(item.get("delta") or "")
                 if delta.strip():
                     text_seen = True
-                    items.append(("md", delta, delta))
+                    specs.append({"key": f"m{index}", "kind": "md", "text": delta})
             elif kind == "tool":
-                if str(item.get("phase") or "") != "end":
-                    continue
-                ok = str(item.get("state") or "") == "success"
-                line = Text()
-                line.append(
-                    "✓ " if ok else "✗ ",
-                    style=theme.success if ok else theme.error,
+                call_id = str(item.get("call_id") or "")
+                key = f"tool:{call_id}" if call_id else f"tool#{index}"
+                # start 只有名字/状态；end 才会带输出、退出码和 diff
+                state = str(item.get("state") or "")
+                ok = bool(item.get("ok", state == "success"))
+                finished = str(item.get("phase") or "") == "end"
+                specs.append(
+                    {
+                        "key": key,
+                        "kind": "tool",
+                        "item": item,
+                        "done": finished,
+                        "ok": ok,
+                        "theme": theme,
+                    }
                 )
-                line.append(str(item.get("name") or "Tool"), style=theme.foreground)
-                elapsed = float(item.get("elapsed") or 0.0)
-                if elapsed:
-                    line.append(f" · {elapsed:.1f}s", style=theme.secondary)
-                items.append(("tool", line.plain, line))
         if not text_seen and str(self._record.get("text") or "").strip():
-            body = str(self._record.get("text") or "")
-            items.append(("md", body, body))
+            specs.append(
+                {"key": "final", "kind": "md", "text": str(self._record.get("text"))}
+            )
         elif not text_seen and str(self._record.get("result") or "").strip():
-            body = str(self._record.get("result") or "")
-            items.append(("md", body, body))
+            specs.append(
+                {
+                    "key": "final",
+                    "kind": "md",
+                    "text": str(self._record.get("result")),
+                }
+            )
         status = str(self._record.get("status") or "running")
         if status in {"completed", "failed", "interrupted"}:
             steps = int(self._record.get("steps") or 0)
@@ -278,77 +300,223 @@ class SubagentScreen(ModalScreen[None]):
                 f" · {format_duration(seconds)}",
                 style=theme.secondary,
             )
-            items.append(("steps", summary.plain, summary))
-        return items
-
-    _BLOCK_CLASS = {
-        "role": "subagent-role",
-        "think": "subagent-think",
-        "tool": "subagent-tool",
-        "steps": "subagent-steps",
-        "md": "subagent-md",
-    }
-
-    def _block_widget(self, kind: str, payload: object):
-        classes = self._BLOCK_CLASS.get(kind, "subagent-md")
-        if kind == "md":
-            return MarkdownStatic(str(payload), classes=classes)
-        return Static(payload, classes=classes)
+            specs.append({"key": "steps", "kind": "steps", "text": summary})
+        return specs
 
     @staticmethod
-    def _set_block(widget, payload: object) -> None:
-        if isinstance(widget, MarkdownStatic):
-            widget.update(str(payload))
-        else:
-            widget.update(payload)
+    def _signature(spec: dict[str, Any]) -> str:
+        if spec["kind"] == "tool":
+            item = spec["item"]
+            keys = (
+                "phase",
+                "state",
+                "ok",
+                "stdout",
+                "exit_code",
+                "line_count",
+                "diff",
+                "error",
+            )
+            return json.dumps(
+                [str(item.get(key) or "") for key in keys], ensure_ascii=False
+            )
+        if spec["kind"] == "steps":
+            return spec["text"].plain
+        return str(spec.get("text") or "")
+
+    def _tool_view(self, spec: dict[str, Any]):
+        """工具块：能在一行里表达就返回 ``Text``，需要卡片才返回控件。"""
+        item = spec["item"]
+        name = str(item.get("name") or "Tool")
+        theme = self._theme
+        if spec["done"] and name in SHELL_TOOLS and "stdout" in item:
+            # shell 与主区同形：命令 + 输出 + 退出码都在一张完成卡里。
+            # 旧快照没有 stdout 字段（键都不在），那时降级成普通工具行。
+            return shell_result_card(
+                {
+                    "tool": name,
+                    "command": str(item.get("command") or ""),
+                    "cwd": str(item.get("cwd") or ""),
+                    "allow_always": False,
+                    "readonly": True,
+                    "stdout": str(item.get("stdout") or ""),
+                    "exit_code": item.get("exit_code"),
+                    "line_count": int(item.get("line_count") or 0),
+                    "state": "failed" if not spec["ok"] else "done",
+                },
+                theme,
+            )
+        if spec["done"] and str(item.get("diff") or ""):
+            card = diff_card(str(item.get("diff") or ""), theme)
+            if card is not None:
+                return card
+        if spec["done"]:
+            label = tool_label(name)[1]
+            elapsed = float(item.get("elapsed") or 0.0)
+            text = f"{label} · {elapsed:.1f}s" if elapsed else label
+            return tool_line(text, spec["ok"], theme)
+        # 运行中：与主区同一行的构造方式
+        kind_name, label = tool_label(name)
+        line = event_line(kind_name, label, theme)
+        line.append(" …", style=theme.secondary)
+        return line
+
+    def _widget_for(self, spec: dict[str, Any]):
+        """把一个块描述变成控件；所有控件都来自共用组件层。"""
+        kind = spec["kind"]
+        theme = self._theme
+        if kind == "role":
+            return role_block("Subagent", theme)
+        if kind == "md":
+            return markdown_block(str(spec.get("text") or ""), theme)
+        if kind == "think":
+            return thinking_record(str(spec.get("text") or ""), theme)
+        if kind == "steps":
+            return Static(spec["text"], classes="subagent-steps")
+        view = self._tool_view(spec)
+        if isinstance(view, Text):
+            return tool_row(view)
+        return view
+
+    def _build(self, spec: dict[str, Any]) -> tuple[Any, Any]:
+        """块 → (控件, 内嵌正文控件)。思考块要留住正文句柄，增量只改正文。"""
+        if spec["kind"] == "think":
+            text = str(spec.get("text") or "")
+            box, body = thinking_box(text, self._theme)
+            box.title = f"Thinking · {len(text):,} chars"
+            return box, body
+        return self._widget_for(spec), None
+
+    def _chat_host(self) -> Vertical | None:
+        try:
+            return self.query_one("#subagent-chat", Vertical)
+        except Exception:
+            return None
 
     def _render_chat(self) -> None:
-        try:
-            chat = self.query_one("#subagent-chat", Vertical)
-        except Exception:
+        chat = self._chat_host()
+        if chat is None:
             return
-        desired = self._chat_descriptors()
-        rendered = self._chat_rendered
-        same_shape = len(rendered) <= len(desired) and all(
-            item[0] == want[0] for item, want in zip(rendered, desired)
-        )
-        if not same_shape:
-            self._rebuild_chat(chat, desired)
+        specs = self._specs()
+        keys = [spec["key"] for spec in specs]
+        rendered = [block["key"] for block in self._blocks]
+        if rendered != keys[: len(rendered)]:
+            self._rebuild_chat(chat, specs)
             return
-        # 同形：已有块按签名原地更新，新增块追加挂载，不整页重排
-        for index, (kind, signature, payload) in enumerate(desired):
-            if index < len(rendered):
-                _, old_signature, widget = rendered[index]
-                if old_signature != signature:
-                    self._set_block(widget, payload)
-                    rendered[index] = (kind, signature, widget)
+        follow = self._at_bottom()
+        for index, spec in enumerate(specs):
+            signature = self._signature(spec)
+            if index < len(self._blocks):
+                block = self._blocks[index]
+                if block["signature"] == signature:
+                    continue
+                self._update_block(index, spec)
                 continue
-            widget = self._block_widget(kind, payload)
+            widget, body = self._build(spec)
             try:
                 chat.mount(widget)
             except Exception:
                 return
-            rendered.append((kind, signature, widget))
+            self._blocks.append(
+                {
+                    "key": spec["key"],
+                    "signature": signature,
+                    "kind": spec["kind"],
+                    "widget": widget,
+                    "body": body,
+                }
+            )
+        if follow and len(specs) > len(rendered):
+            self.call_after_refresh(self._scroll_end)
 
-    def _rebuild_chat(self, chat: Vertical, desired: list[tuple[str, str, object]]) -> None:
-        """结构真的变了（重开页面、历史被裁剪）才整块重建，并保留滚动位置。"""
+    def _update_block(self, index: int, spec: dict[str, Any]) -> None:
+        """签名变了：能就地改的就改，形状变了（行 → 卡）只换这一块。"""
+        block = self._blocks[index]
+        widget = block["widget"]
+        signature = self._signature(spec)
+        new_widget = None
+        if spec["kind"] == "md" and isinstance(widget, MarkdownStatic):
+            widget.update(str(spec.get("text") or ""))
+        elif spec["kind"] == "think" and block.get("body") is not None:
+            body = block["body"]
+            text = str(spec.get("text") or "")
+            body.update(thinking_text(text, self._theme))
+            widget.title = f"Thinking · {len(text):,} chars"
+        elif spec["kind"] == "steps":
+            widget.update(spec["text"])
+        elif spec["kind"] == "tool":
+            view = self._tool_view(spec)
+            if isinstance(view, Text) and isinstance(widget, Static):
+                widget.update(view)
+            else:
+                new_widget = tool_row(view) if isinstance(view, Text) else view
+        block["signature"] = signature
+        if new_widget is not None:
+            self._replace_block(index, new_widget)
+
+    def _replace_block(self, index: int, widget) -> None:
+        chat = self._chat_host()
+        if chat is None:
+            return
+        block = self._blocks[index]
+        old = block["widget"]
+        nxt = (
+            self._blocks[index + 1]["widget"]
+            if index + 1 < len(self._blocks)
+            else None
+        )
+        try:
+            old.remove()
+        except Exception:
+            pass
+        try:
+            chat.mount(widget, before=nxt)
+        except Exception:
+            return
+        block["widget"] = widget
+
+    def _at_bottom(self) -> bool:
+        try:
+            scroll = self.query_one("#subagent-scroll", VerticalScroll)
+        except Exception:
+            return True
+        return scroll.scroll_y >= scroll.max_scroll_y - 2
+
+    def _scroll_end(self) -> None:
+        try:
+            scroll = self.query_one("#subagent-scroll", VerticalScroll)
+        except Exception:
+            return
+        scroll.scroll_end(animate=False)
+
+    def _rebuild_chat(
+        self, chat: Vertical, specs: list[dict[str, Any]]
+    ) -> None:
+        """key 前缀对不上（换记录 / 历史被裁剪）才整块重建，保留滚动位置。"""
         scroll_y = 0.0
         try:
             scroll_y = self.query_one("#subagent-scroll", VerticalScroll).scroll_y
         except Exception:
             pass
+        follow = self._at_bottom()
         chat.remove_children()
-        self._chat_rendered = []
-        widgets = [self._block_widget(kind, payload) for kind, _, payload in desired]
-        try:
-            chat.mount_all(widgets)
-        except Exception:
-            return
-        self._chat_rendered = [
-            (kind, signature, widget)
-            for (kind, signature, _), widget in zip(desired, widgets)
-        ]
-        if scroll_y:
+        self._blocks = []
+        for spec in specs:
+            widget, body = self._build(spec)
+            try:
+                chat.mount(widget)
+            except Exception:
+                return
+            self._blocks.append(
+                {
+                    "key": spec["key"],
+                    "signature": self._signature(spec),
+                    "kind": spec["kind"],
+                    "widget": widget,
+                    "body": body,
+                }
+            )
+        if scroll_y and not follow:
             try:
                 scroll = self.query_one("#subagent-scroll", VerticalScroll)
                 self.call_after_refresh(
@@ -356,7 +524,10 @@ class SubagentScreen(ModalScreen[None]):
                 )
             except Exception:
                 pass
+        elif follow:
+            self.call_after_refresh(self._scroll_end)
 
+    # ------------------------------------------------------------ 权限
     def _render_permission(self) -> None:
         try:
             host = self.query_one("#subagent-perm", Vertical)
@@ -377,9 +548,12 @@ class SubagentScreen(ModalScreen[None]):
             self._perm_request_id = ""
         if not waiting:
             return
-        tool = str(payload.get("tool") or "")
-        card_class = ShellPermissionCard if tool in SHELL_TOOLS else PermissionDiffCard
-        card = card_class(payload, self._theme, self._child_choice)
+        card = permission_card(
+            payload,
+            self._theme,
+            self._choice_for(request_id),
+            readonly=True,
+        )
         self._perm_card = card
         self._perm_request_id = request_id
         try:
@@ -388,9 +562,18 @@ class SubagentScreen(ModalScreen[None]):
         except Exception:
             self._perm_card = None
 
-    def _child_choice(self, choice: str) -> None:
-        if self._on_permission is not None:
-            self._on_permission(choice)
+    def _choice_for(self, request_id: str):
+        """把 (choice, request_id, subagent_id) 一起交回宿主校验。"""
+
+        def pick(choice: str) -> None:
+            if not request_id or request_id in self._perm_submitted:
+                # 已提交或旧卡：不重复发请求
+                return
+            self._perm_submitted.add(request_id)
+            if self._on_permission is not None:
+                self._on_permission(choice, request_id, self.subagent_id)
+
+        return pick
 
     # ------------------------------------------------------------ 交互
     def action_back(self) -> None:
