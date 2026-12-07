@@ -35,7 +35,7 @@ class GoalMixin(GoalPipelineMixin):
         if self._revert is not None:
             self.commit_revert()
 
-        max_iters = int(CONFIG["model"].get("goal_max_iters", 3))
+        max_iters = int(CONFIG["model"].get("goal_max_iters", 10))
         self._goal_state = state = {
             "goal": text,
             "max_iters": max_iters,

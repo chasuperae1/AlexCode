@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from agentscope.agent import Agent, ContextConfig, ReActConfig
+from agentscope.agent import Agent, ReActConfig
 from agentscope.message import TextBlock, UserMsg
 from agentscope.permission import (
     PermissionBehavior,
@@ -47,6 +47,7 @@ from alex.config import (
     load_rules,
     workspace_path,
 )
+from alex.core.compaction import context_config
 from alex.core.permissions import (
     ConfirmationMiddleware,
     PermissionGate,
@@ -413,8 +414,8 @@ levels: main agent + one sub agent).
             toolkit=toolkit,
             state=state,
             middlewares=[ConfirmationMiddleware(self._gate)],
-            context_config=ContextConfig(
-                trigger_ratio=model_cfg.get("context_trigger_ratio", 0.8),
+            context_config=context_config(
+                model_cfg.get("context_trigger_ratio", 0.8)
             ),
             react_config=ReActConfig(
                 max_iters=iteration_limit(

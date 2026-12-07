@@ -16,7 +16,13 @@
     "base_url": "https://api.deepseek.com",
     "context_size": 128000,
     "context_trigger_ratio": 0.8,
+    "retry_attempts": 10,
+    "retry_base_seconds": 2.0,
+    "retry_max_seconds": 30.0,
+    "retry_max_after_seconds": 900.0,
     "max_iters": 0,
+    "continue_mode": "opencode",
+    "max_auto_continues": 3,
     "vision": false,
     "reasoning": {
       "default": "high",

@@ -25,7 +25,9 @@ Built on [AgentScope](https://github.com/agentscope-ai/agentscope) and
 | **Goal mode** | `/goal <goal>` starts an executor + independent verifier loop that keeps fixing until the verifier passes |
 | **Task queue** | `/queue taskA; taskB` splits a request into tasks — one per deliverable that can be verified and judged on its own — and runs them one after another with progress in the top bar |
 | **Sub-agents** | The main agent can dispatch self-contained sub-agents; multiple calls in one reply run concurrently with isolated context. The list opens in the chat area (click the `◐ N subagents` chip), `↑↓` picks one, `Enter` opens its read-only session, `Ctrl+X` stops just that one |
-| **MCP** | Connects to stdio and http servers from `config/mcp_servers.json` concurrently; a failing server is skipped, not fatal |
+| **Model retries** | Transient failures (429 / 5xx / dropped streams) are retried up to 10 times with exponential backoff and `retry-after` support; the status bar shows `Retrying n/10 in Ns · reason`, and a stream that already printed text is never replayed |
+| **Finishing the job** | Same rule as opencode: when a compaction happens mid-turn, the model is nudged with `Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.` — once per compaction, no task-list enforcement. `model.continue_mode: "tasks"` switches to the stricter variant (keep going while the list has `pending` / `in_progress`, up to `max_auto_continues`) |
+| **MCP** | Connects to local/remote servers from `config/mcp_servers.json` concurrently with a per-server timeout; a failing server is reported, not fatal, and a dropped pipe is reconnected once |
 | **Skills / rules** | `skills/*/SKILL.md` is loaded on demand, `rules/*.md` is injected into the system prompt; both can be toggled in Settings |
 | **Snapshots** | A workspace snapshot per turn; click a past message to restore files and conversation to that moment |
 | **Five themes** | Crimson / Dark / Light / Mono / Ember — pick one on the Settings → Preference card, or cycle with `Ctrl+T`; the choice is persisted |
@@ -118,6 +120,10 @@ it to `config/config.json`; that real file is git-ignored because it holds the m
 |---|---|
 | `model.provider` / `name` / `base_url` | Active model; `model_profiles` holds presets you can switch to |
 | `model.context_size` / `context_trigger_ratio` | Context window and compaction threshold (0.8 by default) |
+| `model.retry_attempts` / `retry_base_seconds` / `retry_max_seconds` | Transient-failure retry: total attempts (10), exponential backoff start (2s) and cap (30s) |
+| `model.retry_max_after_seconds` | Cap for a provider's `retry-after` hint (900s, i.e. 15 minutes) |
+| `model.continue_mode` | `opencode` (default): after a compaction, nudge the model once with opencode's continue prompt. `tasks`: also keep going while the task list has unfinished items |
+| `model.max_auto_continues` | Only used by `continue_mode: "tasks"` — how many extra rounds a turn gets (3; 0 disables) |
 | `workdir` | Workspace; relative paths resolve against the project root, defaults to `agent_workspace` |
 | `permission_mode` | `accept` / `bypass` / `explore` |
 | `notify.*` | Desktop chime switches; see _Notification sound_ below |
@@ -170,10 +176,15 @@ that file is git-ignored, so absolute paths and tokens stay out of commits:
 }
 ```
 
-- `stdio` requires `command`, optionally `args` and `env`; `http` requires `url`, optionally `headers`.
+- Both spellings work: `local`/`remote` (opencode style) or the older `stdio`/`http`. `command`
+  accepts a string (plus `args`) or a single array like `["npx", "-y", "pkg"]`; `environment`
+  (alias `env`) and `cwd` apply to local servers.
+- `enabled: false` skips a server without logging an error; `timeout` is milliseconds (default
+  30000) and covers both connecting and tool calls; `disable_tools` / `enable_tools` filter tools.
 - Use short lowercase names; they become the tool prefix `mcp__<name>__<tool>`.
-- Save, then `/reload`. Connection status shows up under MCP in Settings; a server that fails
-  to start is skipped without blocking the app.
+- A dropped stdio pipe is reconnected once and the tool call retried before the turn fails.
+- Save, then `/reload`. Connection status shows up under MCP in Settings; servers that failed to
+  start are named in the startup panel and in the `/reload` notice.
 
 ## Why it gets smarter
 
@@ -194,6 +205,12 @@ next system prompt ◄───────────────────�
 - **Reflect** — compaction is where information is most likely to be lost, so AlexCode asks
   the model to review that turn asynchronously and keeps only "what to do differently next
   time", written to `LESSONS.md`.
+
+The compaction prompt itself follows opencode: the model writes one Markdown checkpoint with
+the same section headings (`Objective`, `Requirements`, `Decisions`, `Work State`,
+`Next Move`, `Relevant Files`, `Important Context`), and the next request receives it as a
+`<conversation-checkpoint><summary>…</summary></conversation-checkpoint>` block. Rewriting an
+existing checkpoint updates it instead of starting over.
 - **Act** — `MEMORY.md` and `LESSONS.md` both go into the next system prompt, so behaviour
   is calibrated by actual usage.
 

@@ -718,7 +718,7 @@ class CoreMixin(BootMixin):
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         try:
-            model = build_model()
+            model = build_model(on_retry=self._on_model_retry)
             self._model = model
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             self._backend = backend
@@ -727,6 +727,7 @@ class CoreMixin(BootMixin):
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
+                on_continue=self._on_continue_requested,
             )
         finally:
             self._resume_meta_refresh()
@@ -759,6 +760,26 @@ class CoreMixin(BootMixin):
             return
         self._activity = text
         self._emit_status()
+
+    def _on_model_retry(
+        self, attempt: int, attempts: int, delay: float, reason: str
+    ) -> None:
+        """模型调用重试时把等待时间显示到状态栏，别让用户以为卡死了。"""
+        self._set_activity(
+            f"Retrying {attempt}/{attempts} in {delay:.0f}s · {reason}"
+        )
+
+    def _on_continue_requested(
+        self, mode: str, used: int, limit: int, pending: list[str]
+    ) -> None:
+        """压缩后模型想收尾：补一句继续提示，状态栏说明原因。"""
+        if mode == "tasks":
+            names = "、".join(pending[:3])
+            if len(pending) > 3:
+                names += f" 等 {len(pending)} 项"
+            self._set_activity(f"Continuing {used}/{limit} · {names}")
+        else:
+            self._set_activity("Continuing after compaction")
 
     def _emit_status(self) -> None:
         payload = {

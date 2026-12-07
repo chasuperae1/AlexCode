@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,17 @@ async def _terminal_confirm(agent_name, tool, tool_input, decision) -> ConfirmCh
     if answer in {"y", "yes"}:
         return ConfirmChoice.ALLOW
     return ConfirmChoice.DENY
+
+
+def _terminal_continue(
+    mode: str, used: int, limit: int, pending: list[str]
+) -> None:
+    """压缩后模型想收尾：打一行提示，让它接着做或明确停下。"""
+    if mode == "tasks":
+        names = "、".join(pending[:3]) or "未完成任务"
+        print(f"  ↻ continuing {used}/{limit} · {names}", file=sys.stderr, flush=True)
+    else:
+        print("  ↻ continuing after compaction", file=sys.stderr, flush=True)
 
 
 async def _terminal_ask(payload: dict) -> dict:
@@ -120,19 +132,31 @@ class _Runtime:
     async def rebuild(self) -> None:
         """按当前工作区 / 权限配置重建 agent 与工具列表。"""
         self.agent, self.toolkit, _ = await build_agent(
-            self.model, self.backend, self.mcps, gate=self.gate, ask=_terminal_ask
+            self.model,
+            self.backend,
+            self.mcps,
+            gate=self.gate,
+            ask=_terminal_ask,
+            on_continue=_terminal_continue,
         )
 
 
 async def _bootstrap() -> _Runtime:
     """解析运行参数：模型、工作区后端、MCP、权限闸门，并建好首个 agent。"""
     agentscope.setup_logger("WARNING")
-    model = build_model()
+    model = build_model(
+        on_retry=lambda attempt, attempts, delay, reason: print(
+            f"  retrying {attempt}/{attempts} in {delay:.0f}s · {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+    )
     backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
     mcps = await build_mcps()
     gate = PermissionGate(_terminal_confirm)
     agent, toolkit, restored = await build_agent(
-        model, backend, mcps, gate=gate, ask=_terminal_ask
+        model, backend, mcps, gate=gate, ask=_terminal_ask,
+        on_continue=_terminal_continue,
     )
     return _Runtime(
         model=model,

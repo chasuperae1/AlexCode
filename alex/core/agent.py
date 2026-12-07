@@ -13,17 +13,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 import os
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 from dotenv import load_dotenv
 
-from agentscope.agent import Agent, ContextConfig, ReActConfig
+from agentscope.agent import Agent, ReActConfig
 from agentscope.credential import DeepSeekCredential, OpenAICredential
-from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
+from agentscope.mcp import MCPClient
 from agentscope.model import DeepSeekChatModel, OpenAIChatModel
 from agentscope.skill import LocalSkillLoader
 from agentscope.state import AgentState
@@ -42,7 +39,6 @@ from alex.memory import DailyMemoryMiddleware
 from alex.config import (
     CONFIG,
     ROOT,
-    data_path,
     hidden_skills,
     is_excluded,
     iteration_limit,
@@ -53,12 +49,21 @@ from alex.config import (
     skill_scopes,
     workspace_path,
 )
+from alex.core import compaction
+from alex.core.mcp import (
+    _direct_node,  # noqa: F401  旧引用还从这个模块拿
+    _mcp_logger,  # noqa: F401
+    _node_entry,  # noqa: F401
+    build_mcp_clients,
+)
 from alex.core.permissions import (
     ConfirmationMiddleware,
     PermissionGate,
     resolve_permission_mode,
 )
+from alex.core.persistence import ContinuationMiddleware
 from alex.core.reasoning import request_parameters
+from alex.core.retry import RetryingModel, policy_from_config
 from alex.core.subagents import Subagent
 from alex.core.tools import (
     AskCallback,
@@ -199,116 +204,15 @@ def build_verifier(model, backend, on_result=None) -> Agent:
     )
 
 
-def _mcp_logger() -> logging.Logger:
-    """MCP 启停日志：写到数据根的 logs/mcp.log，避免 TUI 下 stderr 不可用时丢失报错。"""
-    logger = logging.getLogger("alex.mcp")
-    if not logger.handlers:
-        path = data_path("logs", "mcp.log")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(path, encoding="utf-8")
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-        )
-        logger.addHandler(handler)
-        logger.setLevel(logging.WARNING)
-        logger.propagate = False
-    return logger
-
-
-def _node_entry(package: str) -> Path | None:
-    """已全局安装的 npm 包入口文件；未安装返回 None。"""
-    appdata = os.environ.get("APPDATA")
-    roots = [Path("/usr/local/lib/node_modules")]
-    if appdata:
-        roots.insert(0, Path(appdata) / "npm" / "node_modules")
-    for root in roots:
-        manifest = root / package / "package.json"
-        if not manifest.is_file():
-            continue
-        try:
-            bin_field = json.loads(manifest.read_text(encoding="utf-8")).get("bin")
-        except (OSError, ValueError):
-            continue
-        entry = (
-            bin_field
-            if isinstance(bin_field, str)
-            else next(iter((bin_field or {}).values()), None)
-        )
-        if entry:
-            return (root / package / entry).resolve()
-    return None
-
-
-def _direct_node(command: str, args: list[str]) -> tuple[str, list[str]] | None:
-    """把 ``npx -y <pkg>`` 换成 ``node <entry>``。
-
-    npx 每次启动都要向 registry 解析版本（约 2s），全局装过包后
-    直接拉起入口文件可以把这段时间省掉。
-    """
-    if Path(command).name.lower() not in {"npx", "npx.cmd"}:
-        return None
-    for index, arg in enumerate(args):
-        if arg.startswith("-"):
-            continue
-        entry = _node_entry(arg)
-        if entry is None:
-            return None
-        return "node", [str(entry), *args[index + 1:]]
-    return None
-
-
 async def build_mcps() -> list[MCPClient]:
     """按 config/mcp_servers.json 创建并并发连接 MCP 客户端。
 
-    支持格式：
-    {"mcpServers": {"名称": {"type": "stdio", "command": "...", "args": [...]}}}
-    {"mcpServers": {"名称": {"type": "http", "url": "...", "headers": {}}}}
-
-    各服务器并行启动（stdin/stdout 进程互不影响），单个失败只跳过该服务器。
+    配置口径与 opencode 一致：``type`` 支持 local/remote（旧写法的 stdio/http
+    仍然有效），``command`` 可以写成数组，另有 ``enabled`` / ``timeout``（毫秒）/
+    ``environment`` / ``cwd`` / ``headers``。装配失败与断线重连的细节见
+    :mod:`alex.core.mcp`。
     """
-    path = project_path("mcp_config")
-    if not path.is_file():
-        return []
-    servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
-
-    async def start(name: str, raw_cfg: dict) -> MCPClient:
-        cfg = dict(raw_cfg)
-        kind = cfg.pop("type", "stdio")
-        disable_tools = cfg.pop("disable_tools", None)
-        if kind == "http":
-            config = HttpMCPConfig(**cfg)
-            stateful = False
-        else:
-            command = str(cfg.pop("command", ""))
-            args = [str(item) for item in cfg.pop("args", [])]
-            direct = _direct_node(command, args)
-            if direct is not None:
-                command, args = direct
-            config = StdioMCPConfig(command=command, args=args, **cfg)
-            stateful = True
-        client = MCPClient(
-            name=name,
-            is_stateful=stateful,
-            mcp_config=config,
-            disable_tools=disable_tools,
-        )
-        if stateful:
-            await client.connect()
-        return client
-
-    results = await asyncio.gather(
-        *(start(name, cfg) for name, cfg in servers.items()),
-        return_exceptions=True,
-    )
-    clients: list[MCPClient] = []
-    for name, result in zip(servers, results):
-        if isinstance(result, BaseException):
-            _mcp_logger().error(
-                "MCP server %s failed to start", name, exc_info=result
-            )
-            continue
-        clients.append(result)
-    return clients
+    return await build_mcp_clients(project_path("mcp_config"))
 
 
 def load_state() -> tuple[AgentState, bool]:
@@ -341,6 +245,7 @@ async def build_agent(
         Callable[[str, int | None, int | None], Awaitable[None]] | None
     ) = None,
     on_subagent_event: Callable[[str, dict], None] | None = None,
+    on_continue: Callable[[int, int, list[str]], None] | None = None,
 ) -> tuple[Agent, Toolkit, bool]:
     state, restored = load_state()
     state.permission_context.mode = resolve_permission_mode(
@@ -380,6 +285,9 @@ async def build_agent(
         "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
         "记忆文件由中间件自动维护，不要直接改写；回答相关问题时先读它们。\n"
         "当用户提到最近做过的事时，先读 MEMORY.md，再按需读最近的日期文件。\n"
+        "多步任务用 TaskCreate 记一下进度，做完一项就更新状态，收尾前看一眼"
+        "还有没有没做完的。\n"
+        "报错时先读错误、判断原因、换个做法继续，把失败当成信息而不是结局。\n"
     )
     rules = load_rules()
     if rules:
@@ -387,6 +295,16 @@ async def build_agent(
 
     # 记忆流水：call 结束、压缩前、上下文溢出时 flush；后台定期合并
     middlewares = [ConfirmationMiddleware(gate)]
+    # 压缩之后模型想收尾：按 opencode 的 auto-continue 补一句继续提示
+    middlewares.append(
+        ContinuationMiddleware(
+            mode=CONFIG["model"].get("continue_mode", "opencode"),
+            max_continues=int(
+                CONFIG["model"].get("max_auto_continues", 3) or 0
+            ),
+            on_continue=on_continue,
+        )
+    )
     if CONFIG.get("memory_dir"):
         middlewares.append(
             DailyMemoryMiddleware(
@@ -409,8 +327,8 @@ async def build_agent(
         toolkit=toolkit,
         state=state,
         middlewares=middlewares or None,
-        context_config=ContextConfig(
-            trigger_ratio=CONFIG["model"].get("context_trigger_ratio", 0.8),
+        context_config=compaction.context_config(
+            CONFIG["model"].get("context_trigger_ratio", 0.8)
         ),
         react_config=ReActConfig(
             max_iters=iteration_limit(CONFIG["model"].get("max_iters"))
@@ -419,8 +337,14 @@ async def build_agent(
     return agent, toolkit, restored
 
 
-def build_model():
-    """按 config/config.json 的 provider 构造模型，密钥从 .env 读取。"""
+def build_model(
+    on_retry: Callable[[int, int, float, str], None] | None = None,
+):
+    """按 config/config.json 的 provider 构造模型，密钥从 .env 读取。
+
+    ``on_retry`` 在每次重试等待前被调用（attempt, attempts, delay, reason），
+    供会话层把 "正在重试" 显示到状态栏。重试策略见 :mod:`alex.core.retry`。
+    """
     load_dotenv(ROOT / ".env")
     cfg = CONFIG["model"]
     provider = cfg.get("provider", "deepseek").lower()
@@ -431,26 +355,45 @@ def build_model():
         raise SystemExit(f"Set {key_env} in .env before starting.")
     params = request_parameters(cfg)
 
+    # 重试统一交给外层的 RetryingModel：内层再退避一次会把次数乘起来
+    inner = _build_inner_model(
+        provider, cfg, params, api_key, context_size, cfg.get("base_url")
+    )
+    return RetryingModel(
+        inner,
+        policy=policy_from_config(cfg),
+        on_retry=on_retry,
+    )
+
+
+def _build_inner_model(
+    provider: str,
+    cfg: dict,
+    params: dict,
+    api_key: str,
+    context_size: int,
+    base_url: str | None,
+):
     if provider == "deepseek":
         return ThinkingSafeDeepSeekModel(
             credential=DeepSeekCredential(
-                api_key=api_key, base_url=cfg.get("base_url") or "https://api.deepseek.com"
+                api_key=api_key, base_url=base_url or "https://api.deepseek.com"
             ),
             model=cfg["name"],
             parameters=DeepSeekChatModel.Parameters(**params),
             context_size=context_size,
+            max_retries=0,
         )
     if provider in {"openai", "openai-compatible", "custom"}:
-        if provider != "openai" and not cfg.get("base_url"):
+        if provider != "openai" and not base_url:
             raise SystemExit(f"Set base_url for provider {provider}.")
         return OpenAIChatModel(
-            credential=OpenAICredential(
-                api_key=api_key, base_url=cfg.get("base_url")
-            ),
+            credential=OpenAICredential(api_key=api_key, base_url=base_url),
             model=cfg["name"],
             parameters=OpenAIChatModel.Parameters(**params),
             context_size=context_size,
             extra_body=cfg.get("extra_body") or None,
+            max_retries=0,
         )
     raise SystemExit(
         f"Unsupported provider: {provider} (use deepseek / openai / custom)"

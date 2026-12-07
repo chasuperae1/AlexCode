@@ -128,8 +128,11 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
             },
             "timeout": {
                 "type": "integer",
-                "description": "Timeout in milliseconds (max 600000).",
-                "default": 120000,
+                "description": (
+                    "Timeout in milliseconds (max 600000). Long builds and test "
+                    "suites need 300000 or more."
+                ),
+                "default": 300000,
                 "minimum": 1,
                 "maximum": 600000,
             },
@@ -184,7 +187,7 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
         self,
         command: str,
         description: str = "",
-        timeout: int = 120000,
+        timeout: int = 300000,
     ) -> ToolChunk:
         timeout_ms = max(1, min(int(timeout), 600000))
         script = f"chcp 65001>nul & {command}"
@@ -204,7 +207,16 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
         if result.exit_code == -1 and result.stderr == b"timed out":
             return ToolChunk(
-                content=[TextBlock(text=f"Command timed out ({timeout_ms}ms): {command}")],
+                content=[
+                    TextBlock(
+                        text=(
+                            f"Command timed out ({timeout_ms}ms): {command}\n"
+                            "This is not a failure of the command itself. Rerun "
+                            "it with a larger timeout (up to 600000) or split it "
+                            "into smaller commands."
+                        )
+                    )
+                ],
                 state=ToolResultState.ERROR,
             )
         parts = []

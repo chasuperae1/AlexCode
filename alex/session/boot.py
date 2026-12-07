@@ -16,6 +16,7 @@ from alex.config import (
     skill_entries,
     workspace_path,
 )
+from alex.core.mcp import last_failures
 from alex.core.snapshots import Checkpoint, SnapshotStore
 
 from alex.session.common import (
@@ -38,7 +39,7 @@ class BootMixin:
         from alex.core.tools import TrackedLocalBackend
 
         return (
-            build_model(),
+            build_model(on_retry=self._on_model_retry),
             build_agent,
             build_mcps,
             PermissionGate(self._confirm_tool),
@@ -135,8 +136,18 @@ class BootMixin:
             self._boot_update("mcp", "failed", mcp_error)
         else:
             expected = self._expected_mcp_servers()
+            failures = last_failures()
             detail = f"{len(self.mcps)} server(s)"
             status = "done" if len(self.mcps) >= expected else "warn"
+            if failures:
+                detail += " · failed: " + ", ".join(item.name for item in failures)
+                self._notice(
+                    "MCP failed to start: "
+                    + "; ".join(f"{item.name} ({item.error})" for item in failures),
+                    title="MCP unavailable",
+                    severity="warning",
+                    timeout=8,
+                )
             self._boot_update("mcp", status, detail)
 
         self._refresh_tasks()
@@ -170,8 +181,13 @@ class BootMixin:
             data = json.loads(
                 project_path("mcp_config").read_text(encoding="utf-8")
             )
-            return len(data.get("mcpServers", {}))
-        except (OSError, ValueError):
+            # 显式关掉的服务器不算"应有"，否则启动面板会一直报 warn
+            return sum(
+                1
+                for cfg in data.get("mcpServers", {}).values()
+                if cfg.get("enabled", True) is not False
+            )
+        except (OSError, ValueError, AttributeError):
             return 0
 
     def _boot_update(self, stage: str, status: str, detail: str = "") -> None:

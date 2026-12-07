@@ -22,6 +22,7 @@ from alex.config import (
     workspace_path,
 )
 from alex.core import reasoning
+from alex.core.mcp import last_failures
 from alex.core.snapshots import SnapshotStore
 
 from alex.session.common import (
@@ -46,7 +47,7 @@ class WorkspaceMixin:
             for client in self.mcps:
                 if client.is_stateful and client.is_connected:
                     await client.close()
-            model = build_model()
+            model = build_model(on_retry=self._on_model_retry)
             self._model = model
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             self._backend = backend
@@ -56,10 +57,15 @@ class WorkspaceMixin:
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
+                on_continue=self._on_continue_requested,
             )
             await self._update_meta()
             refreshed = True
-            return {"mcp_servers": len(self.mcps), "model": CONFIG["model"]["name"]}
+            return {
+                "mcp_servers": len(self.mcps),
+                "mcp_failed": [item.name for item in last_failures()],
+                "model": CONFIG["model"]["name"],
+            }
         finally:
             self._resume_meta_refresh()
             if not refreshed:
@@ -98,7 +104,7 @@ class WorkspaceMixin:
         refreshed = False
         try:
             save_state(self.agent.state)
-            model = build_model()
+            model = build_model(on_retry=self._on_model_retry)
             self._model = model
             backend = TrackedLocalBackend(workdir=str(target))
             self._backend = backend
@@ -107,6 +113,7 @@ class WorkspaceMixin:
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
+                on_continue=self._on_continue_requested,
             )
             store = SnapshotStore(target)
             self._snapshots = store
@@ -231,7 +238,7 @@ class WorkspaceMixin:
         self._stats_epoch += 1
         refreshed = False
         try:
-            model = build_model()
+            model = build_model(on_retry=self._on_model_retry)
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             self._backend = backend
             self.agent, self.toolkit, _ = await build_agent(
@@ -239,6 +246,7 @@ class WorkspaceMixin:
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
+                on_continue=self._on_continue_requested,
             )
             await self._update_meta()
             refreshed = True

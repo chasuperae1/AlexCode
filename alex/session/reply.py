@@ -202,7 +202,11 @@ class ReplyMixin:
                     if inspect.isawaitable(result):
                         await result
                 elif hasattr(event, "get_text_content"):
-                    run.final_text = event.get_text_content()
+                    # 一轮里可能有多次收尾（续跑），保留最后一段非空正文，
+                    # 别让收尾的空消息把前面说过的话抹掉
+                    text = event.get_text_content()
+                    if text and text.strip():
+                        run.final_text = text
                 await self._check_compaction(run)
         except asyncio.CancelledError:
             run.interrupted = True

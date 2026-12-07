@@ -441,7 +441,7 @@ class HistoryMixin:
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         try:
-            model = build_model()
+            model = build_model(on_retry=self._on_model_retry)
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             self._backend = backend
             self.agent, self.toolkit, _ = await build_agent(
@@ -449,6 +449,7 @@ class HistoryMixin:
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
+                on_continue=self._on_continue_requested,
             )
         except BaseException:
             self._resume_meta_refresh()

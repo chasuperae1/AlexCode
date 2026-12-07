@@ -272,9 +272,11 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
         except Exception as exc:
             self.notify(f"Reload failed: {exc}", severity="error", timeout=6)
             return
+        failed = result.get("mcp_failed") or []
+        suffix = f" · failed: {', '.join(failed)}" if failed else ""
         self.notify(
             f"Reloaded: {result.get('mcp_servers', 0)} MCP server(s) · "
-            f"model {result.get('model', '?')}",
+            f"model {result.get('model', '?')}{suffix}",
             timeout=3,
         )
 
