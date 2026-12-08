@@ -43,7 +43,22 @@ EventHandler = Callable[[str, dict[str, Any]], None]
 
 
 class LinkError(Exception):
-    """连接失败。"""
+    """连接失败。
+
+    ``code`` 保留服务端错误码（``delete_stale`` 等），界面据此决定是刷新重确认
+    还是直接提示；``unknown`` 表示请求可能已到达但响应丢失，结果不可判定。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "link_error",
+        unknown: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.unknown = unknown
 
 
 class LocalLink:
@@ -334,9 +349,10 @@ class DaemonClient:
             future.set_result(message.get("result"))
             return
         error = message.get("error") or {}
+        code = str(error.get("code", "error"))
         future.set_exception(
             LinkError(
-                f"{error.get('code', 'error')}: {error.get('message', '')}"
+                f"{code}: {error.get('message', '')}", code=code
             )
         )
 
@@ -366,7 +382,14 @@ class DaemonClient:
         self._closed = True
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(LinkError("connection closed"))
+                # 请求已发出但没等到响应：服务端可能已经执行，结果不可判定
+                future.set_exception(
+                    LinkError(
+                        "connection closed before the request was answered",
+                        code="connection_closed",
+                        unknown=True,
+                    )
+                )
         self._pending.clear()
         # 先通知断链，上层据此决定重连；重连成功就不必再提示“已断开”
         if lost and self._lost_handler is not None:

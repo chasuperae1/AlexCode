@@ -394,12 +394,25 @@ def scope_path_label(scope: str, kind: str = "rules") -> str:
 
 
 def skill_dirs(directory: Path) -> dict[str, Path]:
-    """目录下每个技能：名称 -> 技能目录（``SKILL.md`` 的父目录）。"""
+    """目录下每个技能：相对路径 -> 技能目录（``SKILL.md`` 的父目录）。
+
+    键用相对技能根的路径而不是目录名：嵌套目录里同名的技能不会再互相覆盖，
+    删除时也能一眼分清是哪一份。技能根目录自己的 ``SKILL.md`` 不算技能——
+    否则列表里会多出一项，删它等于删掉整个 skills 目录。
+    """
     found: dict[str, Path] = {}
     if not directory.is_dir():
         return found
+    root = directory.resolve()
     for path in sorted(directory.rglob("SKILL.md")):
-        found[path.parent.name] = path.parent
+        folder = path.parent
+        try:
+            if folder.resolve() == root:
+                continue
+            key = folder.relative_to(directory).as_posix()
+        except (OSError, ValueError):
+            continue
+        found[key] = folder
     return found
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Select, Static
@@ -348,30 +350,48 @@ class SectionsMixin:
         scopes = (
             self._skill_scopes if prefix == "skill" else self._rule_scopes
         )
+        ids = self._skill_ids if prefix == "skill" else []
+        targets = self._skill_targets if prefix == "skill" else self._rule_targets
         if not 0 <= index < len(items):
             return
         name, _description, _enabled = items[index]
         scope = self._scope_at(scopes, index)
         if self._is_locked_item(prefix, scope, name):
             return
-        folder = "skills" if prefix == "skill" else "rules"
-        location = (
-            f"{SCOPE_LABELS.get(scope, scope)} · "
-            f"{scope_path_label(scope, folder)}/{name}"
-        )
+        # 确认框里的路径用服务端算出的真实 target；列表过期或缺失时退回展示路径
+        target = targets[index] if index < len(targets) else ""
+        if not target:
+            folder = "skills" if prefix == "skill" else "rules"
+            target = f"{scope_path_label(scope, folder)}/{name}"
+        location = f"{SCOPE_LABELS.get(scope, scope)} · {target}"
+        request: dict = {
+            "kind": prefix,
+            "scope": scope,
+            "op_id": uuid.uuid4().hex,
+        }
         if prefix == "skill":
+            relative = ids[index] if index < len(ids) else ""
+            if not relative:
+                # 根目录技能 / 服务端没给身份：不能拿展示名去猜路径
+                self.app.notify(
+                    "This entry has no deletable identity; reopen Settings.",
+                    severity="warning",
+                    timeout=6,
+                )
+                return
+            request["relative_path"] = relative
             title = "Delete skill?"
-            location += "/"
             detail = (
-                f"The folder {name}/ and everything in it is removed from "
+                f"The folder {target} and everything in it is removed from "
                 "disk. Its tools and triggers disappear from the next turn. "
                 "This cannot be undone."
             )
             action = "Delete folder"
         else:
+            request["name"] = name
             title = "Delete rule?"
             detail = (
-                "This file is removed from disk; the rule stops being "
+                f"The file {target} is removed from disk; the rule stops being "
                 "injected from the next turn. This cannot be undone."
             )
             action = "Delete file"
@@ -380,7 +400,7 @@ class SectionsMixin:
             location,
             detail,
             action,
-            {"kind": prefix, "scope": scope, "name": name},
+            request,
         )
 
     def _ask_delete(
@@ -414,6 +434,9 @@ class SectionsMixin:
 
         不能靠「关掉设置页再重开」来刷新：那会先弹回聊天区，屏幕上闪一下。
         删除 RPC 成功后由 App 顺手重拉一份 describe，这里换掉数据并重建当前分区。
+
+        "删掉了"和"列表刷新到最新"分开报：刷新失败时旧列表停用删除按钮，
+        否则用户会照着已经过期的行再删一次。
         """
         try:
             confirmed = await self.app.push_screen_wait(
@@ -421,7 +444,7 @@ class SectionsMixin:
             )
             if confirmed != DELETE:
                 return
-            payload = await self._on_delete(request)
+            outcome = await self._on_delete(request)
         except Exception as exc:
             self.app.notify(
                 f"Delete failed: {exc}", severity="error", timeout=6
@@ -429,6 +452,57 @@ class SectionsMixin:
             return
         finally:
             self._delete_pending = False
-        self._deleted_kinds.add(str(request.get("kind", "")).split("_")[0])
-        if isinstance(payload, dict):
+
+        if isinstance(outcome, dict):  # 兼容旧回调：直接返回 describe
+            self._deleted_kinds.add(str(request.get("kind", "")).split("_")[0])
+            await self.apply_payload(outcome)
+            return
+        if outcome is None:
+            self.app.notify(
+                "Deleted, but the list could not be refreshed; reopen Settings "
+                "to confirm.",
+                severity="warning",
+                timeout=8,
+            )
+            self._disable_delete_actions()
+            return
+
+        status = getattr(outcome, "status", "ok")
+        payload = getattr(outcome, "payload", None)
+        if status in ("ok", "refresh_failed"):
+            # 只有真的删过才记：stale / unknown 时磁盘没动（或不确定），
+            # 不该触发关闭设置页后的 agent 重建
+            self._deleted_kinds.add(str(request.get("kind", "")).split("_")[0])
+        if payload:
             await self.apply_payload(payload)
+        if status in ("ok", "refresh_failed") and payload is None:
+            self.app.notify(
+                "Deleted, but the list could not be refreshed; reopen Settings "
+                "to confirm.",
+                severity="warning",
+                timeout=8,
+            )
+            self._disable_delete_actions()
+            return
+        if status == "stale":
+            self.app.notify(
+                "That item changed meanwhile; nothing was deleted. The list is "
+                "refreshed — confirm the entry again.",
+                severity="warning",
+                timeout=8,
+            )
+            return
+        if status == "unknown":
+            self.app.notify(
+                "The delete request was cut off; it may or may not have run. "
+                "The list is refreshed — check before retrying.",
+                severity="warning",
+                timeout=8,
+            )
+            return
+        self.app.notify("Deleted.", timeout=3)
+
+    def _disable_delete_actions(self) -> None:
+        """列表可能已过期：停掉当前所有删除按钮，迫使重开设置页再操作。"""
+        for button in self.query(DeleteButton):
+            button.disabled = True

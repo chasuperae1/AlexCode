@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -218,11 +219,33 @@ def build_client(name: str, raw: dict) -> MCPClient | None:
     )
 
 
+class MCPRecoveryError(RuntimeError):
+    """MCP 连接无法安全重建。
+
+    关闭旧连接失败时，旧进程/旧管道可能还活着；在同一实例上再 connect 会让
+    两个连接同时存在，后续调用到底打到哪一边不可控。这种情况把客户端标记成
+    不可用，交给上层重新装配，而不是继续凑合。
+    """
+
+
+class MCPResultUnknown(RuntimeError):
+    """工具调用抛错，但无法判断服务端是否已经执行。
+
+    MCP 没有幂等键，自动重放可能让副作用发生两次；所以只把这个失败告诉调用
+    方（模型/用户），由它决定是否重试。
+    """
+
+
 _RECONNECT_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 class ResilientMCPClient(MCPClient):
-    """stdio 管道断掉之后自动重连一次，而不是让后面每个工具调用都失败。"""
+    """stdio 管道断掉之后重建连接；但工具调用失败绝不自动重放。
+
+    规格来源（问题 2）：一次调用失败 ≠ 服务端没执行。以前的实现是失败就重连
+    再调一遍，副作用会做两次。现在拆成两件事：失败只如实告知调用方，连接
+    只按生命周期重建（关掉旧的、建新的），关不掉就整体标记不可用。
+    """
 
     # 工具表快照：框架每次准备模型输入（以及每次工具调用判定可用性）都会调
     # list_raw_tools，而有状态连接的父类实现是每次真发一遍 tools/list。只要服务
@@ -230,6 +253,8 @@ class ResilientMCPClient(MCPClient):
     # 掉线那一次还会让该服务的工具整体消失、恢复后再出现，等于失效两次。
     _raw_snapshot: list[Any] | None = PrivateAttr(default=None)
     _raw_snapshot_generation: int = PrivateAttr(default=0)
+    # 非空表示这个实例已经不可用：上层应当丢弃它并重新装配
+    _broken_reason: str = PrivateAttr(default="")
 
     async def list_raw_tools(self):
         """给框架一份钉住顺序和集合的工具表。
@@ -253,7 +278,7 @@ class ResilientMCPClient(MCPClient):
                     "MCP %s: relisting tools failed (%s); keeping the %d "
                     "cached declaration",
                     self.name,
-                    _describe(exc),
+                    _redact(_describe(exc)),
                     len(self._raw_snapshot),
                 )
                 return self._raw_snapshot
@@ -268,17 +293,61 @@ class ResilientMCPClient(MCPClient):
         self._tool_list_generation += 1
         self._raw_snapshot = None
 
-    async def reconnect(self) -> None:
-        """关掉旧连接再连一次；并发调用共用同一把锁。"""
+    async def recover_after_failure(self, reason: str) -> bool:
+        """按生命周期重建连接：先确认旧资源已释放，再建新连接。
+
+        关闭失败直接放弃，把实例标记为 broken——旧管道可能还在跑，同时开两条
+        连接只会让后续调用落到不可预期的进程上。返回 False 表示需要换新实例。
+        """
         lock = _RECONNECT_LOCKS.setdefault(self.name, asyncio.Lock())
         async with lock:
+            if self._broken_reason:
+                return False
             try:
                 await self.close()
-            except Exception:  # 旧连接已经半死，关不掉也要继续连新的
-                pass
-            await self.connect()
+            except Exception as exc:
+                self._broken_reason = f"close failed: {_redact(_describe(exc))}"
+                _mcp_logger().warning(
+                    "MCP %s: cannot release the old connection (%s); "
+                    "marking this client unusable",
+                    self.name,
+                    _redact(_describe(exc)),
+                )
+                return False
+            try:
+                await self.connect()
+            except Exception as exc:
+                self._broken_reason = f"reconnect failed: {_redact(_describe(exc))}"
+                _mcp_logger().warning(
+                    "MCP %s: reconnect failed (%s); marking this client unusable",
+                    self.name,
+                    _redact(_describe(exc)),
+                )
+                return False
             self.reload_tools()
-            _mcp_logger().warning("MCP %s: reconnected", self.name)
+            _mcp_logger().warning(
+                "MCP %s: reconnected after %s", self.name, _redact(reason)
+            )
+            return True
+
+    @property
+    def broken(self) -> bool:
+        """实例是否已被判定不可用（关闭失败/重建失败之后）。"""
+        return bool(self._broken_reason)
+
+    def _ensure_usable(self) -> None:
+        if self._broken_reason:
+            raise MCPRecoveryError(
+                f"MCP {self.name} is unusable ({self._broken_reason}); "
+                "reload MCP servers to get a fresh client."
+            )
+
+    async def reconnect(self) -> None:
+        """显式重连（配置重载/手动刷新用）；失败抛可诊断错误，不复用半死实例。"""
+        if not await self.recover_after_failure("manual reconnect"):
+            raise MCPRecoveryError(
+                f"MCP {self.name} could not be rebuilt: {self._broken_reason}"
+            )
 
     async def get_tool(self, name: str):
         inner = await super().get_tool(name)
@@ -290,7 +359,7 @@ class ResilientMCPClient(MCPClient):
 
 
 class _ResilientTool:
-    """给单个 MCP 工具套一层：失败时重连再重试一次，其余行为全部透传。"""
+    """给单个 MCP 工具套一层：失败如实上报，不重放；连接按生命周期重建。"""
 
     def __init__(self, client: ResilientMCPClient, raw_name: str, inner: Any):
         self._client = client
@@ -301,23 +370,65 @@ class _ResilientTool:
         return getattr(object.__getattribute__(self, "inner"), item)
 
     async def __call__(self, **kwargs: Any) -> Any:
+        client = self._client
+        try:
+            client._ensure_usable()
+        except MCPRecoveryError:
+            raise
         try:
             return await self.inner(**kwargs)
         except Exception as exc:
             # 工具不存在是配置问题，重连救不回来；无状态连接本来每次新建，
             # 也不需要重连。
-            if isinstance(exc, ValueError) or not self._client.is_stateful:
+            if isinstance(exc, ValueError) or not client.is_stateful:
                 raise
+            detail = _redact(_describe(exc))
             _mcp_logger().warning(
-                "MCP %s: tool %r failed (%s: %s); reconnecting once",
-                self._client.name,
+                "MCP %s: tool %r failed (%s); not replaying it",
+                client.name,
                 self._raw_name,
-                type(exc).__name__,
-                exc,
+                detail,
             )
-            await self._client.reconnect()
-            fresh = await self._client.resolve_tool(self._raw_name)
-            return await fresh(**kwargs)
+            # 只修连接，不重跑这次调用：它可能已经执行过
+            recovered = await client.recover_after_failure(
+                f"tool {self._raw_name} failed"
+            )
+            suffix = "" if recovered else f"; {client._broken_reason}"
+            raise MCPResultUnknown(
+                f"MCP tool {self._raw_name!r} failed and may already have run "
+                f"({detail}){suffix}. It was not retried."
+            ) from exc
+
+
+_CREDENTIAL_PATTERNS = (
+    # scheme://user:password@host
+    re.compile(r"(?P<head>[a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@", re.I),
+    # Authorization: Bearer xxx
+    re.compile(r"(?i)(authorization\s*:\s*)(bearer|basic)?\s*[^\s,;]+"),
+    # token / api_key / secret / password in query strings, JSON, CLI flags
+    re.compile(
+        r"(?i)(\b(?:access_token|refresh_token|id_token|api[_-]?key|apikey|"
+        r"token|secret|password|passwd|client_secret|private_key)\b[\"']?)"
+        r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&,;)}\]'\"]+)"
+    ),
+)
+
+
+def _redact(text: str, limit: int = 400) -> str:
+    """异常正文里的凭据打码后再进日志。
+
+    MCP 的错误文本常带请求 URL、headers、命令行参数，token 会原样进去；
+    日志文件不该留这些。非凭据部分保留，超长截断。
+    """
+    if not text:
+        return ""
+    clean = str(text)
+    clean = _CREDENTIAL_PATTERNS[0].sub(r"\g<head>***@", clean)
+    clean = _CREDENTIAL_PATTERNS[1].sub(r"\1***", clean)
+    clean = _CREDENTIAL_PATTERNS[2].sub(r"\1\2***", clean)
+    if len(clean) > limit:
+        clean = clean[: limit - 1] + "…"
+    return clean
 
 
 def _describe(exc: BaseException) -> str:
@@ -334,21 +445,23 @@ async def build_mcp_clients(path: Path) -> list[MCPClient]:
             "mcpServers", {}
         )
     except (OSError, ValueError) as exc:
-        _FAILURES.append(McpFailure("<config>", f"cannot read {path}: {exc}"))
+        _FAILURES.append(
+            McpFailure("<config>", _redact(f"cannot read {path}: {exc}"))
+        )
         return []
 
     async def start(name: str, raw: Any) -> tuple[str, MCPClient | None, str | None]:
         try:
             client = build_client(name, raw)
         except Exception as exc:
-            return name, None, _describe(exc)
+            return name, None, _redact(_describe(exc))
         if client is None:
             return name, None, None  # enabled: false
         if client.is_stateful:
             try:
                 await client.connect()
             except Exception as exc:
-                return name, None, _describe(exc)
+                return name, None, _redact(_describe(exc))
         return name, client, None
 
     results = await asyncio.gather(
@@ -358,7 +471,7 @@ async def build_mcp_clients(path: Path) -> list[MCPClient]:
     clients: list[MCPClient] = []
     for name, result in zip(servers, results):
         if isinstance(result, BaseException):
-            _FAILURES.append(McpFailure(name, _describe(result)))
+            _FAILURES.append(McpFailure(name, _redact(_describe(result))))
             continue
         _, client, error = result
         if client is not None:

@@ -438,7 +438,20 @@ class HistoryMixin:
         等待里。opencode 的做法是接近阈值时提前算好摘要、到期直接换上；这里取最
         省事的等价物——把压缩点挪到轮边界：前面的前缀刚被写过，摘要请求基本全
         命中，下一轮也从紧凑的前缀开始，不再重放长前缀。
+
+        **默认关闭**（``model.context_turn_end_compaction`` 为 false）：这条捷径
+        还缺 ESC 取回、提交边界和迟到写入防护，检查点回退也仍按位置记账。按验收
+        清单"做不到就先禁用"的要求，只保留用户显式调用的手动压缩；等边界语义补
+        齐再打开。
         """
+        try:
+            enabled = bool(
+                CONFIG["model"].get("context_turn_end_compaction", False)
+            )
+        except Exception:
+            enabled = False
+        if not enabled:
+            return False
         agent = self.agent
         if agent is None or self._closed or not agent.state.context:
             return False

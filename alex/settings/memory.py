@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -193,46 +195,90 @@ class MemoryMixin:
     # ------------------------------------------------------------ 删除
 
     def _confirm_delete_memory(self, kind: str, index: int) -> None:
-        """记忆三类各一份确认文案：条目/课程改 MD，日志删整份文件。"""
+        """记忆三类各一份确认文案：条目/课程改 MD，日志删整份文件。
+
+        删除身份来自 describe：条目用「文件版本 + 块标识」，日志用文件名。
+        列表上的位置只用来找到这一行，绝不参与删除定位。
+        """
         if kind == "entry":
             entries = self._memory.get("entries") or []
             if not 0 <= index < len(entries):
                 return
-            title = str(entries[index].get("title") or "Untitled")
+            entry = entries[index]
+            title = str(entry.get("title") or "Untitled")
+            version = str((self._memory.get("long_term") or {}).get("version") or "")
+            block = str(entry.get("id") or "")
+            if not block:
+                self.app.notify(
+                    "This entry has no delete identity; reopen Settings.",
+                    severity="warning",
+                    timeout=6,
+                )
+                return
             self._ask_delete(
                 "Delete memory entry?",
-                f"Workspace · MEMORY.md · {title}",
+                f"MEMORY.md · {title}" + (f" · {version}" if version else ""),
                 "This block is removed from MEMORY.md and the file is "
                 "rewritten. This cannot be undone.",
                 "Delete block",
-                {"kind": "memory_entry", "index": index},
+                {
+                    "kind": "memory_entry",
+                    "name": title,
+                    "version": version,
+                    "block": block,
+                    "op_id": uuid.uuid4().hex,
+                },
             )
             return
         if kind == "lesson":
-            items = (self._memory.get("lessons") or {}).get("items") or []
+            lessons = self._memory.get("lessons") or {}
+            items = lessons.get("items") or []
             if not 0 <= index < len(items):
                 return
-            title = str(items[index].get("title") or "Lesson")
+            lesson = items[index]
+            title = str(lesson.get("title") or "Lesson")
+            version = str(lessons.get("version") or "")
+            block = str(lesson.get("id") or "")
+            if not block:
+                self.app.notify(
+                    "This lesson has no delete identity; reopen Settings.",
+                    severity="warning",
+                    timeout=6,
+                )
+                return
             self._ask_delete(
                 "Delete lesson?",
-                f"Workspace · LESSONS.md · {title}",
+                f"LESSONS.md · {title}" + (f" · {version}" if version else ""),
                 "This lesson is removed from LESSONS.md and the file is "
                 "rewritten. This cannot be undone.",
                 "Delete block",
-                {"kind": "memory_lesson", "index": index},
+                {
+                    "kind": "memory_lesson",
+                    "name": title,
+                    "version": version,
+                    "block": block,
+                    "op_id": uuid.uuid4().hex,
+                },
             )
             return
         if kind == "log":
             logs = self._memory.get("logs") or []
             if not 0 <= index < len(logs):
                 return
-            name = str(logs[index].get("name") or "log.md")
+            log = logs[index]
+            name = str(log.get("name") or "")
+            if not name:
+                return
             self._ask_delete(
                 "Delete daily log?",
-                f"Workspace · memory/{name}",
+                f"memory/{name}",
                 "The whole day's log file is deleted from disk. Long-term "
                 "memory and lessons are unaffected.",
                 "Delete file",
-                {"kind": "memory_log", "index": index},
+                {
+                    "kind": "memory_log",
+                    "name": name,
+                    "op_id": uuid.uuid4().hex,
+                },
             )
 

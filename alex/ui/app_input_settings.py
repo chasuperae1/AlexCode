@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
+from typing import Any
 
 from rich.text import Text
 from textual.widgets import Static
 
-from alex.settings import SettingsData, SettingsScreen
+from alex.daemon.client import LinkError
+from alex.settings import DeleteOutcome, SettingsData, SettingsScreen
 from alex.ui.state import _save_ui_state
 
 
@@ -139,27 +142,62 @@ class InputSettingsMixin:
         else:
             await self._reload()
 
-    async def _delete_settings_item(self, request: dict) -> dict | None:
-        """删除一条规则 / 技能 / 记忆，并回一份新的 describe 供设置页就地刷新。"""
+    async def _delete_settings_item(self, request: dict) -> DeleteOutcome:
+        """删除一条规则 / 技能 / 记忆，并回一份新的 describe 供设置页就地刷新。
+
+        删除请求带 ``op_id``：断链重试由服务端幂等表去重，不会删第二次。
+        删除成功但刷新失败时单独返回 ``refresh_failed``，界面据此禁用旧列表，
+        不能把"删掉了"和"列表没更新"混成一句失败提示。
+        """
         kind = str(request.get("kind") or "")
-        if kind in ("rule", "skill"):
-            await self._rpc(
-                f"delete_{kind}",
-                scope=str(request.get("scope") or ""),
-                name=str(request.get("name") or ""),
-            )
+        op_id = str(request.get("op_id") or uuid.uuid4().hex)
+        if kind == "rule":
+            method = "delete_rule"
+            params: dict[str, Any] = {
+                "scope": str(request.get("scope") or ""),
+                "name": str(request.get("name") or ""),
+                "op_id": op_id,
+            }
+        elif kind == "skill":
+            method = "delete_skill"
+            params = {
+                "scope": str(request.get("scope") or ""),
+                "relative_path": str(request.get("relative_path") or ""),
+                "op_id": op_id,
+            }
         elif kind.startswith("memory_"):
-            await self._rpc(
-                "delete_memory",
-                kind=kind.removeprefix("memory_"),
-                index=int(request.get("index") or 0),
-            )
+            method = "delete_memory"
+            params = {
+                "kind": kind.removeprefix("memory_"),
+                "name": request.get("name"),
+                "version": request.get("version"),
+                "block": request.get("block"),
+                "op_id": op_id,
+            }
         else:
             raise ValueError(f"Unknown delete kind: {kind}")
+
+        try:
+            await self._rpc(method, **params)
+        except LinkError as exc:
+            # 被拒绝（stale）或结果未知时顺手刷新：界面能立刻看到真实状态
+            payload = await self._describe_quietly()
+            if exc.code == "delete_stale":
+                return DeleteOutcome("stale", payload, str(exc))
+            if getattr(exc, "unknown", False):
+                return DeleteOutcome("unknown", payload, str(exc))
+            raise
+        payload = await self._describe_quietly()
+        if payload is None:
+            # 文件已经删掉了，只能说删除成功、列表没刷新到
+            return DeleteOutcome("refresh_failed")
+        return DeleteOutcome("ok", payload)
+
+    async def _describe_quietly(self) -> dict | None:
+        """拉一份新的 describe；失败就返回 None，让调用方自己决定怎么报。"""
         try:
             data = await self._rpc("describe")
         except Exception:
-            # 文件已经删掉了，刷新失败就保留旧列表，下次开页自然是最新的
             return None
         self._settings_cache = data
         return data

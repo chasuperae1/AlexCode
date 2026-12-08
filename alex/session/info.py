@@ -29,16 +29,22 @@ class InfoMixin:
     async def describe(self) -> dict[str, Any]:
         """设置页所需的技能 / 规则 / MCP / token 信息。"""
         await self._wait_ready()
-        skills, skill_details, skill_scope = self._skill_catalog()
-        rules, rule_details, rule_scope = self._rule_catalog()
+        skills, skill_details, skill_scope, skill_ids, skill_targets = (
+            self._skill_catalog()
+        )
+        rules, rule_details, rule_scope, rule_targets = self._rule_catalog()
         mcp_servers, mcp_tools = await self._mcp_catalog()
         return {
             "skills": skills,
             "skill_details": skill_details,
             "skill_scopes": skill_scope,
+            # 删除身份与真实目标由服务端给出，界面只展示、只回传
+            "skill_ids": skill_ids,
+            "skill_targets": skill_targets,
             "rules": rules,
             "rule_details": rule_details,
             "rule_scopes": rule_scope,
+            "rule_targets": rule_targets,
             "mcp_servers": mcp_servers,
             "mcp_tools": mcp_tools,
             "sections": self._settings_sections(),
@@ -55,13 +61,21 @@ class InfoMixin:
 
     def _skill_catalog(
         self,
-    ) -> tuple[list[tuple[str, str, bool]], dict[str, str], list[str]]:
-        """扫描各作用域技能目录：名称、单行描述、是否启用、来源作用域。"""
+    ) -> tuple[
+        list[tuple[str, str, bool]], dict[str, str], list[str], list[str], list[str]
+    ]:
+        """扫描各作用域技能目录：名称、单行描述、是否启用、来源作用域。
+
+        额外给出删除用的身份（相对技能根的路径）与服务端算出的真实目标路径：
+        界面只负责展示，删除时回传的是 ``relative_path``，不是展示名。
+        """
         import frontmatter
 
         items: list[tuple[str, str, bool]] = []
         details: dict[str, str] = {}
         scopes: list[str] = []
+        ids: list[str] = []
+        targets: list[str] = []
         for scope, directory in skill_scopes():
             for folder, path in skill_dirs(directory).items():
                 try:
@@ -79,15 +93,29 @@ class InfoMixin:
                 )
                 details[toggle_key(scope, folder)] = str(metadata.content or "")
                 scopes.append(scope)
-        return items, details, scopes
+                try:
+                    same_as_root = path.resolve() == directory.resolve()
+                except OSError:
+                    same_as_root = True
+                if same_as_root:
+                    # 技能根目录自己也有 SKILL.md 时会被扫成一项：不可删
+                    ids.append("")
+                else:
+                    try:
+                        ids.append(path.relative_to(directory).as_posix())
+                    except ValueError:
+                        ids.append("")
+                targets.append(str(path))
+        return items, details, scopes, ids, targets
 
     def _rule_catalog(
         self,
-    ) -> tuple[list[tuple[str, str, bool]], dict[str, str], list[str]]:
+    ) -> tuple[list[tuple[str, str, bool]], dict[str, str], list[str], list[str]]:
         """扫描各作用域规则目录：文件名、首行描述、是否启用、来源作用域。"""
         items: list[tuple[str, str, bool]] = []
         details: dict[str, str] = {}
         scopes: list[str] = []
+        targets: list[str] = []
         for scope, directory in rule_scopes():
             if not directory.is_dir():
                 continue
@@ -108,7 +136,8 @@ class InfoMixin:
                 )
                 details[toggle_key(scope, path.name)] = text
                 scopes.append(scope)
-        return items, details, scopes
+                targets.append(str(path))
+        return items, details, scopes, targets
 
     @staticmethod
     def _mcp_server_config() -> dict:
@@ -173,23 +202,16 @@ class InfoMixin:
 
     @staticmethod
     def _parse_memory_entries(text: str) -> list[dict[str, Any]]:
-        """按 ``## 标题`` 切分 MEMORY.md，提取标题、日期、摘要与全文。"""
-        blocks: list[tuple[str, list[str]]] = []
-        heading: str | None = None
-        body: list[str] = []
-        for line in text.splitlines():
-            if line.startswith("## "):
-                if heading is not None:
-                    blocks.append((heading, body))
-                heading = line[3:].strip()
-                body = []
-            elif heading is not None:
-                body.append(line)
-        if heading is not None:
-            blocks.append((heading, body))
+        """按 ``## 标题`` 切分 MEMORY.md，提取标题、日期、摘要与全文。
+
+        ``id`` 是整块内容的指纹，删除时按它定位（不是位置索引）：块被重排、
+        前后插入了别的块都不影响，块被改写则会判成 stale 让界面重新确认。
+        """
+        from alex.core.deletion import block_id, split_blocks
 
         entries: list[dict[str, Any]] = []
-        for heading, lines in blocks:
+        for heading, block in split_blocks(text)[1]:
+            lines = block.splitlines()[1:]
             content = "\n".join(lines).strip()
             match = re.search(r"(\d{4}-\d{2}-\d{2})", heading)
             title = re.sub(
@@ -204,14 +226,14 @@ class InfoMixin:
                 if candidate:
                     snippet = candidate[:90] + ("…" if len(candidate) > 90 else "")
                     break
-            full = f"## {heading}\n\n{content}".strip()
             entries.append(
                 {
                     "title": title,
                     "date": match.group(1) if match else "—",
-                    "size": len(full.encode("utf-8")),
+                    "size": len(block.encode("utf-8")),
                     "snippet": snippet,
-                    "content": full,
+                    "content": block,
+                    "id": block_id(block),
                 }
             )
         return entries
@@ -219,22 +241,11 @@ class InfoMixin:
     @staticmethod
     def _parse_lessons(text: str) -> list[dict[str, Any]]:
         """按 ``## 日期 · 标题`` 切分 LESSONS.md，跳过 type/confidence 元数据行。"""
-        blocks: list[tuple[str, list[str]]] = []
-        heading: str | None = None
-        body: list[str] = []
-        for line in text.splitlines():
-            if line.startswith("## "):
-                if heading is not None:
-                    blocks.append((heading, body))
-                heading = line[3:].strip()
-                body = []
-            elif heading is not None:
-                body.append(line)
-        if heading is not None:
-            blocks.append((heading, body))
+        from alex.core.deletion import block_id, split_blocks
 
         items: list[dict[str, Any]] = []
-        for heading, lines in blocks:
+        for heading, block in split_blocks(text)[1]:
+            lines = block.splitlines()[1:]
             match = re.search(r"(\d{4}-\d{2}-\d{2})", heading)
             title = (
                 re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·\-]\s*", "", heading).strip()
@@ -249,30 +260,39 @@ class InfoMixin:
                 if candidate:
                     snippet = candidate[:90] + ("…" if len(candidate) > 90 else "")
                     break
-            content = f"## {heading}\n\n" + "\n".join(lines).strip()
             items.append(
                 {
                     "title": title,
                     "date": match.group(1) if match else "—",
-                    "size": len(content.encode("utf-8")),
+                    "size": len(block.encode("utf-8")),
                     "snippet": snippet,
-                    "content": content.strip(),
+                    "content": block,
+                    "id": block_id(block),
                 }
             )
         return items
 
     def _memory_page(self) -> dict[str, Any]:
-        """设置页 Memory 分类的结构化数据：统计卡、长期记忆条目、每日日志。"""
+        """设置页 Memory 分类的结构化数据：统计卡、长期记忆条目、每日日志。
+
+        ``version`` 是读取这一刻的文件指纹：删除时回传，文件在确认期间被别的
+        进程改过就判 stale，避免照着旧列表删错块。
+        """
+        from alex.core.deletion import digest
+
         memory_dir = memory_root()
         entries: list[dict[str, Any]] = []
+        memory_version = ""
 
         memory_file = memory_dir / "MEMORY.md"
         memory_exists = memory_file.is_file()
         if memory_exists:
             try:
-                entries = self._parse_memory_entries(
-                    memory_file.read_text(encoding="utf-8", errors="replace")
+                memory_text = memory_file.read_text(
+                    encoding="utf-8", errors="replace"
                 )
+                entries = self._parse_memory_entries(memory_text)
+                memory_version = digest(memory_text)
             except OSError:
                 entries = []
 
@@ -295,6 +315,7 @@ class InfoMixin:
         lessons_size = 0
         lessons_updated = ""
         lesson_items: list[dict[str, Any]] = []
+        lessons_version = ""
         if lessons_exists:
             lessons_size, lessons_updated = _meta(lessons_file)
             try:
@@ -302,6 +323,7 @@ class InfoMixin:
             except OSError:
                 text = ""
             lesson_items = self._parse_lessons(text)
+            lessons_version = digest(text)
             bullets = [
                 line for line in text.splitlines() if line.startswith("- ")
             ]
@@ -326,6 +348,7 @@ class InfoMixin:
                             if line.startswith("## ")
                         ),
                         "content": text,
+                        "target": str(path),
                     }
                 )
 
@@ -336,6 +359,7 @@ class InfoMixin:
                 "count": len(entries),
                 "size": long_term_size,
                 "updated": long_term_updated,
+                "version": memory_version,
             },
             "lessons": {
                 "exists": lessons_exists,
@@ -343,6 +367,7 @@ class InfoMixin:
                 "size": lessons_size,
                 "updated": lessons_updated,
                 "items": lesson_items,
+                "version": lessons_version,
             },
             "daily": {
                 "days": len(logs),

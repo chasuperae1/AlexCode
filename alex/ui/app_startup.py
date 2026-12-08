@@ -145,15 +145,31 @@ class StartupMixin:
             self._healing = False
             self._healing_tab = None
 
+    # 删除类方法不可原样重放：断链时服务端可能已经执行过。带 op_id 时由
+    # 服务端幂等表去重，才允许在重连后重试一次。
+    _IDEMPOTENT_RETRY_METHODS = frozenset(
+        {"delete_rule", "delete_skill", "delete_memory"}
+    )
+
     async def _rpc(self, method: str, **params):
-        """调用会话；连接失效时自动重连并重试一次。"""
+        """调用会话；连接失效时自动重连并重试一次。
+
+        删除必须带 ``op_id`` 才重试：没有幂等键的一删就可能删两次，那就宁可
+        把"结果未知"抛给调用方，让它提示用户去核对。
+        """
         if method != "describe":
             self._settings_cache = None
         if self.link is None:
             await self._reconnect(resume=True)
         try:
             return await self.link.rpc(method, **params)
-        except LinkError:
+        except LinkError as exc:
+            if method in self._IDEMPOTENT_RETRY_METHODS and not params.get("op_id"):
+                raise LinkError(
+                    f"{exc} (not retried: no idempotency key)",
+                    code="result_unknown",
+                    unknown=True,
+                ) from exc
             await self._reconnect(resume=True)
             return await self.link.rpc(method, **params)
 

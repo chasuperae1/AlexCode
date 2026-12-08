@@ -17,6 +17,7 @@
     "context_size": 128000,
     "context_trigger_ratio": 0.8,
     "context_hard_ratio": 0.9,
+    "context_turn_end_compaction": false,
     "retry_attempts": 10,
     "retry_base_seconds": 2.0,
     "retry_max_seconds": 10.0,

@@ -1,17 +1,28 @@
 """删除设置页里的资源：规则文件、技能目录、记忆条目。
 
-路径一律按作用域根重建，只接受展示用的名字；内置资源直接拒绝。
-所有函数同步执行，返回一份可供界面提示的摘要。
+三条约束（来自这轮验收）：
+
+1. **身份不是展示名**。规则/技能按「作用域 + 相对路径」，每日日志按「文件身份」
+   （文件名），MEMORY.md / LESSONS.md 的条目按「文件版本 + 块标识」（内容哈希）。
+   界面上看到的名字只用来渲染，绝不参与定位。
+2. **确认的就是删除的**。服务端在 describe 时给出 ``target``（真实绝对路径），
+   界面照抄展示；删除时按身份重新校验，目标变了就判 ``stale`` 让界面重新确认，
+   不会把旧索引顺延成下一条。
+3. **重试安全**。删除成功后把结果记进本次进程内的幂等表，RPC 断线重试带同一个
+   ``op_id`` 回来时直接回放，不会第二次动磁盘。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import stat
 import sys
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 from alex.config import (
     BUILTIN_DIR,
@@ -20,13 +31,47 @@ from alex.config import (
     memory_root,
     save_config,
     scope_root,
-    skill_dirs,
     toggle_key,
 )
 
 
 class DeleteError(RuntimeError):
     """删除被拒绝或失败；消息直接展示给用户。"""
+
+    code = "delete_failed"
+
+
+class StaleTarget(DeleteError):
+    """确认之后目标被改动：必须让界面刷新并重新确认，不能照着旧身份硬删。"""
+
+    code = "delete_stale"
+
+
+# ---------------------------------------------------------------- 幂等表
+
+_LEDGER: OrderedDict[str, dict] = OrderedDict()
+_LEDGER_MAX = 64
+
+
+def _replay(op_id: str | None) -> dict | None:
+    if not op_id:
+        return None
+    result = _LEDGER.get(op_id)
+    if result is None:
+        return None
+    _LEDGER.move_to_end(op_id)
+    return dict(result, replayed=True)
+
+
+def _remember(op_id: str | None, result: dict) -> dict:
+    if op_id:
+        _LEDGER[op_id] = dict(result)
+        while len(_LEDGER) > _LEDGER_MAX:
+            _LEDGER.popitem(last=False)
+    return result
+
+
+# ---------------------------------------------------------------- 路径
 
 
 def _inside(path: Path, directory: Path) -> bool:
@@ -36,6 +81,19 @@ def _inside(path: Path, directory: Path) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def _is_link(path: Path) -> bool:
+    """符号链接 / Windows junction：不跟着它去删外面的东西。"""
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if is_junction is not None and is_junction():
+            return True
+    except OSError:
+        return True
+    return False
 
 
 def _forget_exclusion(kind: str, scope: str, name: str) -> None:
@@ -53,10 +111,13 @@ def _forget_exclusion(kind: str, scope: str, name: str) -> None:
 # ---------------------------------------------------------------- 规则
 
 
-def delete_rule(scope: str, name: str) -> dict:
-    """删除某个作用域下的规则文件。"""
+def delete_rule(scope: str, name: str, op_id: str | None = None) -> dict:
+    """删除某个作用域下的规则文件（身份：作用域 + 文件名）。"""
     if scope not in ("global", "workspace"):
         raise DeleteError("Built-in rules are read-only.")
+    replayed = _replay(op_id)
+    if replayed is not None:
+        return replayed
     directory = scope_root(scope) / "rules"
     plain = str(name or "")
     if not plain or Path(plain).name != plain:
@@ -64,7 +125,7 @@ def delete_rule(scope: str, name: str) -> dict:
     path = directory / plain
     if path.suffix.lower() != ".md":
         raise DeleteError(f"Not a rule file: {name}")
-    if not _inside(path, directory):
+    if not _inside(path, directory) or _is_link(path):
         raise DeleteError(f"Rule is outside {directory}: {name}")
     if not path.is_file():
         raise DeleteError(f"Rule no longer exists: {name}")
@@ -73,7 +134,15 @@ def delete_rule(scope: str, name: str) -> dict:
     except OSError as exc:
         raise DeleteError(f"Cannot delete {path.name}: {exc}") from exc
     _forget_exclusion("rules", scope, path.name)
-    return {"kind": "rule", "scope": scope, "name": path.name, "path": str(path)}
+    return _remember(
+        op_id,
+        {
+            "kind": "rule",
+            "scope": scope,
+            "name": path.name,
+            "target": str(path),
+        },
+    )
 
 
 # ---------------------------------------------------------------- 技能
@@ -93,18 +162,6 @@ def _declared_name(folder: Path) -> str:
         if line.lower().startswith("name:"):
             return line.split(":", 1)[1].strip().strip("\"'")
     return ""
-
-
-def find_skill_dir(scope: str, name: str) -> Path:
-    """按展示名找技能目录：文件夹名优先，其次 frontmatter 里的 name。"""
-    directory = scope_root(scope) / "skills"
-    for folder, path in skill_dirs(directory).items():
-        if folder == name:
-            return path
-    for _folder, path in skill_dirs(directory).items():
-        if _declared_name(path) == name:
-            return path
-    raise DeleteError(f"Skill not found: {name}")
 
 
 def _force_remove_windows(func, target: Path, error) -> None:
@@ -130,19 +187,67 @@ def _remove_tree(path: Path) -> None:
         shutil.rmtree(path, onerror=legacy)
 
 
-def delete_skill(scope: str, name: str) -> dict:
-    """删除整个技能目录。"""
-    if scope == "builtin" or name in LOCKED_SKILLS:
+def _skill_directory(scope: str) -> Path:
+    return scope_root(scope) / "skills"
+
+
+def _check_skill_target(scope: str, relative_path: str) -> Path:
+    """把相对路径解析成一个「确认可以整个删掉」的技能目录。
+
+    拒绝的东西：builtin 作用域、作用域根目录本身、``..``/绝对路径越界、
+    符号链接或 junction、没有 ``SKILL.md`` 的目录。根目录下出现 ``SKILL.md``
+    时 ``skill_dirs`` 会把根目录也当成一个技能，这里必须拦住。
+    """
+    if scope == "builtin":
         raise DeleteError("Built-in skills are read-only.")
-    path = find_skill_dir(scope, name)
+    raw = str(relative_path or "").replace("\\", "/").strip("/")
+    if not raw or raw in (".", ".."):
+        raise DeleteError("Refusing to delete the skills root.")
+    rel = Path(raw)
+    if rel.is_absolute() or any(part in ("..", ".") for part in rel.parts):
+        raise DeleteError(f"Invalid skill path: {relative_path}")
+    directory = _skill_directory(scope)
+    path = directory / rel
+    if path.resolve() == directory.resolve():
+        raise DeleteError("Refusing to delete the skills root.")
+    if not _inside(path, directory):
+        raise DeleteError(f"Skill is outside {directory}: {relative_path}")
     if _inside(path, BUILTIN_DIR):
         raise DeleteError("Built-in skills are read-only.")
+    if path.name in LOCKED_SKILLS:
+        raise DeleteError("Built-in skills are read-only.")
+    if _is_link(path):
+        raise DeleteError(f"Skill is a link, not a directory: {relative_path}")
+    if not path.is_dir() or not (path / "SKILL.md").is_file():
+        raise StaleTarget(f"Skill no longer exists: {relative_path}")
+    return path
+
+
+def delete_skill(
+    scope: str,
+    relative_path: str,
+    op_id: str | None = None,
+) -> dict:
+    """删除整个技能目录（身份：作用域 + 相对技能根的路径）。"""
+    replayed = _replay(op_id)
+    if replayed is not None:
+        return replayed
+    path = _check_skill_target(scope, relative_path)
     try:
         _remove_tree(path)
     except OSError as exc:
         raise DeleteError(f"Cannot delete {path.name}: {exc}") from exc
     _forget_exclusion("skills", scope, path.name)
-    return {"kind": "skill", "scope": scope, "name": path.name, "path": str(path)}
+    return _remember(
+        op_id,
+        {
+            "kind": "skill",
+            "scope": scope,
+            "name": path.name,
+            "relative_path": relative_path,
+            "target": str(path),
+        },
+    )
 
 
 # ---------------------------------------------------------------- 记忆
@@ -166,62 +271,137 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _drop_block(text: str, index: int) -> tuple[str, str]:
-    """删掉第 ``index`` 个 ``## `` 小节，返回 (标题, 新全文)。"""
-    lines = text.splitlines()
-    starts = [number for number, line in enumerate(lines) if line.startswith("## ")]
-    if not starts:
-        raise DeleteError("Nothing to delete in this file.")
-    if not 0 <= index < len(starts):
-        raise DeleteError("That entry no longer exists.")
-    heading = lines[starts[index]][3:].strip()
-    prefix = "\n".join(lines[: starts[0]]).strip("\n")
-    chunks: list[list[str]] = []
-    for number, start in enumerate(starts):
-        stop = starts[number + 1] if number + 1 < len(starts) else len(lines)
-        chunks.append(lines[start:stop])
-    del chunks[index]
-    parts = [prefix] + ["\n".join(chunk).strip("\n") for chunk in chunks]
-    body = "\n\n".join(part for part in parts if part.strip())
-    return heading, body + ("\n" if body else "")
+def digest(text: str) -> str:
+    """内容指纹：describe 与删除算的是同一份字节，用来发现目标已被改动。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _delete_block(path: Path, index: int) -> str:
+def split_blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """按 ``## 标题`` 切块，返回 (首个标题之前的前缀, [(标题, 整块原文)])。
+
+    整块原文包含标题行和正文，删除后按原顺序拼回去，不用重新排版。
+    """
+    prefix: list[str] = []
+    blocks: list[tuple[str, list[str]]] = []
+    heading: str | None = None
+    body: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if heading is not None:
+                blocks.append((heading, body))
+            heading = line[3:].strip()
+            body = [line]
+        elif heading is None:
+            prefix.append(line)
+        else:
+            body.append(line)
+    if heading is not None:
+        blocks.append((heading, body))
+    return "\n".join(prefix).strip("\n"), [
+        (name, "\n".join(lines).strip("\n")) for name, lines in blocks
+    ]
+
+
+def block_id(block_text: str) -> str:
+    """块标识：整块内容的指纹，和位置无关，重排/插入别的块都不会指错。"""
+    return digest(block_text)
+
+
+def _drop_block(text: str, wanted: str) -> tuple[str, str]:
+    """删掉指纹为 ``wanted`` 的那一块，返回 (标题, 新全文)。"""
+    prefix, blocks = split_blocks(text)
+    matches = [index for index, (_name, body) in enumerate(blocks) if block_id(body) == wanted]
+    if not matches:
+        raise StaleTarget("That entry changed or no longer exists; refresh the list.")
+    if len(matches) > 1:  # 内容完全相同的两块：按第一个匹配删，仍是确定目标
+        matches = matches[:1]
+    index = matches[0]
+    heading = blocks[index][0]
+    kept = [body for number, (_name, body) in enumerate(blocks) if number != index]
+    parts = [prefix] + kept
+    body_text = "\n\n".join(part for part in parts if part.strip())
+    return heading, body_text + ("\n" if body_text else "")
+
+
+def _memory_path(kind: str) -> Path:
+    name = "MEMORY.md" if kind == "entry" else "LESSONS.md"
+    return memory_root() / name
+
+
+def _delete_block(kind: str, version: str | None, block: str | None) -> tuple[Path, str]:
+    path = _memory_path(kind)
     if not path.is_file():
-        raise DeleteError(f"{path.name} does not exist.")
+        raise StaleTarget(f"{path.name} no longer exists.")
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise DeleteError(f"Cannot read {path.name}: {exc}") from exc
-    heading, updated = _drop_block(text, index)
+    if version and digest(text) != version:
+        raise StaleTarget(f"{path.name} changed since the list was loaded.")
+    heading, updated = _drop_block(text, str(block or ""))
     try:
         _atomic_write(path, updated)
     except OSError as exc:
         raise DeleteError(f"Cannot write {path.name}: {exc}") from exc
-    return heading
+    return path, heading
 
 
-def delete_memory(kind: str, index: int) -> dict:
-    """删除一条记忆：``entry`` / ``lesson`` 改 MD 块，``log`` 删整份文件。"""
-    if kind in ("entry", "memory_entry"):
-        path = memory_root() / "MEMORY.md"
-        heading = _delete_block(path, index)
-        return {"kind": "entry", "name": heading, "path": str(path)}
-    if kind in ("lesson", "memory_lesson"):
-        path = memory_root() / "LESSONS.md"
-        heading = _delete_block(path, index)
-        return {"kind": "lesson", "name": heading, "path": str(path)}
-    if kind in ("log", "memory_log"):
+def delete_memory(
+    kind: str,
+    *,
+    name: str | None = None,
+    version: str | None = None,
+    block: str | None = None,
+    op_id: str | None = None,
+) -> dict:
+    """删除一条记忆：``entry`` / ``lesson`` 按「文件版本 + 块标识」，``log`` 按文件名。"""
+    replayed = _replay(op_id)
+    if replayed is not None:
+        return replayed
+    clean = str(kind or "").removeprefix("memory_")
+    if clean in ("entry", "lesson"):
+        path, heading = _delete_block(clean, version, block)
+        return _remember(
+            op_id,
+            {
+                "kind": clean,
+                "name": heading,
+                "target": str(path),
+                "version": digest(path.read_text(encoding="utf-8")),
+            },
+        )
+    if clean == "log":
         directory = memory_root() / "memory"
-        files = sorted(directory.glob("*.md"), reverse=True) if directory.is_dir() else []
-        if not 0 <= index < len(files):
-            raise DeleteError("That daily log no longer exists.")
-        path = files[index]
-        if not _inside(path, directory):
-            raise DeleteError(f"Log is outside {directory}: {path.name}")
+        plain = str(name or "")
+        if not plain or Path(plain).name != plain or not plain.endswith(".md"):
+            raise DeleteError(f"Invalid log name: {name}")
+        path = directory / plain
+        if not _inside(path, directory) or _is_link(path):
+            raise DeleteError(f"Log is outside {directory}: {name}")
+        if not path.is_file():
+            raise StaleTarget(f"Daily log no longer exists: {name}")
         try:
             path.unlink()
         except OSError as exc:
             raise DeleteError(f"Cannot delete {path.name}: {exc}") from exc
-        return {"kind": "log", "name": path.name, "path": str(path)}
+        return _remember(
+            op_id,
+            {
+                "kind": "log",
+                "name": path.name,
+                "target": str(path),
+            },
+        )
     raise DeleteError(f"Unknown memory kind: {kind}")
+
+
+__all__: list[Any] = [
+    "DeleteError",
+    "StaleTarget",
+    "block_id",
+    "delete_memory",
+    "delete_rule",
+    "delete_skill",
+    "digest",
+    "split_blocks",
+]
