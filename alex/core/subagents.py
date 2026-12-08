@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from agentscope.agent import Agent, ReActConfig
+from agentscope.agent import ReActConfig
 from agentscope.message import TextBlock, UserMsg
 from agentscope.permission import (
     PermissionBehavior,
@@ -44,15 +44,17 @@ from alex.config import (
     ROOT,
     data_path,
     iteration_limit,
-    load_rules,
     workspace_path,
 )
+from alex.core.cached_agent import CacheFriendlyAgent
 from alex.core.compaction import context_config
 from alex.core.permissions import (
     ConfirmationMiddleware,
     PermissionGate,
     resolve_permission_mode,
 )
+from alex.core.rules import RulesMiddleware
+from alex.core.stable_toolkit import StableToolkit
 from alex.core.tool_chunks import error_chunk
 from alex.core.tools import Cmd, CompactGrep, WebSearch
 
@@ -166,15 +168,21 @@ def build_subagent_tools(
 
 
 def _system_prompt(
-    description: str,
     workspace,
     has_skills: bool = False,
     has_mcp: bool = False,
 ) -> str:
+    """子代理的 system prompt：只放跨派发不变的内容。
+
+    ``description`` 是每次调用都不同的短标签，曾经插在这里的第二行，导致每个
+    子代理的 system prompt 在约第 40 个 token 处就分叉，后面几千 token 的规则和
+    技能清单永远拿不到缓存复用。现在它跟着任务正文走首条 user 消息，system 对
+    同一套装配（同工作区、同技能、同规则）逐字节一致。
+    """
     parts = [
         "You are a subagent dispatched by Alex.",
-        "Your role and task are defined by the parent agent in the task "
-        "prompt below; follow it exactly.",
+        "Your role and task are defined by the parent agent in the first "
+        "user message; follow it exactly.",
         f"Workspace: {workspace}",
         "You have full tool access: read, write, edit and search files, run "
         "commands, and search the web. Prefer dedicated tools over shell "
@@ -185,8 +193,6 @@ def _system_prompt(
         "needs: concrete findings, file paths and any changes you made. "
         "Skip progress narration.",
     ]
-    if description:
-        parts.insert(2, f"Task label: {description}")
     if has_skills:
         parts.append(
             "Skills are available through the Skill tool. When the task "
@@ -197,9 +203,8 @@ def _system_prompt(
             "MCP tools from the configured servers are available alongside "
             "the built-in tools; use them when the task needs them."
         )
-    rules = load_rules()
-    if rules:
-        parts.append(f"<rules>\n{rules}\n</rules>")
+    # 规则不放这里：框架会把技能清单追加在 system 之后，规则必须排在它后面，
+    # 否则改规则会连带技能清单失效。子代理同样用 RulesMiddleware 补最后一段。
     return "\n".join(parts)
 
 
@@ -408,7 +413,7 @@ levels: main agent + one sub agent).
         )
         loaders = list(basic.skills_or_loaders) if basic is not None else []
         mcps = list(basic.mcps) if basic is not None else []
-        toolkit = Toolkit(
+        toolkit = StableToolkit(
             tools=build_subagent_tools(self._backend, workspace),
             skills_or_loaders=loaders or None,
             mcps=mcps or None,
@@ -418,15 +423,20 @@ levels: main agent + one sub agent).
             CONFIG.get("permission_mode", "accept")
         )
         model_cfg = CONFIG["model"]
-        agent = Agent(
+        # 子代理没有"轮末"可挂，压缩仍然留在推理前；图片裁剪照样用滞回，
+        # 它和主 agent 共用同一份 agent 子类。
+        agent = CacheFriendlyAgent(
             name="subagent",
             system_prompt=_system_prompt(
-                description, workspace, bool(loaders), bool(mcps)
+                workspace, bool(loaders), bool(mcps)
             ),
             model=self._model,
             toolkit=toolkit,
             state=state,
-            middlewares=[ConfirmationMiddleware(self._gate)],
+            middlewares=[
+                ConfirmationMiddleware(self._gate),
+                RulesMiddleware(),
+            ],
             context_config=context_config(
                 model_cfg.get("context_trigger_ratio", 0.8)
             ),
@@ -436,7 +446,12 @@ levels: main agent + one sub agent).
                 ),
             ),
         )
-        msg = UserMsg(name="user", content=prompt)
+        # 任务标签跟正文一起进首条 user 消息：system prompt 只放跨派发不变的内容，
+        # 否则每次派发的前缀都不同（见 _system_prompt 的说明）。
+        instruction = (
+            f"Task label: {description}\n\n{prompt}" if description else prompt
+        )
+        msg = UserMsg(name="user", content=instruction)
         coalescer = _DeltaCoalescer(emit)
         text_parts: list[str] = []
         tool_started: dict[str, float] = {}

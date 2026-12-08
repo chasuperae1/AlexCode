@@ -13,6 +13,7 @@ from typing import Any
 
 from alex.config import CONFIG, ROOT, data_path, workspace_path
 from alex.core.ai_errors import classify, describe
+from alex.core.delegation import policy_hint
 from alex.core.images import build_user_message
 from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
@@ -239,8 +240,11 @@ class ReplyMixin:
         if events is not None:
             return events
         if attempt_no == 1:
+            # 派发策略只追加在本轮消息末尾：system prompt 和工具集都不动，
+            # 前缀缓存全程可命中，代价只有这几十个 token
+            prompt = f"{content}\n\n{policy_hint()}" if content else policy_hint()
             return self.agent.reply_stream(
-                build_user_message(content, images, vision=self._model_supports_vision()),
+                build_user_message(prompt, images, vision=self._model_supports_vision()),
                 yield_final_msg=True,
             )
         return self.agent.reply_stream(None, yield_final_msg=True)
@@ -495,6 +499,10 @@ class ReplyMixin:
                 await self._record_checkpoint(run, content, stats)
             except Exception:  # 检查点失败只影响 diff 卡，不阻断收尾
                 pass
+        if not run.interrupted:
+            # 压缩挪到轮末：这时上一轮的前缀刚写进缓存，摘要请求基本全命中；
+            # 留在轮首做的话，摘要 + 压缩后的新前缀都要重新预热。
+            await self.compact_at_turn_end()
 
     def _release_turn(self) -> None:
         """放行下一轮：这是清洁点，之后再没有本轮的写操作排着队。"""

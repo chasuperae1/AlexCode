@@ -19,6 +19,7 @@ from alex.session.common import (  # noqa: F401
     _format_tokens,
 )
 from alex.session.core import CoreMixin
+from alex.session.deletion import DeletionMixin
 from alex.session.goal import GoalMixin
 from alex.session.history import HistoryMixin
 from alex.session.info import InfoMixin
@@ -36,6 +37,7 @@ class AgentSession(
     ToolsMixin,
     HistoryMixin,
     WorkspaceMixin,
+    DeletionMixin,
     InfoMixin,
 ):
     """一次对话的会话内核（原 ``alex.session.AgentSession``）。"""

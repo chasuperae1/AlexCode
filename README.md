@@ -28,7 +28,7 @@ Built on [AgentScope](https://github.com/agentscope-ai/agentscope) and
 | **Model retries** | Transient failures (429 / 5xx / dropped streams) are retried up to 10 times with exponential backoff and `retry-after` support; the status bar shows `Retrying n/10 in Ns · reason`, and a stream that already printed text is never replayed |
 | **Finishing the job** | Same rule as opencode: when a compaction happens mid-turn, the model is nudged with `Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.` — once per compaction, no task-list enforcement. `model.continue_mode: "tasks"` switches to the stricter variant (keep going while the list has `pending` / `in_progress`, up to `max_auto_continues`) |
 | **MCP** | Connects to local/remote servers from `config/mcp_servers.json` concurrently with a per-server timeout; a failing server is reported, not fatal, and a dropped pipe is reconnected once |
-| **Skills / rules** | `skills/*/SKILL.md` is loaded on demand, `rules/*.md` is injected into the system prompt; both can be toggled in Settings |
+| **Skills / rules** | `skills/*/SKILL.md` is loaded on demand, `rules/*.md` is injected into the system prompt; both can be toggled and deleted in Settings, next to memory entries |
 | **Snapshots** | A workspace snapshot per turn; click a past message to restore files and conversation to that moment |
 | **Five themes** | Crimson / Dark / Light / Mono / Ember — pick one on the Settings → Preference card, or cycle with `Ctrl+T`; the choice is persisted |
 | **Image input** | `/image <path>`, a pasted image path, or `Ctrl+V` to grab a screenshot from the clipboard |
@@ -55,7 +55,11 @@ Built on [AgentScope](https://github.com/agentscope-ai/agentscope) and
 ## Quick start
 
 Python 3.10+ is required (3.11–3.13 recommended). The default model is DeepSeek, so you need
-an API key.
+an API key. The `Grep` tool needs `ripgrep`: on Windows run
+`winget install BurntSushi.ripgrep.MSVC` (macOS `brew install ripgrep`, Debian/Ubuntu
+`apt install ripgrep`). AlexCode resolves the binary from PATH, `tools/rg.exe`, the
+`ALEXCODE_RG` variable, and the usual winget/scoop/chocolatey locations, so an already
+running install is picked up without a PATH refresh.
 
 ```powershell
 git clone https://github.com/chasuperae1/AlexCode.git
@@ -225,10 +229,11 @@ new workspace its own `MEMORY.md`, `LESSONS.md` and daily logs instead of sharin
 |---|---|---|---|
 | `/model` | Pick model and reasoning effort | `/queue` | Run several tasks sequentially |
 | `/permission` | Switch permission mode | `/goal` | Goal mode (execute + verify loop) |
-| `/settings` | Settings (Tokens/Rules/Skills/MCP/Memory/Preference) | `/image` | Send an image |
-| `/cd` | Change workspace | `/compact` | Compact context manually |
-| `/reload` | Reload config, skills, rules, MCP | `/init memory` | Clear long-term memory |
-| `/help` | Command cheat sheet | `/clear` | Clear the current session |
+| `/subagent` | Sub-agent policy: `off` / `balanced` / `always` | `/image` | Send an image |
+| `/settings` | Settings (Tokens/Rules/Skills/MCP/Memory/Preference) | `/compact` | Compact context manually |
+| `/cd` | Change workspace | `/init memory` | Clear long-term memory |
+| `/reload` | Reload config, skills, rules, MCP | `/clear` | Clear the current session |
+| `/help` | Command cheat sheet |  |  |
 | `/exit` | Quit |  |  |
 
 Keys: `Enter` sends, `Shift+Enter` newline, `Ctrl+T` cycles themes, `Ctrl+L` clears,

@@ -7,6 +7,12 @@ Semantic Versioning.
 
 ### Changed
 
+- The `Grep` tool now resolves `ripgrep` itself instead of assuming `rg` is on PATH: it checks
+  `ALEXCODE_RG`, `tools/rg.exe`, PATH, then the winget / scoop / chocolatey install locations.
+  A missing binary now raises a one-line install hint (`winget install
+  BurntSushi.ripgrep.MSVC`) rather than the opaque `WinError 2`, so Windows sessions no longer
+  burn turns retrying Grep or fall back to `findstr`.
+
 - Context compaction now uses opencode's checkpoint prompt and format: one Markdown summary with
   `Objective` / `Requirements` / `Decisions` / `Work State` / `Next Move` / `Relevant Files` /
   `Important Context` headings, injected as
@@ -15,6 +21,19 @@ Semantic Versioning.
   sub-agents, and manual `/compact`.
 
 ### Added
+
+- Settings can delete rules, skills and memory in place: `✕` sits at the right edge of each
+  row, built-in or locked items show `⊘` instead, and a confirmation dialog with `Cancel`
+  focused guards every removal (`Del` works from the row too). Removing a rule or skill also
+  drops its exclusion entry, removing a memory block leaves the rest of the file intact, and
+  the current section refreshes in place afterwards (the settings page is never closed and
+  reopened, so confirming a delete no longer flashes back to the chat screen).
+
+- `/subagent` sets how readily the main agent delegates work: `off` / `balanced` (default) /
+  `always`, persisted as `subagent_level`. The policy is a single short line appended to the end
+  of each turn's user message rather than an edit to the system prompt or tool set: the cached
+  prefix stays valid, the setting applies from the next turn, and no agent rebuild is needed.
+  The top bar only shows `sub · <level>` when it differs from the default.
 
 - Long tasks no longer stop at the first "here is what I did" message, using the same rule as
   opencode: when a compaction happens mid-turn and the model then wraps up, the end-of-turn event

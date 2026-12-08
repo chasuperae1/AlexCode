@@ -9,6 +9,8 @@ from typing import Any
 
 
 
+from alex.config import CONFIG
+
 from alex.session.common import (
     GOAL_RESTATEMENT_PROMPT,
     GoalRestatement,
@@ -248,6 +250,8 @@ class GoalPipelineMixin:
             row["seconds"] = time.monotonic() - state["verify_started"]
         state["last_result"] = verdict
         state["last_verdict_message"] = message
+        # 有过完整一轮（执行 + 验收）就算翻篇，出错续轮的额度重新给
+        state["error_retries"] = 0
         extra: dict[str, Any] = {}
         if message and not state.get("verifier_spoke"):
             # 验收者只出了结构化判定、没有正文：补一行结论，别让角色行空着。
@@ -334,11 +338,19 @@ class GoalPipelineMixin:
             raise
         except Exception as exc:
             state = self._goal_state
+            # 轮次之外还有一层"请求级重试"（每轮内部还会按 retry_attempts 重试），
+            # 两层叠加就是以前那种跑不完的重试链条。这里单独限死出错自动续轮的
+            # 次数（goal_error_retries，默认 1）：超出就直接判失败，把错误写进
+            # 最终消息，让用户自己决定要不要再来一次。
+            error_limit = max(0, int(CONFIG["model"].get("goal_error_retries", 1)))
+            retried = int((state or {}).get("error_retries") or 0)
             if (
                 state is not None
                 and not self._stopping
                 and int(state["round"]) < int(state["max_iters"])
+                and retried < error_limit
             ):
+                state["error_retries"] = retried + 1
                 self._advance_after_error(state, exc)
                 self._schedule_goal_retry()
                 raise

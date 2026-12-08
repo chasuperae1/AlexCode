@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import re
+import shutil
 from typing import Any, Awaitable, Callable
 
 from agentscope.message import TextBlock
@@ -86,7 +88,12 @@ Setting deleted permanently removes the task."""
 
 
 class CompactGrep(Grep):
-    """Grep 的精简描述：保留搜索语义，删掉重复的示例和别名说明。"""
+    """Grep 的精简描述 + 自己找 ripgrep：保留搜索语义，删掉重复的示例和别名说明。
+
+    agentscope 直接执行 ``rg``，Windows 上没装或 PATH 没刷新时只会报
+    ``WinError 2``。这里先按常见安装位置解析出绝对路径，找不到再给出
+    可执行的安装提示，避免模型把轮次浪费在反复重试上。
+    """
 
     description: str = """Search file contents with ripgrep. Prefer this over shell grep.
 
@@ -95,6 +102,101 @@ class CompactGrep(Grep):
 - glob / type: filter files; -A / -B / -C / context: show surrounding lines
 - i: case-insensitive; multiline: let . match newlines
 - head_limit / offset: cap and page the result set"""
+
+    async def _run_ripgrep(
+        self,
+        args: list[str],
+        search_path: str,
+        timeout: int = 30,
+    ) -> list[str]:
+        """与父类同一套参数与输出，只把命令首项换成解析到的绝对路径。"""
+        from agentscope.tool._builtin._grep import RipgrepTimeoutError
+
+        binary = resolve_ripgrep()
+        if binary is None:
+            raise RuntimeError(
+                "ripgrep (rg) is not installed. Install it with "
+                "`winget install BurntSushi.ripgrep.MSVC` on Windows (or "
+                "`brew install ripgrep` / `apt install ripgrep`), then "
+                "restart AlexCode. A bundled copy at tools/rg.exe or the "
+                "ALEXCODE_RG environment variable also works."
+            )
+
+        result = await self._backend.exec_shell(
+            [binary, "--no-config", *args, "--", search_path],
+            timeout=float(timeout),
+        )
+
+        if result.exit_code == -1 and result.stderr == b"timed out":
+            raise RipgrepTimeoutError(
+                f"Ripgrep search timed out after {timeout} seconds. "
+                "Try searching a more specific path or pattern.",
+                [],
+            )
+
+        if result.exit_code not in (0, 1):
+            error_msg = result.stderr.decode(
+                "utf-8", errors="ignore"
+            ).strip()
+            raise RuntimeError(
+                f"ripgrep error (code {result.exit_code}): {error_msg}"
+            )
+
+        raw = result.stdout.decode("utf-8", errors="ignore")
+        if not raw:
+            return []
+        return [
+            line.rstrip("\r") for line in raw.removesuffix("\n").split("\n")
+        ]
+
+
+def resolve_ripgrep() -> str | None:
+    """按「环境变量 → 仓库自带 → PATH → 常见安装目录」的顺序找 rg。"""
+    name = "rg.exe" if os.name == "nt" else "rg"
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    candidates: list[str | None] = [
+        os.environ.get("ALEXCODE_RG"),
+        os.path.join(root, "tools", name),
+        os.path.join(root, "tools", "rg", name),
+        shutil.which("rg"),
+    ]
+
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        profile = os.environ.get("USERPROFILE", "")
+        programs = os.environ.get("ProgramFiles", "")
+        candidates.extend(
+            [
+                os.path.join(local, "Microsoft", "WinGet", "Links", name),
+                os.path.join(programs, "ripgrep", name),
+                os.path.join(profile, "scoop", "shims", name),
+                os.path.join(
+                    os.environ.get("ProgramData", ""),
+                    "chocolatey",
+                    "bin",
+                    name,
+                ),
+            ]
+        )
+        # winget 的 zip 包直接解压到 Packages 下，没有 Links 别名时靠通配找
+        candidates.extend(
+            glob.glob(
+                os.path.join(
+                    local,
+                    "Microsoft",
+                    "WinGet",
+                    "Packages",
+                    "BurntSushi.ripgrep*",
+                    "*",
+                    name,
+                )
+            )
+        )
+
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 class Cmd(ToolBase):

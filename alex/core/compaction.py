@@ -100,11 +100,23 @@ class CompactionSummary(BaseModel):
     )
 
 
-def context_config(trigger_ratio: float = 0.8) -> ContextConfig:
-    """构造与 opencode 同口径的压缩配置，供主 agent 与子 agent 共用。"""
+def context_config(
+    trigger_ratio: float = 0.8,
+    buffer_ratio: float | None = None,
+) -> ContextConfig:
+    """构造与 opencode 同口径的压缩配置，供主 agent 与子 agent 共用。
+
+    ``trigger_ratio`` 是**框架硬阈值**：超过它，框架会在下一次推理前自动压缩。
+    主 agent 会把它抬到 0.9，把常规压缩挪到轮末（缓存还热的时候），这个值只剩
+    兜底作用；``buffer_ratio`` 让框架的"快到阈值了"提示与我们真正的压缩点对齐。
+    """
+    kwargs: dict = {}
+    if buffer_ratio is not None:
+        kwargs["context_buffer_ratio"] = buffer_ratio
     return ContextConfig(
         trigger_ratio=trigger_ratio,
         compression_prompt=COMPRESSION_PROMPT,
         summary_schema=CompactionSummary.model_json_schema(),
         summary_template=CHECKPOINT_TEMPLATE,
+        **kwargs,
     )

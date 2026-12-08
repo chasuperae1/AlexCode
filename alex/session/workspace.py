@@ -21,7 +21,7 @@ from alex.config import (
     toggle_key,
     workspace_path,
 )
-from alex.core import reasoning
+from alex.core import delegation, reasoning
 from alex.core.mcp import last_failures
 from alex.core.snapshots import SnapshotStore
 
@@ -173,6 +173,24 @@ class WorkspaceMixin:
         if self.agent is not None:
             self.agent.state.permission_context.mode = resolve_permission_mode(mode)
         await self._update_meta()
+
+    def subagent_catalog(self) -> list[dict[str, Any]]:
+        """给 /subagent 弹窗使用的三档派发策略。"""
+        return delegation.catalog()
+
+    async def set_subagent_level(self, level: str) -> dict[str, Any]:
+        """切档只写配置：策略句在本轮用户消息末尾，不需要重建 agent。"""
+        item = delegation.resolve_level(level)
+        if item is None:
+            available = ", ".join(row["id"] for row in delegation.LEVELS)
+            raise SessionError(
+                "not_ready",
+                f"Unknown sub-agent level {level}; choose one of: {available}",
+            )
+        CONFIG[delegation.CONFIG_KEY] = item["id"]
+        save_config()
+        await self._update_meta()
+        return {"id": item["id"], "label": item["label"]}
 
     async def model_catalog(self) -> list[dict[str, Any]]:
         """给 /model 弹窗使用的模型与思考档位。"""

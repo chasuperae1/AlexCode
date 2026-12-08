@@ -15,6 +15,7 @@ from alex.settings.memory import MemoryMixin
 from alex.settings.sections import SectionsMixin
 from alex.settings.style import SETTINGS_CSS
 from alex.settings.widgets import (
+    DeleteButton,
     MemoryRow,
     ModeSwitch,
     StatusDot,
@@ -40,6 +41,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         Binding("up", "focus_prev_item", "Previous item", priority=True, show=False),
         Binding("pagedown", "page_down", "Page down", show=False),
         Binding("pageup", "page_up", "Page up", show=False),
+        Binding("delete", "delete_current", "Delete", show=False, priority=True),
     ]
 
     def __init__(
@@ -48,10 +50,27 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         *,
         on_visibility_change=None,
         on_display_mode_change=None,
+        on_delete=None,
         theme: str = DEFAULT_THEME,
+        initial_section: str = "",
     ) -> None:
         super().__init__()
         self._sections = data.sections or [("empty", "Settings", "No settings.")]
+        self._initial_section = (
+            next(
+                (
+                    key
+                    for key, _label, _body in self._sections
+                    if key == initial_section
+                ),
+                self._sections[0][0],
+            )
+            if initial_section
+            else self._sections[0][0]
+        )
+        self._on_delete = on_delete
+        self._deleted_kinds: set[str] = set()
+        self._delete_pending = False
         self._bodies = {item[0]: item[2] for item in self._sections}
         self._skills = list(data.skills)
         self._rules = list(data.rules)
@@ -104,8 +123,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._refresh_display_mode()
         self._refresh_notify_switch()
         self._refresh_theme_switch()
-        self._set_active(self._sections[0][0])
-        self._show(self._sections[0][0])
+        self._set_active(self._initial_section)
+        self._show(self._initial_section)
         # 主题可能在别处被换掉（Ctrl+T 仍可用），换完要重刷这一页开关的配色
         self.app.theme_changed_signal.subscribe(self, self._on_app_theme_changed)
 
@@ -116,6 +135,9 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
 
     def _on_app_theme_changed(self, theme) -> None:
         """主题真正生效之后再重刷：此刻 ``current_theme`` 已是新配色。"""
+        if not self.is_mounted:
+            # 信号可能排在卸载之后，这时开关已经不在 DOM 里
+            return
         name = str(getattr(theme, "name", "") or "")
         if name in THEMES:
             self._theme = name
@@ -443,12 +465,12 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
     def _hint(self, section_id: str) -> str:
         if section_id == "skills":
             return (
-                "↑/↓ select · Space toggle · ⛶ or click card to read · "
+                "↑/↓ select · Space toggle · Enter read · Del delete · "
                 "←/→ category · Esc close"
             )
         if section_id == "rules":
             return (
-                "↑/↓ select · Space toggle · ⛶ or click card to read · "
+                "↑/↓ select · Space toggle · Enter read · Del delete · "
                 "←/→ category · Esc close"
             )
         if section_id == "mcp":
@@ -458,7 +480,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
             )
         if section_id == "memory":
             return (
-                "↑/↓ select · Enter or ⛶ read · ←/→ category · Esc close"
+                "↑/↓ select · Enter read · Del delete · "
+                "←/→ category · Esc close"
             )
         if section_id == "tokens":
             return "↑/↓ scroll · ←/→ category · Esc close"
@@ -495,3 +518,78 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
             return
         self.dismiss(True if self._dirty else None)
 
+    @property
+    def current_section(self) -> str:
+        """当前分类 id；重开设置页时用它回到同一页。"""
+        return self._current_section()
+
+    @property
+    def deleted_kinds(self) -> set[str]:
+        """本次打开期间删过的类别（skill / rule / memory）。"""
+        return set(self._deleted_kinds)
+
+    async def apply_payload(self, payload: dict) -> None:
+        """删除后就地换掉数据与列表，避免关页重开时闪回聊天区。"""
+        data = SettingsData.from_payload(
+            payload, display_mode=self._display_mode
+        )
+        self._skills = list(data.skills)
+        self._rules = list(data.rules)
+        self._skill_scopes = list(data.skill_scopes)
+        self._rule_scopes = list(data.rule_scopes)
+        self._skill_details = dict(data.skill_details)
+        self._rule_details = dict(data.rule_details)
+        self._memory = dict(data.memory)
+
+        section = self._current_section()
+        target = {
+            "rules": ("#settings-rule-list", self._compose_rules),
+            "skills": ("#settings-skill-list", self._compose_skills),
+            "memory": ("#settings-memory", self._compose_memory),
+        }.get(section)
+        if target is None:
+            return
+
+        selector, compose = target
+        content = self.query_one("#settings-content", VerticalScroll)
+        offset = content.scroll_y
+        container = self.query_one(selector)
+        await container.remove_children()
+        await container.mount_compose(compose())
+        # 新挂上的下拉框要重新记一遍基线，否则首次 Changed 会被当成用户操作
+        for select in self.query(Select):
+            self._select_values[select.id or ""] = str(select.value)
+        self._update_badges(section)
+        self.query_one("#settings-hint", Static).update(self._hint(section))
+        # 重建会带走原来的焦点，顺手把焦点放回第一条，键盘操作不用再点一下
+        focusables = [
+            *container.query(StatusDot),
+            *container.query(MemoryRow),
+        ]
+        if focusables:
+            focusables[0].focus()
+        content.scroll_to(y=offset, animate=False)
+
+    def action_delete_current(self) -> None:
+        """Delete 键：焦点在删除钮、行内任意控件或记忆行时都触发该行删除。"""
+        node = self.app.focused
+        while node is not None and node is not self:
+            if isinstance(node, DeleteButton):
+                node.press()
+                return
+            widget_id = getattr(node, "id", None) or ""
+            for prefix in ("skill", "rule"):
+                if widget_id.startswith(f"{prefix}-card-"):
+                    index = int(
+                        widget_id.removeprefix(f"{prefix}-card-")
+                    )
+                    self.query_one(
+                        f"#{prefix}-delete-{index}", DeleteButton
+                    ).press()
+                    return
+            if widget_id.startswith("memory-"):
+                buttons = node.query(DeleteButton)
+                if len(buttons):
+                    buttons.first().press()
+                    return
+            node = node.parent

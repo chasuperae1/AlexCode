@@ -263,3 +263,44 @@ class MemoryRow(Horizontal):
         event.stop()
         self.focus()
         self.post_message(self.Opened(self))
+
+
+class DeleteButton(Static):
+    """行尾删除按钮：锁定项显示 ⊘，其余显示 ✕ 并请求二次确认。"""
+
+    can_focus = True
+
+    BINDINGS = [
+        Binding("enter", "press", "Delete", show=False),
+        Binding("space", "press", "Delete", show=False),
+        Binding("delete", "press", "Delete", show=False),
+    ]
+
+    class Pressed(Message):
+        def __init__(self, button: "DeleteButton") -> None:
+            super().__init__()
+            self.button = button
+
+    def __init__(
+        self, *, id: str | None = None, locked: bool = False
+    ) -> None:
+        super().__init__("⊘" if locked else "✕", id=id, classes="settings-delete")
+        self.locked = locked
+        if locked:
+            self.can_focus = False
+            self.add_class("-locked")
+
+    def press(self) -> None:
+        if self.locked:
+            return
+        self.post_message(self.Pressed(self))
+
+    def action_press(self) -> None:
+        self.press()
+
+    def _on_click(self, event) -> None:
+        event.stop()
+        if self.locked:
+            return
+        self.focus()
+        self.press()

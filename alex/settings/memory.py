@@ -8,7 +8,7 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from alex.settings.constants import _format_size
-from alex.settings.widgets import MemoryRow
+from alex.settings.widgets import DeleteButton, MemoryRow
 
 
 class MemoryMixin:
@@ -78,6 +78,7 @@ class MemoryMixin:
                 classes="settings-memory-meta",
             )
             yield Static("⛶", classes="settings-memory-view")
+            yield DeleteButton(id=f"memory-entry-delete-{index}")
 
     def _memory_log_row(self, index: int, log: dict) -> ComposeResult:
         with MemoryRow(id=f"memory-log-{index}", classes="settings-memory-row"):
@@ -95,6 +96,7 @@ class MemoryMixin:
                 classes="settings-memory-meta",
             )
             yield Static("⛶", classes="settings-memory-view")
+            yield DeleteButton(id=f"memory-log-delete-{index}")
 
     def _memory_entries_label(self) -> str:
         total = len(self._memory.get("entries") or [])
@@ -116,6 +118,7 @@ class MemoryMixin:
                 classes="settings-memory-meta",
             )
             yield Static("⛶", classes="settings-memory-view")
+            yield DeleteButton(id=f"memory-lesson-delete-{index}")
 
     def _lessons_label(self) -> str:
         lessons = self._memory.get("lessons") or {}
@@ -185,5 +188,51 @@ class MemoryMixin:
         elif widget_id.startswith("memory-lesson-"):
             self._open_memory_lesson(
                 int(widget_id.removeprefix("memory-lesson-"))
+            )
+
+    # ------------------------------------------------------------ 删除
+
+    def _confirm_delete_memory(self, kind: str, index: int) -> None:
+        """记忆三类各一份确认文案：条目/课程改 MD，日志删整份文件。"""
+        if kind == "entry":
+            entries = self._memory.get("entries") or []
+            if not 0 <= index < len(entries):
+                return
+            title = str(entries[index].get("title") or "Untitled")
+            self._ask_delete(
+                "Delete memory entry?",
+                f"Workspace · MEMORY.md · {title}",
+                "This block is removed from MEMORY.md and the file is "
+                "rewritten. This cannot be undone.",
+                "Delete block",
+                {"kind": "memory_entry", "index": index},
+            )
+            return
+        if kind == "lesson":
+            items = (self._memory.get("lessons") or {}).get("items") or []
+            if not 0 <= index < len(items):
+                return
+            title = str(items[index].get("title") or "Lesson")
+            self._ask_delete(
+                "Delete lesson?",
+                f"Workspace · LESSONS.md · {title}",
+                "This lesson is removed from LESSONS.md and the file is "
+                "rewritten. This cannot be undone.",
+                "Delete block",
+                {"kind": "memory_lesson", "index": index},
+            )
+            return
+        if kind == "log":
+            logs = self._memory.get("logs") or []
+            if not 0 <= index < len(logs):
+                return
+            name = str(logs[index].get("name") or "log.md")
+            self._ask_delete(
+                "Delete daily log?",
+                f"Workspace · memory/{name}",
+                "The whole day's log file is deleted from disk. Long-term "
+                "memory and lessons are unaffected.",
+                "Delete file",
+                {"kind": "memory_log", "index": index},
             )
 

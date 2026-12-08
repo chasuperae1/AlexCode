@@ -15,7 +15,7 @@ from alex.config import (
     project_path,
     workspace_path,
 )
-from alex.core import reasoning
+from alex.core import delegation, reasoning
 from alex.core.snapshots import SnapshotError
 
 from alex.session.common import (
@@ -151,13 +151,18 @@ class HistoryMixin:
         return int(usage["used"])
 
     def _compaction_threshold(self, agent: Any | None = None) -> int:
-        """压缩触发点（tokens），与框架 ``trigger_ratio * context_size`` 一致。"""
+        """压缩触发点（tokens）。
+
+        ``context_config.trigger_ratio`` 现在是框架的兜底硬阈值（0.9），真正的
+        压缩点是轮末的 ``context_trigger_ratio``（默认 0.8）；界面显示的阈值、
+        压缩卡片里的读数都按后者，才和用户实际看到的时机一致。
+        """
         agent = self.agent if agent is None else agent
         if agent is None:
             return 0
         try:
-            cfg = agent.context_config
-            return int(cfg.trigger_ratio * agent.model.context_size)
+            ratio = float(CONFIG["model"].get("context_trigger_ratio", 0.8))
+            return int(ratio * agent.model.context_size)
         except Exception:
             return 0
 
@@ -315,6 +320,10 @@ class HistoryMixin:
         effort = reasoning.current_level(CONFIG["model"])
         mode = CONFIG.get("permission_mode", "accept")
         label = f"{name} · {effort} · {mode}" if effort else f"{name} · {mode}"
+        level = delegation.current_level()
+        if level != delegation.DEFAULT_LEVEL:
+            # 只有偏离默认档才显示，避免顶栏常驻噪声
+            label = f"{label} · sub {level}"
         if self._meta_base in {"", "Starting…"}:
             self._meta_base = label
         usage = await self._context_usage()
@@ -420,6 +429,48 @@ class HistoryMixin:
             self._set_activity("")
             self.emit("compacting", {"active": False})
             self._set_busy(False)
+
+    async def compact_at_turn_end(self) -> bool:
+        """轮末压缩：趁上一轮的缓存还热，把摘要先做掉。
+
+        框架的自动压缩挂在每次推理前，也就是轮中途：那次摘要请求要把上下文重读
+        一遍，压完紧接着的请求还要重新预热"摘要 + 保留的尾部"，两笔都记在用户
+        等待里。opencode 的做法是接近阈值时提前算好摘要、到期直接换上；这里取最
+        省事的等价物——把压缩点挪到轮边界：前面的前缀刚被写过，摘要请求基本全
+        命中，下一轮也从紧凑的前缀开始，不再重放长前缀。
+        """
+        agent = self.agent
+        if agent is None or self._closed or not agent.state.context:
+            return False
+        try:
+            boundary = float(CONFIG["model"].get("context_trigger_ratio", 0.8))
+            size = int(agent.model.context_size)
+        except Exception:
+            return False
+        limit = int(boundary * size)
+        used = await self._context_tokens()
+        if limit <= 0 or used < limit:
+            return False
+        cfg = agent.context_config.model_copy(
+            update={
+                "trigger_ratio": boundary,
+                "reserve_ratio": min(agent.context_config.reserve_ratio, boundary),
+                "context_buffer_ratio": 0.0,
+            }
+        )
+        self.emit("compacting", {"active": True})
+        try:
+            await agent.compress_context(context_config=cfg)
+        except Exception:
+            # 轮末压缩是优化不是必需品：失败就留给框架的硬阈值兜底
+            return False
+        finally:
+            self.emit("compacting", {"active": False})
+        from alex.core.agent import save_state
+
+        save_state(agent.state)
+        await self._update_meta()
+        return True
 
     async def clear_session(self) -> None:
         if self._turn_open():

@@ -6,9 +6,15 @@ from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Select, Static
 
-from alex.config import toggle_key
+from alex.config import SCOPE_LABELS, scope_path_label, toggle_key
+from alex.screens.delete import DELETE, DeleteScreen
 from alex.settings.constants import _mode_value
-from alex.settings.widgets import ModeSwitch, StatusDot, ThemeSwitch
+from alex.settings.widgets import (
+    DeleteButton,
+    ModeSwitch,
+    StatusDot,
+    ThemeSwitch,
+)
 
 
 class SectionsMixin:
@@ -229,7 +235,9 @@ class SectionsMixin:
         """点击落在开关或下拉框上时，交给控件自己处理。"""
         node = widget
         while node is not None and node is not self:
-            if isinstance(node, (Select, StatusDot, ModeSwitch, ThemeSwitch)):
+            if isinstance(
+                node, (Select, StatusDot, ModeSwitch, ThemeSwitch, DeleteButton)
+            ):
                 return True
             node = node.parent
         return False
@@ -311,3 +319,116 @@ class SectionsMixin:
             node = node.parent
         return None
 
+    # ------------------------------------------------------------ 删除
+
+    def on_delete_button_pressed(self, event: DeleteButton.Pressed) -> None:
+        """行尾 ✕：规则/技能按索引找条目，记忆按条目/课程/日志分派。"""
+        widget_id = event.button.id or ""
+        for prefix in ("rule", "skill"):
+            marker = f"{prefix}-delete-"
+            if widget_id.startswith(marker):
+                self._confirm_delete_asset(
+                    prefix, int(widget_id.removeprefix(marker))
+                )
+                return
+        for kind, marker in (
+            ("memory_entry", "memory-entry-delete-"),
+            ("memory_lesson", "memory-lesson-delete-"),
+            ("memory_log", "memory-log-delete-"),
+        ):
+            if widget_id.startswith(marker):
+                self._confirm_delete_memory(
+                    kind.removeprefix("memory_"),
+                    int(widget_id.removeprefix(marker)),
+                )
+                return
+
+    def _confirm_delete_asset(self, prefix: str, index: int) -> None:
+        items = self._skills if prefix == "skill" else self._rules
+        scopes = (
+            self._skill_scopes if prefix == "skill" else self._rule_scopes
+        )
+        if not 0 <= index < len(items):
+            return
+        name, _description, _enabled = items[index]
+        scope = self._scope_at(scopes, index)
+        if self._is_locked_item(prefix, scope, name):
+            return
+        folder = "skills" if prefix == "skill" else "rules"
+        location = (
+            f"{SCOPE_LABELS.get(scope, scope)} · "
+            f"{scope_path_label(scope, folder)}/{name}"
+        )
+        if prefix == "skill":
+            title = "Delete skill?"
+            location += "/"
+            detail = (
+                f"The folder {name}/ and everything in it is removed from "
+                "disk. Its tools and triggers disappear from the next turn. "
+                "This cannot be undone."
+            )
+            action = "Delete folder"
+        else:
+            title = "Delete rule?"
+            detail = (
+                "This file is removed from disk; the rule stops being "
+                "injected from the next turn. This cannot be undone."
+            )
+            action = "Delete file"
+        self._ask_delete(
+            title,
+            location,
+            detail,
+            action,
+            {"kind": prefix, "scope": scope, "name": name},
+        )
+
+    def _ask_delete(
+        self,
+        title: str,
+        subtitle: str,
+        detail: str,
+        action_label: str,
+        request: dict,
+    ) -> None:
+        if self._on_delete is None or self._delete_pending:
+            return
+        self._delete_pending = True
+        self.run_worker(
+            self._ask_and_delete(
+                title, subtitle, detail, action_label, request
+            ),
+            exclusive=False,
+            group="settings-delete",
+        )
+
+    async def _ask_and_delete(
+        self,
+        title: str,
+        subtitle: str,
+        detail: str,
+        action_label: str,
+        request: dict,
+    ) -> None:
+        """确认后删掉目标，再就地换掉列表。
+
+        不能靠「关掉设置页再重开」来刷新：那会先弹回聊天区，屏幕上闪一下。
+        删除 RPC 成功后由 App 顺手重拉一份 describe，这里换掉数据并重建当前分区。
+        """
+        try:
+            confirmed = await self.app.push_screen_wait(
+                DeleteScreen(title, subtitle, detail, action_label)
+            )
+            if confirmed != DELETE:
+                return
+            payload = await self._on_delete(request)
+        except Exception as exc:
+            self.app.notify(
+                f"Delete failed: {exc}", severity="error", timeout=6
+            )
+            return
+        finally:
+            self._delete_pending = False
+        self._deleted_kinds.add(str(request.get("kind", "")).split("_")[0])
+        if isinstance(payload, dict):
+            await self.apply_payload(payload)

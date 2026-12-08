@@ -301,6 +301,23 @@ SETTINGS_SECTIONS_CSS = """
         margin-left: 1;
         background: $background;
     }
+    SettingsScreen .settings-delete {
+        width: 3;
+        height: 1;
+        margin-left: 1;
+        color: $text-muted;
+        background: $background;
+        content-align: center middle;
+    }
+    SettingsScreen .settings-delete.-locked {
+        color: $text-muted 45%;
+    }
+    SettingsScreen .settings-delete:hover,
+    SettingsScreen .settings-delete:focus {
+        color: $error;
+        background: $error 14%;
+        text-style: bold;
+    }
     SettingsScreen .settings-item {
         height: auto;
         padding: 1 1;

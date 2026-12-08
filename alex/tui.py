@@ -78,6 +78,7 @@ class AlexApp(
 
     COMMANDS = [
         ("/model", "Switch model"),
+        ("/subagent", "Sub-agent delegation policy"),
         ("/permission", "Choose permission mode"),
         ("/settings", "Open settings"),
         ("/cd", "Open a workspace tab"),
@@ -277,6 +278,7 @@ class AlexApp(
         # 设置页数据预取缓存
         self._settings_cache: dict | None = None
         self._model_catalog: dict[str, dict] = {}
+        self._subagent_catalog: dict[str, dict] = {}
         self._settings_spinner_frame = 0
         self._settings_spinner_timer = None
         # 设置页是否正盖在聊天区上：主题重建要等关页再做，省掉看不见的重建

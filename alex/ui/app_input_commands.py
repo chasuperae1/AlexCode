@@ -13,6 +13,7 @@ class InputCommandMixin:
         "/exit": "_cmd_exit",
         "/quit": "_cmd_exit",
         "/model": "_cmd_model",
+        "/subagent": "_cmd_subagent",
         "/permission": "_cmd_permission",
         "/settings": "_cmd_settings",
         "/cd": "_cmd_cd",
@@ -65,6 +66,14 @@ class InputCommandMixin:
             self.run_worker(self._switch_model(arg))
         else:
             self.run_worker(self._open_model_picker())
+
+    def _cmd_subagent(self, arg: str) -> None:
+        if not arg:
+            self.run_worker(self._open_subagent_picker())
+            return
+        if self._reject_when_busy("change the sub-agent policy"):
+            return
+        self.run_worker(self._set_subagent_level(arg.strip().lower()))
 
     def _cmd_permission(self, arg: str) -> None:
         from alex.core.permissions import MODE_NAMES
@@ -136,7 +145,8 @@ class InputCommandMixin:
 
     def _cmd_help(self, arg: str) -> None:
         self.notify(
-            "/model choose model & reasoning · /permission choose permission mode"
+            "/model choose model & reasoning · /subagent off / balanced / always"
+            " · /permission choose permission mode"
             " · /settings skills / rules / memory / tokens / MCP"
             " · Ctrl+T new workspace tab · Ctrl+W close tab · Alt+1…9 / Alt+←→ switch"
             " · /ws list & switch workspaces · F2 theme"

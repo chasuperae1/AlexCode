@@ -66,7 +66,9 @@ class InputSettingsMixin:
             except Exception as exc:
                 self._stop_settings_spinner()
                 self.notify(
-                    f"Cannot open settings: {exc}", severity="error", timeout=5
+                    f"Cannot open settings: {exc}",
+                    severity="error",
+                    timeout=5,
                 )
                 return
             self._settings_cache = data
@@ -76,6 +78,7 @@ class InputSettingsMixin:
             ),
             on_visibility_change=self._set_agent_visibility,
             on_display_mode_change=self._set_display_mode,
+            on_delete=self._delete_settings_item,
             theme=str(getattr(self, "theme", "")),
         )
         # 数据往往瞬间到手，保底展示一小段时间，让加载指示肉眼可见
@@ -88,17 +91,21 @@ class InputSettingsMixin:
             changed = await self.push_screen_wait(screen)
         finally:
             self._settings_open = False
+        # 删除是就地刷新，不再关页重开；离开时只把类别汇总起来重建 agent
+        pending = set(screen.deleted_kinds)
+        if changed:
+            pending |= screen.changed_kinds
         # 设置页开着时切过主题：聊天区被盖住，重建推迟到这里做一次
         themed = bool(getattr(self, "_theme_rebuild_pending", False))
         self._theme_rebuild_pending = False
         # 改动类设置（主题变量 / 字号 / 技能可见性）会让缓存里的渲染结果失效
         context = getattr(self, "render_context", None)
-        if changed and context is not None:
+        if pending and context is not None:
             context.invalidate()
         # 没有改动时不重建聊天区。只开关设置页就全量重建，会把仅存在于
         # 当前界面的中间 assistant 文本、已作答 ask 行冲掉（history 里未必
         # 都有对应记录）。
-        if changed or themed:
+        if pending or themed:
             self._render_history()
             if themed and getattr(self, "_subagent_view_open", False):
                 self._retheme_subagent_board()
@@ -113,24 +120,49 @@ class InputSettingsMixin:
         # 关闭后数据可能已变：清缓存并后台刷新，下次打开依旧秒开
         self._settings_cache = None
         self.run_worker(self._prefetch_settings(), exclusive=False)
-        if not changed:
+        if not pending:
             return
-        kinds = screen.changed_kinds
+        kinds = pending
         if kinds == {"preference"}:
             # 只改了显示模式：已即时写入 UI 偏好，无需触碰 daemon
             self.notify("Display mode saved", timeout=3)
-        elif kinds and kinds <= {"skill", "rule"}:
-            # 只改了技能/规则：重建 agent 即可，不必重启 MCP
+        elif kinds <= {"skill", "rule", "memory"}:
+            # 技能 / 规则 / 记忆都进提示词：重建 agent 即可，不必重启 MCP
             try:
                 await self._rpc("rebuild_agent")
                 self._refresh_sources()
-                self.notify("Applied skill/rule changes", timeout=3)
+                self.notify("Applied settings changes", timeout=3)
             except Exception as exc:
                 self.notify(
                     f"Apply failed: {exc}", severity="error", timeout=6
                 )
         else:
             await self._reload()
+
+    async def _delete_settings_item(self, request: dict) -> dict | None:
+        """删除一条规则 / 技能 / 记忆，并回一份新的 describe 供设置页就地刷新。"""
+        kind = str(request.get("kind") or "")
+        if kind in ("rule", "skill"):
+            await self._rpc(
+                f"delete_{kind}",
+                scope=str(request.get("scope") or ""),
+                name=str(request.get("name") or ""),
+            )
+        elif kind.startswith("memory_"):
+            await self._rpc(
+                "delete_memory",
+                kind=kind.removeprefix("memory_"),
+                index=int(request.get("index") or 0),
+            )
+        else:
+            raise ValueError(f"Unknown delete kind: {kind}")
+        try:
+            data = await self._rpc("describe")
+        except Exception:
+            # 文件已经删掉了，刷新失败就保留旧列表，下次开页自然是最新的
+            return None
+        self._settings_cache = data
+        return data
 
     async def _prefetch_settings(self) -> None:
         """空闲时预先拉取设置页数据，点击 Settings 时无需等待。"""

@@ -17,7 +17,7 @@ from alex.config import (
     scope_path_label,
 )
 from alex.settings.constants import MODE_OPTIONS, _mode_value, _short_tokens
-from alex.settings.widgets import ModeSwitch, StatusDot, ThemeSwitch
+from alex.settings.widgets import DeleteButton, ModeSwitch, StatusDot, ThemeSwitch
 
 
 @dataclass
@@ -219,7 +219,9 @@ class SettingsLayoutMixin:
             yield Static(self._scope_chip(scope), classes="settings-scope-chip")
 
     def _is_locked_item(self, prefix: str, scope: str, name: str) -> bool:
-        """内置只读技能：开关不可操作。"""
+        """内置只读条目：开关不可操作，也不提供删除。"""
+        if prefix == "rule":
+            return scope == "builtin"
         if prefix != "skill":
             return False
         return scope == "builtin" or (not scope and name in LOCKED_SKILLS)
@@ -706,4 +708,8 @@ class SettingsLayoutMixin:
             id=f"{prefix}-mode-{index}",
             classes="settings-mode",
             disabled=locked,
+        )
+        yield DeleteButton(
+            id=f"{prefix}-delete-{index}",
+            locked=locked,
         )

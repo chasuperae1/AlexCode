@@ -2,11 +2,17 @@
 
 from alex.settings.data import SettingsData
 from alex.settings.screen import SettingsScreen
-from alex.settings.widgets import MemoryRow, ModeSwitch, StatusDot
+from alex.settings.widgets import (
+    DeleteButton,
+    MemoryRow,
+    ModeSwitch,
+    StatusDot,
+)
 
 __all__ = [
     "SettingsData",
     "SettingsScreen",
+    "DeleteButton",
     "MemoryRow",
     "ModeSwitch",
     "StatusDot",

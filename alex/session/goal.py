@@ -35,7 +35,9 @@ class GoalMixin(GoalPipelineMixin):
         if self._revert is not None:
             self.commit_revert()
 
-        max_iters = int(CONFIG["model"].get("goal_max_iters", 10))
+        # 默认 3 轮：验收者说 fail 才换一轮，出错另算（见 goal_error_retries）。
+        # 以前默认 10 轮，配上请求级重试就是"看起来永远跑不完"。
+        max_iters = max(1, int(CONFIG["model"].get("goal_max_iters", 3)))
         self._goal_state = state = {
             "goal": text,
             "max_iters": max_iters,
@@ -48,6 +50,7 @@ class GoalMixin(GoalPipelineMixin):
             "verify_started": 0.0,
             "last_result": "",
             "failed_rounds": 0,
+            "error_retries": 0,
             "restatement": "",
             "brief": [],
             "questions": 0,
@@ -145,13 +148,18 @@ class GoalMixin(GoalPipelineMixin):
             self._goal_task = None
 
     async def _goal_interview(self, text: str) -> tuple[list[dict], str]:
-        """一次结构化调用：复述 + 0-10 道澄清题；信息够就直接只复述。"""
-        fallback = self._one_line(text, 200)
-        if not needs_clarification(text):
-            return [], await self._restate_goal(text)
-        from agentscope.message import UserMsg
+        """一次结构化调用：复述 + 0-10 道澄清题；信息够就直接只复述。
 
+        复述只能来自模型——确认卡上那一句是"我理解你要做的事"，直接抄用户输入
+        等于没理解。整段解析都包在 try 里：任何一步炸了都退回"单纯复述"再试，
+        真拿不到模型输出才退回原文（这时卡片上就是原话，一眼能看出被降级了）。
+        """
+        fallback = self._one_line(text, 200)
         try:
+            if not needs_clarification(text):
+                return [], await self._restate_goal(text)
+            from agentscope.message import UserMsg
+
             res = await self._model.generate_structured_output(
                 messages=[
                     UserMsg(
@@ -163,34 +171,42 @@ class GoalMixin(GoalPipelineMixin):
             )
             data = getattr(res, "content", None) or {}
             interview = GoalInterview.model_validate(data)
+
+            questions: list[dict] = []
+            for item in interview.questions[:10]:
+                prompt = str(item.question or "").strip()
+                if not prompt:
+                    continue
+                options = [
+                    {
+                        "label": opt.label.strip(),
+                        "description": opt.description.strip(),
+                    }
+                    for opt in item.options[:4]
+                    if str(opt.label or "").strip()
+                ]
+                if len(options) < 2:
+                    continue
+                questions.append(
+                    {
+                        "key": str(item.key or "").strip(),
+                        "question": prompt,
+                        "options": options,
+                        "multi": bool(item.multi),
+                    }
+                )
+            return questions, self._join_points(interview.restatement) or fallback
         except Exception:
-            return [], fallback
+            # 澄清题解析炸了不该让复述跟着降级成原文：单独再要一次复述
+            return [], await self._restate_goal(text)
 
-        questions: list[dict] = []
-        for item in interview.questions[:10]:
-            prompt = str(item.question or "").strip()
-            if not prompt:
-                continue
-            options = [
-                {"label": opt.label.strip(), "description": opt.description.strip()}
-                for opt in item.options[:4]
-                if str(opt.label or "").strip()
-            ]
-            if len(options) < 2:
-                continue
-            questions.append(
-                {
-                    "key": str(item.key or "").strip(),
-                    "question": prompt,
-                    "options": options,
-                    "multi": bool(item.multi),
-                }
-            )
-        return questions, self._join_points(interview.restatement) or fallback
-
-    @staticmethod
     def _join_points(self, raw: str) -> str:
-        """把多行复述压成一行，保持原有分隔风格。"""
+        """把多行复述压成一行，保持原有分隔风格。
+
+        注意别加 ``@staticmethod``：这里要用 ``self._one_line``，而且静态装饰后
+        调用方 ``self._join_points(text)`` 会把 text 塞进 self 位、raw 缺失，
+        直接 TypeError——外面一律被兜底成「原文照抄」，确认卡上就看不到复述了。
+        """
         points = [
             line.lstrip("-•* 　").strip()
             for line in (raw or "").splitlines()

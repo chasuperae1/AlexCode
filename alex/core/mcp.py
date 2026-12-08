@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
+from pydantic import PrivateAttr
 
 DEFAULT_TIMEOUT_MS = 30_000
 """与 opencode 的 ``mcp.timeout`` 默认值一致（毫秒）。"""
@@ -223,6 +224,50 @@ _RECONNECT_LOCKS: dict[str, asyncio.Lock] = {}
 class ResilientMCPClient(MCPClient):
     """stdio 管道断掉之后自动重连一次，而不是让后面每个工具调用都失败。"""
 
+    # 工具表快照：框架每次准备模型输入（以及每次工具调用判定可用性）都会调
+    # list_raw_tools，而有状态连接的父类实现是每次真发一遍 tools/list。只要服务
+    # 端返回的顺序或集合抖一下，请求最前面的 tools 数组就变，前缀缓存当场作废；
+    # 掉线那一次还会让该服务的工具整体消失、恢复后再出现，等于失效两次。
+    _raw_snapshot: list[Any] | None = PrivateAttr(default=None)
+    _raw_snapshot_generation: int = PrivateAttr(default=0)
+
+    async def list_raw_tools(self):
+        """给框架一份钉住顺序和集合的工具表。
+
+        只在三种情况下重拉：服务端主动通告 ``tools/list_changed``（父类会把
+        ``_tool_list_generation`` 加一）、重连成功、调用方显式 ``reload_tools``。
+        重拉失败保留旧快照——工具调用本身已有重连兜底，没必要为了列举失败去
+        牺牲整段前缀。
+        """
+        generation = self._tool_list_generation
+        if (
+            self._raw_snapshot is not None
+            and self._raw_snapshot_generation == generation
+        ):
+            return self._raw_snapshot
+        try:
+            raw = await super().list_raw_tools()
+        except Exception as exc:
+            if self._raw_snapshot is not None:
+                _mcp_logger().warning(
+                    "MCP %s: relisting tools failed (%s); keeping the %d "
+                    "cached declaration",
+                    self.name,
+                    _describe(exc),
+                    len(self._raw_snapshot),
+                )
+                return self._raw_snapshot
+            raise
+        snapshot = sorted(raw, key=lambda item: str(getattr(item, "name", "")))
+        self._raw_snapshot = snapshot
+        self._raw_snapshot_generation = self._tool_list_generation
+        return snapshot
+
+    def reload_tools(self) -> None:
+        """丢掉快照，下一次列举重新拉一遍（配置重载、手动刷新时用）。"""
+        self._tool_list_generation += 1
+        self._raw_snapshot = None
+
     async def reconnect(self) -> None:
         """关掉旧连接再连一次；并发调用共用同一把锁。"""
         lock = _RECONNECT_LOCKS.setdefault(self.name, asyncio.Lock())
@@ -232,6 +277,7 @@ class ResilientMCPClient(MCPClient):
             except Exception:  # 旧连接已经半死，关不掉也要继续连新的
                 pass
             await self.connect()
+            self.reload_tools()
             _mcp_logger().warning("MCP %s: reconnected", self.name)
 
     async def get_tool(self, name: str):

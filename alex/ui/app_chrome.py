@@ -351,6 +351,62 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             return
         self.run_worker(self._switch_model(name, level))
 
+    async def _open_subagent_picker(self) -> None:
+        if self.link is None:
+            return
+        if self._busy:
+            self.notify(
+                "Busy — wait for the current reply to finish",
+                severity="warning",
+                timeout=2,
+            )
+            return
+        try:
+            catalog = await self._rpc("subagent_catalog")
+        except Exception as exc:
+            self.notify(
+                f"Sub-agent policy failed: {exc}",
+                title="Sub-agent policy failed",
+                severity="error",
+                timeout=6,
+            )
+            return
+        self._subagent_catalog = {
+            str(item["label"]): item for item in catalog
+        }
+        rows = [
+            (str(item["label"]), bool(item.get("current"))) for item in catalog
+        ]
+        self.push_screen(
+            PickerScreen(
+                "Sub-agent usage",
+                rows,
+                "↑/↓ move · Enter apply · Esc cancel",
+            ),
+            self._on_subagent_picked,
+        )
+
+    def _on_subagent_picked(self, label: str | None) -> None:
+        if not label:
+            return
+        item = self._subagent_catalog.get(label, {})
+        self.run_worker(self._set_subagent_level(str(item.get("id") or label)))
+
+    async def _set_subagent_level(self, level: str) -> None:
+        if self.link is None:
+            return
+        try:
+            result = await self._rpc("set_subagent_level", level=level)
+        except Exception as exc:
+            self.notify(
+                f"Sub-agent policy failed: {exc}",
+                title="Sub-agent policy failed",
+                severity="error",
+                timeout=6,
+            )
+            return
+        self.notify(f"Sub-agent policy: {result['label']}", timeout=3)
+
     async def _switch_model(
         self, name: str, reasoning_level: str | None = None
     ) -> None:
