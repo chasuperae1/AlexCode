@@ -17,6 +17,8 @@ SHELL_PREVIEW_LINES = 30
 MAX_RESULT_CHARS = 30000
 PATCH_TOOLS = {"Write", "Edit"}
 SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
+# 有明确“目标”的文件类工具：工具行要写清读了什么、搜了什么
+FILE_TOOLS = frozenset({"Read", "Grep", "Glob", "LS"})
 
 
 def block_text(value: Any) -> str:
@@ -145,6 +147,147 @@ def tool_label(name: str) -> tuple[str, str]:
     if name in local or name.startswith("Task"):
         return "tool", f"Tool {name}"
     return "tool", f"Tool {name}"
+
+
+FAILURE_REASON_MAX = 60
+
+
+def display_path(raw: str, workspace: Path | str | None = None) -> str:
+    """把绝对路径折成项目内相对路径；折不动就原样返回，分隔符统一成 ``/``。"""
+    text = str(raw or "").strip().strip('"').replace("\\", "/")
+    if not text or not workspace:
+        return text
+    try:
+        probe = Path(text)
+        if probe.is_absolute():
+            return probe.relative_to(Path(workspace).resolve()).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return text
+    return text
+
+
+def _positive_int(value: Any) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _read_range(args: dict) -> str:
+    """Read 的行段：offset/limit 按 1 起算，只给一半也能说清读的是哪一段。"""
+    first = _positive_int(args.get("offset"))
+    count = _positive_int(args.get("limit"))
+    if first and count:
+        return f":{first}-{first + count - 1}"
+    if count:
+        return f":1-{count}"
+    if first:
+        return f":{first}+"
+    return ""
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _grep_detail(result: str, mode: str) -> str:
+    """ripgrep 的三种输出各自数一份：文件数、命中行数、总计。"""
+    lines = [line for line in str(result or "").splitlines() if line.strip()]
+    if not lines:
+        return "no matches"
+    if mode == "count":
+        total = 0
+        for line in lines:
+            tail = line.rsplit(":", 1)[-1].strip()
+            if tail.isdigit():
+                total += int(tail)
+        return f"{_plural(total, 'hit')} in {_plural(len(lines), 'file')}"
+    if mode == "content":
+        files = {line.split(":", 1)[0] for line in lines}
+        return f"{_plural(len(lines), 'hit')} in {_plural(len(files), 'file')}"
+    return _plural(len(lines), "file")
+
+
+def failure_reason(result: str, fallback: str = "failed") -> str:
+    """失败行只留结果正文第一行，够说明原因又不把一行撑爆。"""
+    for line in str(result or "").splitlines():
+        clean = line.strip()
+        if clean:
+            return clean[:FAILURE_REASON_MAX]
+    return fallback
+
+
+def tool_summary(
+    name: str,
+    args: dict,
+    result: str = "",
+    *,
+    workspace: Path | str | None = None,
+) -> tuple[str, list[str]]:
+    """文件类工具 → (目标, 附加信息片段)；其余工具返回空，维持原有文案。"""
+    if name not in FILE_TOOLS:
+        return "", []
+    if name == "Read":
+        path = display_path(tool_path(args), workspace)
+        if not path:
+            return "", []
+        target = f"{path}{_read_range(args)}"
+        lines = len([ln for ln in str(result or "").splitlines() if ln.strip()])
+        return target, ([f"{lines:,} lines"] if lines else [])
+    if name == "Grep":
+        pattern = str(args.get("pattern") or "").strip()
+        if not pattern:
+            return "", []
+        scope = display_path(str(args.get("path") or "").strip(), workspace)
+        if not scope:
+            scope = str(args.get("glob") or "").strip()
+        detail: list[str] = [scope] if scope else []
+        detail.append(
+            _grep_detail(
+                result, str(args.get("output_mode") or "files_with_matches")
+            )
+        )
+        return f"/{pattern}/", detail
+    if name == "Glob":
+        pattern = str(args.get("pattern") or "").strip()
+        if not pattern:
+            return "", []
+        files = len([ln for ln in str(result or "").splitlines() if ln.strip()])
+        return pattern, ([_plural(files, "file")] if files else ["no matches"])
+    path = display_path(tool_path(args), workspace) or "."
+    entries = len([ln for ln in str(result or "").splitlines() if ln.strip()])
+    return path, ([_plural(entries, "entry")] if entries else [])
+
+
+def tool_text(
+    label: str,
+    name: str,
+    args: dict,
+    *,
+    ok: bool,
+    state: str = "",
+    elapsed: float = 0.0,
+    result: str = "",
+    workspace: Path | str | None = None,
+) -> str:
+    """工具行的完成文案：文件类工具带目标与计数，其余保持原来的 ``done · 0.3s``。
+
+    生成与解析是同一份约定（``<label> <目标> · <片段> · <耗时>``），
+    UI 的 ``split_tool_brief`` 只认这一种格式。
+    """
+    target, chips = tool_summary(name, args, result, workspace=workspace)
+    if target and not ok:
+        chips = [failure_reason(result, state or "failed")]
+    if not target and not chips:
+        # 非文件类工具：一个字都不改，保持原来的 "Edit done · 0.2s"
+        return f"{label} {'done' if ok else (state or 'failed')} · {elapsed:.1f}s"
+    head = f"{label} {target}" if target else label
+    if not chips:
+        # 有目标但数不出来（空文件 / 结果没带回）：只报目标，不补 "done"
+        return f"{head} · {elapsed:.1f}s"
+    return f"{head} · {' · '.join(chips)} · {elapsed:.1f}s"
+
 
 
 def merge_tool_item(transcript: list[dict], item: dict) -> bool:

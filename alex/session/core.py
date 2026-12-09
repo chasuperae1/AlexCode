@@ -129,6 +129,8 @@ class CoreMixin(BootMixin):
         self._before_content: dict[str, tuple[str, str]] = {}
         self._tool_labels: dict[str, str] = {}
         self._tool_names: dict[str, str] = {}
+        # 已经补过目标的调用：参数是逐段到的，目标只补一遍，别每段都发事件
+        self._tool_briefed: set[str] = set()
         # 子代理运行态：id -> 记录；事件/快照据此还原可见性面板
         self._subagents: dict[str, dict[str, Any]] = {}
         self._snapshot_warned = False

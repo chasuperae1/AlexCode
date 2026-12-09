@@ -250,14 +250,7 @@ class EventRouterMixin:
             live.update(data)
         row = self._tool_rows.get(tool_id)
         if row is not None:
-            theme = self.current_theme
-            line = self._event_line(
-                str(data.get("kind", "tool")),
-                str(data.get("label", "")),
-                theme,
-            )
-            line.append(" …", style=theme.secondary)
-            row.update(line)
+            row.update(self._tool_run_text(live if live is not None else data))
 
     def _on_tool_result(self, data: dict) -> None:
         tool_id = str(data.get("id", ""))

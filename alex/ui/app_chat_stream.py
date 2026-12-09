@@ -10,6 +10,7 @@ from textual.containers import Vertical
 from textual.widgets import Collapsible, Static
 
 from alex.core.compaction import visible_summary
+from alex.core.tool_output import FILE_TOOLS
 from alex.ui.chat_blocks import (
     event_line,
     skill_line,
@@ -18,6 +19,7 @@ from alex.ui.chat_blocks import (
     thinking_text,
     tool_line,
     tool_row,
+    tool_run_line,
 )
 from alex.ui.markdown import MarkdownStatic
 from alex.ui.activity import SHELL_TOOLS
@@ -217,6 +219,18 @@ class ChatStreamMixin:
     ) -> Text:
         return skill_line(name, size, elapsed, theme)
 
+    def _tool_run_text(self, data: dict) -> Text:
+        """运行中的工具行：文件类工具带上目标，其余仍是 ``▸ label …``。"""
+        theme = self.current_theme
+        name = str(data.get("name") or data.get("label") or "tool")
+        if name in FILE_TOOLS:
+            return tool_run_line(name, str(data.get("target") or ""), theme)
+        line = self._event_line(
+            str(data.get("kind", "tool")), str(data.get("label", "")), theme
+        )
+        line.append(" …", style=theme.secondary)
+        return line
+
     def _start_tool_row(self, tool_id: str, data: dict) -> None:
         """工具开始：立刻追加一行，完成时原地更新为结果。"""
         if self._concise:
@@ -231,11 +245,7 @@ class ChatStreamMixin:
         if name in SHELL_TOOLS:
             # 开发者模式由 shell 卡承载命令与输出，不再追加重复的工具行
             return
-        theme = self.current_theme
-        kind = str(data.get("kind", "tool"))
-        line = self._event_line(kind, str(data.get("label", "")), theme)
-        line.append(" …", style=theme.secondary)
-        row = tool_row(line, classes=self._tool_row_classes())
+        row = tool_row(self._tool_run_text(data), classes=self._tool_row_classes())
         self._chat().add_widget(row)
         if tool_id:
             self._tool_rows[tool_id] = row
@@ -247,18 +257,12 @@ class ChatStreamMixin:
         live = dict(getattr(self, "_live_tool_data", {}) or {})
         if not live:
             return
-        theme = self.current_theme
         chat = self._chat()
         for tool_id, data in live.items():
             name = str(data.get("name") or data.get("label") or "tool")
             if name in SHELL_TOOLS:
                 continue
-            label = str(data.get("label") or name)
-            line = self._event_line(
-                str(data.get("kind", "tool")), label, theme
-            )
-            line.append(" …", style=theme.secondary)
-            row = Static(line, classes=self._tool_row_classes())
+            row = Static(self._tool_run_text(data), classes=self._tool_row_classes())
             chat.mount(row, before=before)
             self._tool_rows[tool_id] = row
 

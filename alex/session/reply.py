@@ -17,6 +17,12 @@ from alex.core.delegation import policy_hint
 from alex.core.images import build_user_message
 from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
+from alex.core.tool_output import (
+    FILE_TOOLS,
+    parse_args,
+    tool_summary,
+    tool_text,
+)
 
 from alex.session.common import (
     ASSISTANT,
@@ -339,6 +345,7 @@ class ReplyMixin:
         self._before_content.clear()
         self._tool_labels.clear()
         self._tool_names.clear()
+        self._tool_briefed.clear()
         # 上一轮的卡片账已结清；新的一轮从空账本开始
         self._shell_cards.clear()
         self._shell_cards_open.clear()
@@ -577,6 +584,9 @@ class ReplyMixin:
         # 父会话不再为它生成一条通用工具行，避免出现重复记录。
         if event.tool_call_name not in ("AskUser", "Subagent"):
             kind, label = self._tool_label(event.tool_call_name)
+            if event.tool_call_name in FILE_TOOLS:
+                # 文件类工具不再写 "Tool Read"：目标由参数补上，名字就是工具名
+                label = event.tool_call_name
             # 历史只记一条完成结果，TUI 按行还原，避免开始/结果重复
             self.emit(
                 "tool_start",
@@ -585,6 +595,7 @@ class ReplyMixin:
                     "name": event.tool_call_name,
                     "kind": kind,
                     "label": label,
+                    "target": "",
                 },
             )
         self._set_activity(f"Calling {event.tool_call_name}")
@@ -595,12 +606,59 @@ class ReplyMixin:
         )
         # 参数一拼完就记住文件原内容（此时工具尚未执行）
         self._capture_before_content(event.tool_call_id)
+        # 文件类工具的目标只补一次：补完就能在运行中的那一行看到读了什么
+        self._announce_tool_target(event.tool_call_id)
         # 子代理的任务名由 subagent_start 事件携带，通用工具行不再补标签
         if (
             self._tool_names.get(event.tool_call_id) == "Subagent"
             and event.tool_call_id not in self._tool_labels
         ):
             return
+
+    def _announce_tool_target(self, tool_call_id: str) -> None:
+        """参数凑齐后把目标补进运行中的工具行，每次调用只补一次。"""
+        name = self._tool_names.get(tool_call_id, "")
+        if name not in FILE_TOOLS or tool_call_id in self._tool_briefed:
+            return
+        args = parse_args(self._tool_args.get(tool_call_id, ""))
+        if not args:
+            return
+        target, _detail = tool_summary(name, args, workspace=workspace_path())
+        if not target:
+            return
+        self._tool_briefed.add(tool_call_id)
+        self.emit(
+            "tool_label",
+            {
+                "id": tool_call_id,
+                "name": name,
+                "kind": "tool",
+                "label": name,
+                "target": target,
+            },
+        )
+
+    def _tool_text(
+        self,
+        label: str,
+        name: str,
+        tool_call_id: str,
+        ok: bool,
+        state: Any,
+        elapsed: float,
+        result_text: str,
+    ) -> str:
+        """工具行文案：文件类工具带目标与计数，其余工具保持原来的 ``done · 0.3s``。"""
+        return tool_text(
+            label,
+            name,
+            parse_args(self._tool_args.get(tool_call_id, "")),
+            ok=ok,
+            state=str(state),
+            elapsed=elapsed,
+            result=result_text,
+            workspace=workspace_path(),
+        )
 
     def _on_tool_result_start(self, event: Any, run: _ReplyRun) -> None:
         name = self._tool_names.get(event.tool_call_id, "Tool")
@@ -616,6 +674,7 @@ class ReplyMixin:
         ok = state == "success"
         name = self._tool_names.pop(event.tool_call_id, "Tool")
         self._tool_labels.pop(event.tool_call_id, None)
+        self._tool_briefed.discard(event.tool_call_id)
         if name == "AskUser":
             return
         # 子代理的完成状态由 subagent_end 记录，父会话不再追加通用结果行
@@ -637,9 +696,16 @@ class ReplyMixin:
             if task:
                 label = f"Subagent · {task}"
         kind = "result" if ok else "error"
-        text = f"{label} {'done' if ok else state} · {elapsed:.1f}s"
         shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
-        result_text = self._tool_result_text(event.tool_call_id) if shell else ""
+        # 文件类工具的计数要读结果正文（行数 / 命中数），shell 之外只在这里多读一次
+        result_text = (
+            self._tool_result_text(event.tool_call_id)
+            if shell or name in FILE_TOOLS
+            else ""
+        )
+        text = self._tool_text(
+            label, name, event.tool_call_id, ok, state, elapsed, result_text
+        )
         stats = (
             self._shell_stats(result_text, ok, event.tool_call_id) if shell else {}
         )

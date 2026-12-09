@@ -8,13 +8,18 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from rich.text import Text
 from textual.widgets import Collapsible, Static
 
-from alex.core.tool_output import SHELL_TOOLS, tool_label as _tool_label
+from alex.core.tool_output import (
+    FILE_TOOLS,
+    SHELL_TOOLS,
+    tool_label as _tool_label,
+)
 from alex.ui.cards import PermissionDiffCard, ShellPermissionCard
 from alex.ui.files import Attachment, FileAttachmentCard, split_file_links
 from alex.ui.markdown import MarkdownStatic
@@ -172,15 +177,93 @@ def event_line(kind: str, content: str, theme) -> Text:
     return Text(f"{prefix}{content}", style=color)
 
 
+# 文件类工具行的文案格式：``<工具> <目标> · <片段> · <耗时>``。
+# 生成端只有 tool_summary 一处，这里的解析因此是确定的；解析不出来一律回落。
+_ELAPSED = re.compile(r"^\d+(?:\.\d+)?s$")
+_TARGET_MAX = 72
+# 没有目标可写、但同样只报名字的写类工具：名字压暗，和文件类工具保持同一层级
+_PLAIN_TOOLS = frozenset({"Edit", "Write", "LS"})
+
+
+def split_tool_brief(text: str) -> tuple[str, str, list[str]] | None:
+    """``Read a/b.py:12-40 · 29 lines · 0.3s`` → (Read, 目标, 片段列表)。"""
+    head, sep, rest = str(text or "").partition(" ")
+    if not sep or head not in FILE_TOOLS:
+        return None
+    if rest.startswith("·"):  # "Read · 0.3s"：旧文案没有目标
+        return None
+    parts = [part.strip() for part in rest.split(" · ")]
+    if not parts or not parts[0]:
+        return None
+    target = parts[0]
+    if target in {"done", "failed"} or _ELAPSED.match(target):
+        return None
+    return head, target, [part for part in parts[1:] if part]
+
+
+def shorten_target(target: str, limit: int = _TARGET_MAX) -> str:
+    """长路径中间省略：保留末两级目录与文件名，正则模式原样保留。"""
+    if len(target) <= limit or target.startswith("/"):
+        return target
+    tail = target[-(limit - 1):]
+    slash = tail.find("/")
+    if slash > 0:
+        tail = tail[slash:]
+    return f"…{tail}"
+
+
+def _append_target(line: Text, target: str, theme) -> None:
+    """目标占主位：目录压暗、文件名提亮；Grep 的模式用强调色。"""
+    target = shorten_target(target)
+    if len(target) > 2 and target.startswith("/") and target.endswith("/"):
+        line.append(target, style=theme.accent)
+        return
+    head, sep, base = target.rpartition("/")
+    if sep and base:
+        line.append(head + "/", style=theme.secondary)
+        line.append(base, style=theme.foreground)
+    else:
+        line.append(target, style=theme.foreground)
+
+
+def tool_run_line(name: str, target: str, theme) -> Text:
+    """运行中的文件类工具行：``▸ Read a/b.py``，参数没到位就只有工具名。"""
+    line = Text()
+    line.append("▸ ", style=theme.secondary)
+    line.append(name, style=theme.secondary)
+    if target:
+        line.append(" ")
+        _append_target(line, target, theme)
+    line.append(" …", style=theme.secondary)
+    return line
+
+
 def tool_line(text: str, ok: bool, theme) -> Text:
-    """完成后的工具行：✓/✗ + 内容，Subagent 名称用主色。"""
+    """完成后的工具行：✓/✗ + 工具名 + 目标 + 片段，Subagent 名称用主色。"""
     line = Text()
     line.append("✓ " if ok else "✗ ", style=theme.success if ok else theme.error)
+    brief = split_tool_brief(text)
+    if brief is not None:
+        name, target, chips = brief
+        line.append(name, style=theme.secondary)
+        line.append(" ")
+        _append_target(line, target, theme)
+        for index, chip in enumerate(chips):
+            line.append(" · ", style=theme.secondary)
+            # Grep 的搜索范围排在第一位，用正文色提到目标同一层
+            scope = index == 0 and ("/" in chip or "*" in chip)
+            line.append(chip, style=theme.foreground if scope else theme.secondary)
+        return line
     if text.startswith("Subagent"):
         head, sep, tail = text.partition(" · ")
         line.append(head, style=theme.primary)
         if sep:
             line.append(sep + tail, style=theme.foreground)
+        return line
+    head, sep, rest = text.partition(" ")
+    if sep and head in _PLAIN_TOOLS:
+        line.append(head, style=theme.secondary)
+        line.append(" " + rest, style=theme.foreground)
     else:
         line.append(text, style=theme.foreground)
     return line
