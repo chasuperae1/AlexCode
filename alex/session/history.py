@@ -20,6 +20,7 @@ from alex.core.snapshots import SnapshotError
 
 from alex.session.common import (
     ASSISTANT,
+    USER,
     SessionError,
     _format_tokens,
     record_payload,
@@ -561,6 +562,11 @@ class HistoryMixin:
         if index >= len(self._checkpoints):
             raise SessionError("not_ready", "Invalid checkpoint")
         checkpoint = self._checkpoints[index]
+        # 先取图片：下面会把 history 截断重建，之后就查不到这条用户消息了
+        image_paths = list(getattr(checkpoint, "images", []) or [])
+        if not image_paths:
+            # 老检查点没存图片：从历史里那条用户消息的 [image] 行找回
+            image_paths = self._images_from_history(checkpoint.history_start)
 
         created = self._revert is None
         if created:
@@ -619,7 +625,28 @@ class HistoryMixin:
         )
         self._refresh_tasks()
         await self._update_meta()
-        return {"index": index, "files": len(files), "prompt": checkpoint.prompt}
+        return {
+            "index": index,
+            "files": len(files),
+            "prompt": checkpoint.prompt,
+            # 图片路径跟着检查点一起还原，否则重发时消息里只剩文字
+            "images": image_paths,
+        }
+
+    def _images_from_history(self, start: int) -> list[str]:
+        """从历史中某条用户消息的 ``[image] <path>`` 行取回图片路径。"""
+        try:
+            kind, text = self.history[start]
+        except (IndexError, TypeError, ValueError):
+            return []
+        if kind != USER or not isinstance(text, str):
+            return []
+        prefix = "[image] "
+        return [
+            line[len(prefix):].strip()
+            for line in text.splitlines()
+            if line.startswith(prefix) and line[len(prefix):].strip()
+        ]
 
     async def redo(self) -> dict[str, Any]:
         if self.agent is None or self._snapshots is None or self._revert is None:

@@ -54,6 +54,9 @@ class Checkpoint:
     prompt: str
     created_at: str
     files: list[str] = field(default_factory=list)
+    # 这一轮附带的图片（绝对路径）：还原消息时要一起放回输入框，
+    # 只还原文本会让模型读不到原来粘贴的图
+    images: list[str] = field(default_factory=list)
     exchange_id: int = 0
     additions: int = 0
     deletions: int = 0
@@ -76,6 +79,7 @@ class Checkpoint:
             prompt=str(data.get("prompt", "")),
             created_at=str(data.get("created_at", "")),
             files=[str(item) for item in data.get("files", [])],
+            images=[str(item) for item in data.get("images", [])],
             exchange_id=int(data.get("exchange_id", 0)),
             additions=int(data.get("additions", 0)),
             deletions=int(data.get("deletions", 0)),

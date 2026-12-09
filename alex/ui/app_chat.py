@@ -312,6 +312,8 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
             return
         prompt = self.query_one("#prompt", PromptInput)
         prompt.value = str(result.get("prompt", ""))
+        # 还原的不只是文字：图片重新挂回占位符，重发时才会带 DataBlock
+        self._restore_pasted_images(prompt, result.get("images") or [])
         prompt.focus()
         self.notify(
             f"Restored to this message · {result.get('files', 0)} file(s) reverted",

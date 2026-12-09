@@ -27,12 +27,10 @@ from agentscope.skill import LocalSkillLoader
 from agentscope.state import AgentState
 from agentscope.tool import (
     Bash,
-    Edit,
     Glob,
     LocalBackend,
     Read,
     Toolkit,
-    Write,
 )
 
 from alex.memory import DailyMemoryMiddleware
@@ -80,6 +78,8 @@ from alex.core.tools import (
     WebSearch,
 )
 
+from alex.core.read_state import GuardedEdit, GuardedWrite, ReadStateGuard
+
 
 class ThinkingSafeDeepSeekModel(DeepSeekChatModel):
     """thinking 模式下不发送 tool_choice。
@@ -124,10 +124,12 @@ class ScopedSkillLoader(LocalSkillLoader):
 def build_toolkit(backend: LocalBackend, mcps: list[MCPClient]) -> Toolkit:
     """按当前系统装配内置工具，通用能力全部来自框架。"""
     workspace = str(workspace_path(create=True))
+    # 读取状态台账：缓存被淘汰、路径写法不同、文件被外部改过，都能各说各话
+    guard = ReadStateGuard()
     tools = [
-        Read(backend=backend),
-        Write(backend=backend),
-        Edit(backend=backend),
+        Read(backend=backend, middlewares=[guard]),
+        GuardedWrite(backend=backend, middlewares=[guard]),
+        GuardedEdit(backend=backend, middlewares=[guard]),
         Glob(backend=backend),
         CompactGrep(backend=backend),
         CompactTaskList(),

@@ -9,6 +9,8 @@ opencode 的压缩分两步：模型产出一份带固定小标题的 Markdown c
 
 from __future__ import annotations
 
+import re
+
 from pydantic import BaseModel, Field
 
 from agentscope.agent import ContextConfig
@@ -87,6 +89,37 @@ CHECKPOINT_TEMPLATE = (
     "<conversation-checkpoint>\n<summary>\n{summary}\n</summary>\n"
     "</conversation-checkpoint>"
 )
+
+_INNER_RE = re.compile(r"<summary>\s*(.*?)\s*</summary>", re.DOTALL)
+_TAG_RE = re.compile(
+    r"<(/?(?:conversation-checkpoint|summary)|(?:system-info|system-reminder)"
+    r"\s*/?)>",
+    re.IGNORECASE,
+)
+_SYSTEM_BLOCK_RE = re.compile(
+    r"<(system-info|system-reminder)>.{0,4000}?</\1>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def visible_summary(summary: str) -> str:
+    """卡片里该显示的摘要正文：剥掉注入模型用的外壳标签。
+
+    ``state.summary`` 是给模型看的那一份，外面包着
+    ``<conversation-checkpoint><summary>``。把它直接交给 Markdown 渲染时，
+    这些非标准标签会被当成 HTML 块整段丢弃——如果摘要正文里没有空行，
+    Rich 会一直吞到结尾，卡片展开后就是一片空白（有时模型多写了空行，
+    又能显示出来，于是看起来时好时坏）。所以展示前先取出内层正文。
+    """
+    text = (summary or "").strip()
+    if not text:
+        return ""
+    text = _SYSTEM_BLOCK_RE.sub("", text)
+    match = _INNER_RE.search(text)
+    if match:
+        text = match.group(1)
+    text = _TAG_RE.sub("", text)
+    return text.strip()
 
 
 class CompactionSummary(BaseModel):

@@ -189,6 +189,32 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
                 mapping[f"[image-{index}]"] = path
         self._pasted_images = mapping
 
+    def _restore_pasted_images(self, prompt, images: list[str]) -> None:
+        """把被还原消息里的图片重新挂成输入框的 ``[image-N]`` 占位符。
+
+        检查点只带正文和图片路径；不补这一层的话，重发时 ``build_user_message``
+        拿不到 DataBlock，模型就读不到原来粘贴的图。路径已不存在的（比如用户
+        手动删了 paste 缓存）跳过并提示，不静默丢图。
+        """
+        paths = [Path(str(item)) for item in images or [] if str(item)]
+        alive = [path for path in paths if path.is_file()]
+        missing = len(paths) - len(alive)
+        if missing:
+            self.notify(
+                f"{missing} image(s) from that message no longer exist",
+                severity="warning",
+                timeout=6,
+            )
+        if not alive:
+            return
+        tokens = [f"[image-{index}]" for index in range(1, len(alive) + 1)]
+        base = prompt.value.rstrip("\n")
+        prompt.value = (f"{base}\n" if base else "") + "\n".join(tokens)
+        # 文本变更会触发一次重排，按最终 token 覆盖映射，避免指到上一条消息的图
+        self._pasted_images.update(
+            {token: path for token, path in zip(tokens, alive)}
+        )
+
     def _start_exchange(self, text: str, images: list[Path]) -> None:
         """把消息发给会话；渲染由 exchange_start 事件驱动。"""
         if self._permission_pending:

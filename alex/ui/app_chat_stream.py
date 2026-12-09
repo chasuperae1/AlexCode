@@ -9,6 +9,7 @@ from rich.text import Text
 from textual.containers import Vertical
 from textual.widgets import Collapsible, Static
 
+from alex.core.compaction import visible_summary
 from alex.ui.chat_blocks import (
     event_line,
     skill_line,
@@ -487,19 +488,27 @@ class ChatStreamMixin:
         label = "≡ Context compacted"
         if detail:
             label += f" · {detail}"
+        # state.summary 是给模型看的那一份，带着 <conversation-checkpoint>
+        # 外壳；直接渲染会被 Markdown 当 HTML 块整段吞掉（正文没有空行时
+        # 卡片展开就是空白），这里先取内层正文。
+        body = visible_summary(summary)
+        if not body:
+            body = "_Compaction produced no summary text._"
         # 实时挂载没有历史重建的宽度缓存，就取聊天区当前宽度，
         # 让摘要和重建路径一样先从预排版出来，展开时才不用等一帧。
         width = int(getattr(self, "_md_build_width", 0) or 0)
         if not width:
             try:
-                body = self.query_one("#chat-body")
-                width = int(body.content_region.width or body.size.width or 0)
+                body_widget = self.query_one("#chat-body")
+                width = int(
+                    body_widget.content_region.width or body_widget.size.width or 0
+                )
             except Exception:
                 width = 0
         # 标题与摘要作为一个整体一次性挂载，避免分块出现像在流式追加。
         return CompactionBlock(
             label,
-            summary,
+            body,
             theme,
             width=width,
             context=getattr(self, "render_context", None),

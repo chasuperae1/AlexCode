@@ -7,7 +7,7 @@ import inspect
 import json
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +68,8 @@ class _ReplyRun:
     tokens_before: int = 0
     # AgentScope 为这次 reply 生成的 id：界面拿它做幂等，重放同一事件不会挂两遍
     reply_id: str = ""
+    # 本轮附带的图片路径：写进检查点，还原消息时和正文一起放回输入框
+    images: list[str] = field(default_factory=list)
 
 
 class ReplyMixin:
@@ -170,6 +172,7 @@ class ReplyMixin:
             context_start=len(self.agent.state.context),
             store=self._snapshots,
             before=self._last_tree,
+            images=[str(path) for path in images],
         )
         handlers = {
             ThinkingBlockStartEvent: self._on_thinking_start,
@@ -908,6 +911,7 @@ class ReplyMixin:
             context_start=context_start,
             history_start=history_start,
             prompt=prompt,
+            images=list(run.images),
             created_at=now_label(),
             files=files,
             exchange_id=exchange_id,

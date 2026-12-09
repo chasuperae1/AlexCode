@@ -10,6 +10,7 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 from typing import Any, Awaitable, Callable
 
 from agentscope.message import TextBlock
@@ -199,16 +200,55 @@ def resolve_ripgrep() -> str | None:
     return None
 
 
+# 失败回显要脱敏的值：--token xxx / API_KEY=xxx / URL 里的口令 / Bearer
+_SECRET_FLAG = re.compile(
+    r"(--?(?:token|password|passwd|secret|api[_-]?key|apikey|auth|access[_-]?key"
+    r"|client[_-]?secret|credential)(?:=|\s+))([^\s\"']+)",
+    re.IGNORECASE,
+)
+_SECRET_ENV = re.compile(
+    r"\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY)"
+    r"[A-Za-z0-9_]*)=([^\s\"']+)",
+)
+_SECRET_URL = re.compile(r"(://[^:/@\s]+:)([^/@\s]+)(@)")
+_SECRET_BEARER = re.compile(r"(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.I)
+
+
+def redact_command(text: str) -> str:
+    """把命令行里的口令类值换成 ***，其余原样保留。"""
+    text = _SECRET_FLAG.sub(r"\1***", text)
+    text = _SECRET_ENV.sub(r"\1=***", text)
+    text = _SECRET_URL.sub(r"\1***\3", text)
+    return _SECRET_BEARER.sub(r"\1***", text)
+
+
+def _echo_argv(argv: list[str]) -> str:
+    """按 Windows 的引用规则还原实际传给进程的命令行。"""
+    return redact_command(subprocess.list2cmdline(list(argv)))
+
+
+class _CmdArgumentError(Exception):
+    """argv 在启动前就无法成立（程序找不到之类）。"""
+
+
 class Cmd(ToolBase):
     """通过 cmd.exe 执行 Windows 命令（不依赖 PowerShell）。"""
 
     name: str = "Cmd"
     description: str = """Executes a Windows cmd.exe command and returns its output.
 
+Two ways to call it:
+ - command: one cmd.exe command string (supports pipes, redirects, &&).
+ - argv: program + argument array, each element passed verbatim. Use this
+   whenever an argument contains spaces, quotes or backslashes — no shell
+   quoting is involved, so nothing gets re-split or escaped twice.
+
 Use this for all Windows shell commands. PowerShell is intentionally not
 available; cmd.exe is the only Windows shell backend. Each call runs in the
-configured working directory; session state does not persist. Encoding is
-switched to UTF-8 (chcp 65001) so Chinese output is readable.
+configured working directory; session state does not persist. On failure the
+result echoes the exact program and arguments that ran (secrets masked), so
+you can see whether the program, the shell or the command itself broke.
+Encoding is switched to UTF-8 (chcp 65001) so Chinese output is readable.
 
 IMPORTANT: Prefer dedicated tools over shell for file work:
  - File search: Glob (NOT dir /s)
@@ -216,13 +256,26 @@ IMPORTANT: Prefer dedicated tools over shell for file work:
  - Read files: Read (NOT type)
  - Edit files: Edit
  - Write files: Write (NOT echo >)
-
-Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
 """
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "cmd.exe command."},
+            "command": {
+                "type": "string",
+                "description": (
+                    "cmd.exe command string. Omit it when using argv."
+                ),
+            },
+            "argv": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "description": (
+                    "Program plus arguments, e.g. [\"git\", \"commit\", \"-m\", "
+                    "\"fix: handle spaces\"]. Each element is one argument; "
+                    "no quoting or escaping in the value."
+                ),
+            },
             "description": {
                 "type": "string",
                 "description": "Short description of what the command does.",
@@ -239,7 +292,7 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
                 "maximum": 600000,
             },
         },
-        "required": ["command"],
+        "anyOf": [{"required": ["command"]}, {"required": ["argv"]}],
     }
     is_concurrency_safe: bool = False
     is_read_only: bool = False
@@ -260,7 +313,9 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
         tool_input: dict[str, Any],
         context,
     ) -> PermissionDecision:
-        command = str(tool_input.get("command", ""))
+        command = str(tool_input.get("command") or "")
+        if not command:
+            command = " ".join(str(part) for part in tool_input.get("argv") or [])
         if "alexcode" in command.lower() and _WRITE_INTENT.search(command):
             return PermissionDecision(
                 behavior=PermissionBehavior.DENY,
@@ -287,22 +342,42 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
 
     async def call(
         self,
-        command: str,
+        command: str = "",
+        argv: list[str] | None = None,
         description: str = "",
         timeout: int = 300000,
     ) -> ToolChunk:
         timeout_ms = max(1, min(int(timeout), 600000))
-        script = f"chcp 65001>nul & {command}"
+        command = (command or "").strip()
+        argv = [str(part) for part in (argv or [])]
+
+        if command and argv:
+            return error_chunk(
+                "Cmd: pass either command or argv, not both. Use argv when "
+                "an argument contains spaces or quotes."
+            )
+        if not command and not argv:
+            return error_chunk("Cmd: one of command or argv is required.")
+
+        echoed = ""
         try:
+            if argv:
+                exec_argv, echoed = self._argv_call(argv)
+            else:
+                exec_argv = ["cmd.exe", "/d", "/s", "/c", f"chcp 65001>nul & {command}"]
+                echoed = f"[command] {redact_command(command)}"
             result = await self._backend.exec_shell(
-                ["cmd.exe", "/d", "/s", "/c", script],
+                exec_argv,
                 cwd=self._cwd,
                 timeout=timeout_ms / 1000.0,
             )
+        except _CmdArgumentError as exc:
+            return error_chunk(f"Cmd argument error (before launch): {exc}\n{echoed}")
         except Exception as exc:
-            return ToolChunk(
-                content=[TextBlock(text=f"Command failed: {command}\n{exc}")],
-                state=ToolResultState.ERROR,
+            return error_chunk(
+                "Cmd failed before the program produced any output "
+                f"({type(exc).__name__} at the launch layer, not the command's "
+                f"exit): {exc}\n{echoed}"
             )
 
         stdout = result.stdout.decode("utf-8", errors="replace").strip()
@@ -312,7 +387,7 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
                 content=[
                     TextBlock(
                         text=(
-                            f"Command timed out ({timeout_ms}ms): {command}\n"
+                            f"Command timed out ({timeout_ms}ms): {echoed}\n"
                             "This is not a failure of the command itself. Rerun "
                             "it with a larger timeout (up to 600000) or split it "
                             "into smaller commands."
@@ -327,6 +402,14 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
         if stderr:
             parts.append(f"[stderr]\n{stderr}")
         parts.append(f"[exit code] {result.exit_code}")
+        if result.exit_code != 0:
+            parts.insert(0, echoed)
+            if result.exit_code == 9009:
+                parts.append(
+                    "[hint] 9009 comes from cmd.exe: it could not find the "
+                    "program. Check the name/path; for .cmd shims use argv so "
+                    "the program is resolved before launch."
+                )
         return ToolChunk(
             content=[TextBlock(text="\n".join(parts))],
             state=(
@@ -335,6 +418,26 @@ Use Cmd for things only a shell can do: running programs, git, pip, curl.exe.
                 else ToolResultState.ERROR
             ),
         )
+
+    def _argv_call(self, argv: list[str]) -> tuple[list[str], str]:
+        """把 argv 变成可直接启动的进程参数，返回 (程序, 回显)。"""
+        program = argv[0]
+        resolved = shutil.which(program) or (
+            program if os.path.isfile(program) else None
+        )
+        if resolved is None:
+            raise _CmdArgumentError(
+                f"argv[0] {program!r} is not on PATH and is not a file. "
+                "Give the full path, or use command for a shell builtin."
+            )
+        if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+            # npm/pnpm 这类 shim 只能经 cmd.exe 启动；参数交给
+            # list2cmdline 引用，空格与引号不会被二次拆开。
+            inner = subprocess.list2cmdline([resolved, *argv[1:]])
+            echoed = f"[argv] {redact_command(inner)}"
+            return ["cmd.exe", "/d", "/s", "/c", inner], echoed
+        final = [resolved, *argv[1:]]
+        return final, f"[argv] {_echo_argv(final)}"
 
 
 AskCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
