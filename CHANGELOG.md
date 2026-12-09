@@ -20,6 +20,16 @@ Semantic Versioning.
   checkpoint is updated in place instead of rewritten from scratch. Applies to the main agent,
   sub-agents, and manual `/compact`.
 
+- Replies are typeset while they stream, the way opencode renders its transcript: text is cut at
+  Markdown block boundaries (paragraph, list, table, fence), every block that has settled is
+  rendered once into its own widget and cached by `RenderContext`, and only the block still
+  growing is re-rendered on the 0.15 s tick. Raw Markdown no longer flashes first and flips into
+  a layout when the reply ends; settled blocks are never dropped, so a long answer keeps its
+  opening on screen; an open code fence stays plain until its closing fence arrives and is then
+  highlighted once; tables appear when their delimiter row shows up. Oversized tails (a single
+  block past 2 000 characters, an open fence past 16 lines, and long lists) drop to plain text
+  for that frame only, so per-frame cost stays bounded.
+
 ### Added
 
 - Settings can delete rules, skills and memory in place: `✕` sits at the right edge of each

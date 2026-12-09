@@ -165,10 +165,6 @@ class ChatLog(VerticalScroll):
         width: 1fr;
     }
 
-    ChatLog .stream-hidden {
-        color: $text-muted;
-    }
-
     ChatLog .user-bubble {
         background: $primary 18%;
         border: round $primary 18%;

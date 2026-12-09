@@ -24,15 +24,23 @@ from alex.ui.activity import SHELL_TOOLS
 from alex.ui.constants import ASSISTANT
 from alex.ui.panels import ChatLog, CompactionBlock, ConciseSummary
 from alex.ui.sources import format_bytes
+from alex.ui.stream_blocks import split_region
 from alex.ui.widgets import _format_tokens
 
-# 流式正文超过这个长度就只保留尾部，避免超长 Markdown 反复重排
+# 思考正文超过这个长度就只保留尾部，避免超长文本反复重排
 _STREAM_TRUNCATE = 5000
 _STREAM_TAIL = 3000
-# 每攒够这么多字符就把稳定前缀冻结成独立块，只有尾巴跟着 delta 变化
-_STREAM_FREEZE_CHARS = 500
-# 冻结块最多保留几块（6 × ≥500 字符，和解冻前的尾巴上限对齐）
-_STREAM_FROZEN_BLOCKS = 6
+# 流式尾巴超过这么多字符就不再每帧重排 Markdown，退回纯文本
+# （本机 7 µs/字符：2000 字约 14 ms，是 0.15s 刷新间隔能接受的量级）
+_STREAM_TAIL_MAX = 2000
+# 围栏还没闭合、且超过这么多行时先不高亮，等闭合后一次上色
+_STREAM_FENCE_MD_LINES = 16
+# 定稿块数量上限：再多就不再切块，剩下的继续留在尾巴里
+_STREAM_MAX_BLOCKS = 200
+# 这些块类型的尾巴每帧都会变，但同一行内的增量可以先不刷（终端式逐行出现）
+_LINE_GATED = {"fence", "table", "code_block"}
+# 这些块类型末尾可以挂光标；表格会被光标多撑出一格，代码块里没必要
+_CURSOR_KINDS = {"paragraph", "heading", "bullet_list", "ordered_list", "blockquote"}
 
 
 class ChatStreamMixin:
@@ -318,13 +326,6 @@ class ChatStreamMixin:
         """
         if self._stream_md is not None:
             raw = self.view.stream_text[self._stream_offset:]
-            segment = raw
-            if len(segment) > _STREAM_TRUNCATE:
-                segment = (
-                    "… (earlier content hidden)\n" + segment[-_STREAM_TAIL:]
-                )
-            # 冻结前缀只是流式阶段的临时块，最终正文由下面这份 Markdown 承载。
-            self._drop_stream_frozen()
             # 工具/思考之前的中间正文也要进 history，否则主题切换或设置变更
             # 触发重建时，这段只存在于当前界面的文字会消失。验收者说的正文
             # 记成 verifier_text，重建时才不会挂到 Alex 名下。
@@ -334,12 +335,14 @@ class ChatStreamMixin:
                     "verifier_text" if self._verifier_mode else ASSISTANT,
                     persisted,
                 )
-            self._render_stream_segment(segment)
+            # 定稿的块保持原样，只把尾巴补成最终排版；整段重排会让屏幕闪一下。
+            self._render_stream_segment(raw)
             self._stream_md = None
             # 已落进 history 的中间正文不能继续留在流式缓冲里，否则重建时
             # 会同时挂出 history 版和当前流式版两份。
             self.view.stream_text = ""
             self._stream_offset = 0
+            self._stream_frozen_upto = 0
             self._place_concise_summary()
 
     def _begin_stream(self) -> None:
@@ -348,17 +351,20 @@ class ChatStreamMixin:
             return
         chat = self._chat()
         theme = self.current_theme
-        # 新一轮从当前偏移开始冻，上一轮遗留的冻结块不该再被算进来。
+        # 新一轮从当前偏移开始切块，上一轮遗留的定稿块不该再被算进来。
         self._stream_frozen = []
         self._stream_frozen_upto = self._stream_offset
-        self._stream_hidden_marker = None
+        self._stream_tail_key = None
         if not self._verifier_mode:
             role = Static(
                 Text("Alex", style=f"bold {theme.primary}"), classes="role"
             )
             chat.add_widget(role)
         md = MarkdownStatic(
-            Text(self.view.stream_text[self._stream_offset:] + " ▍"), classes="md"
+            Text(self.view.stream_text[self._stream_offset:] + " ▍"),
+            classes="md",
+            context=getattr(self, "render_context", None),
+            cache=False,
         )
         chat.add_widget(md)
         self._stream_md = md
@@ -366,105 +372,112 @@ class ChatStreamMixin:
         self._place_concise_summary()
 
     def _flush_stream(self) -> None:
-        """节流刷新：流式阶段用纯文本渲染，结束时再一次性转成 Markdown。
+        """节流刷新：已定稿的块各渲染一次，只有尾巴跟着 delta 重排。
 
-        已经稳定的前缀每攒够 ``_STREAM_FREEZE_CHARS`` 就切成独立的冻结块，
-        只有最后那块尾巴跟着 delta 重排：整段文字每 0.15s 重新量一次布局的
-        代价随长度线性增长，长回复就是这样卡住的。
+        OpenCode 的做法是「完成的 part 渲染一次并缓存，只有正在流式的那个
+        part 每帧重渲染」。这里用 markdown-it 的顶层块边界切分：段落、列表、
+        表格、围栏一旦确定收尾就挂成独立块（渲染结果进 LRU），只有最后一块
+        留在流式控件里，于是每帧成本只跟尾巴长度有关，和整篇回答无关。
         """
         if not self._stream_dirty:
             return
         self._stream_dirty = False
         if self._stream_md is not None:
-            display = self.view.stream_text[self._stream_offset:]
-            start = self._freeze_stream_prefix(display)
-            tail = display[start:]
-            if len(tail) > _STREAM_TRUNCATE:
-                tail = "… (earlier content hidden)\n" + tail[-_STREAM_TAIL:]
-            self._stream_md.update(Text(tail + " ▍"))
+            self._render_stream_tail()
         if self.view.thinking:
             self._thinking_ticks += 1
             if self._thinking_ticks % 3 == 0:
                 self._update_thinking()
 
-    def _freeze_stream_prefix(self, display: str) -> int:
-        """把稳定的前缀挂成冻结块，返回尾巴在 ``display`` 里的起点。
+    def _stream_region(self) -> str:
+        """已经定稿的块之后、还在增长的那一段正文。"""
+        start = max(
+            0, int(getattr(self, "_stream_frozen_upto", 0)) - self._stream_offset
+        )
+        return self.view.stream_text[self._stream_offset:][start:]
 
-        切点只认换行（优先空行），避免把一个句子劈成两块；找不到切点就
-        先不冻，等下一段 delta 攒够了再说。
-        """
+    def _render_stream_tail(self) -> None:
+        """重排尾巴：先把能定稿的块挂出去，再渲染剩下的这一块。"""
+        md = self._stream_md
+        if md is None:
+            return
+        region = self._stream_region()
+        split = split_region(region)
+        if split.committed and self._commit_stream_block(split.committed):
+            region = split.tail
+            split = split_region(region)
+        tail = region
+        plain = self._tail_is_plain(tail, split)
+        if not self._tail_needs_update(tail, split, plain):
+            return
+        if plain:
+            # 超长尾巴 / 未闭合的大代码块：纯文本每帧便宜得多，而且一个字都
+            # 不裁——裁掉的开头不会有人补回来，闭合那一刻整块定稿再把高亮补上。
+            md.update(Text(tail + " ▍"))
+            return
+        text = tail
+        if split.kind in _CURSOR_KINDS:
+            text += " ▍"
+        md.update(text)
+
+    def _commit_stream_block(self, chunk: str) -> bool:
+        """把一段已定稿的 Markdown 挂成独立块：渲染一次，之后不再重排。"""
         state = getattr(self, "_stream_frozen", None)
         if state is None:
             state = self._stream_frozen = []
-        start = max(0, int(getattr(self, "_stream_frozen_upto", 0)) - self._stream_offset)
-        if len(display) - start < _STREAM_FREEZE_CHARS:
-            return start
-        cut = display.find("\n\n", start + _STREAM_FREEZE_CHARS)
-        if cut < 0:
-            cut = display.find("\n", start + _STREAM_FREEZE_CHARS)
-        if cut <= start:
-            return start
-        chunk = display[start:cut]
-        tail = self._stream_md
+        if len(state) >= _STREAM_MAX_BLOCKS:
+            return False
+        md = self._stream_md
+        context = getattr(self, "render_context", None)
         try:
             body = self._chat().query_one("#chat-body")
-            frozen = Static(Text(chunk), classes="md stream-frozen")
-            if tail is not None and tail.parent is body:
-                body.mount(frozen, before=tail)
-            else:
-                body.mount(frozen)
-        except Exception:  # 聊天区还没就绪：这一帧先不冻
-            return start
-        state.append(frozen)
-        self._stream_frozen_upto = self._stream_offset + cut
-        # 冻结块也封顶：整段流式正文超过 _STREAM_TRUNCATE 就从最老的丢起。
-        # 被挤掉的那几块在流式阶段就看不到了，必须留一句提示，否则屏幕上
-        # 的正文会从中间开始（最终 Markdown 会补全，但过程中要能看出来）。
-        dropped = False
-        while len(state) > _STREAM_FROZEN_BLOCKS:
-            oldest = state.pop(0)
-            try:
-                oldest.remove()
-            except Exception:
-                pass
-            dropped = True
-        if dropped:
-            self._stream_hidden_notice()
-        return cut
-
-    def _stream_hidden_notice(self) -> None:
-        """在最早还剩的冻结块上方挂一句“前面被隐藏”，同一次流式只挂一条。"""
-        if getattr(self, "_stream_hidden_marker", None) is not None:
-            return
-        try:
-            body = self._chat().query_one("#chat-body")
-            marker = Static(
-                Text("… (earlier content hidden)"),
-                classes="md stream-hidden",
+            block = MarkdownStatic(
+                chunk,
+                classes="md stream-frozen",
+                context=context,
+                width=int(getattr(context, "width", 0) or 0),
             )
-            first = self._stream_frozen[0] if self._stream_frozen else self._stream_md
-            if first is not None and first.parent is body:
-                body.mount(marker, before=first)
+            if md is not None and md.parent is body:
+                body.mount(block, before=md)
             else:
-                body.mount(marker)
-        except Exception:  # 聊天区还没就绪：等下一次冻结再补
-            return
-        self._stream_hidden_marker = marker
+                body.mount(block)
+        except Exception:  # 聊天区还没就绪：这一帧先不切
+            return False
+        state.append(block)
+        self._stream_frozen_upto += len(chunk)
+        self._stream_tail_key = None
+        return True
+
+    def _tail_is_plain(self, tail: str, split) -> bool:
+        """尾巴太长（或未闭合代码块太大）就退回纯文本，保证每帧成本有上限。"""
+        if len(tail) > _STREAM_TAIL_MAX:
+            return True
+        return (
+            split.kind == "fence"
+            and not split.closed
+            and tail.count("\n") > _STREAM_FENCE_MD_LINES
+        )
+
+    def _tail_needs_update(self, tail: str, split, plain: bool) -> bool:
+        """代码块 / 表格按行刷：行没长完就先不重排，省掉行内每个 token 一帧。"""
+        if plain:
+            return True
+        if split.kind not in _LINE_GATED:
+            self._stream_tail_key = None
+            return True
+        key = (split.kind, tail.count("\n"))
+        if key == getattr(self, "_stream_tail_key", None):
+            return False
+        self._stream_tail_key = key
+        return True
 
     def _drop_stream_frozen(self) -> None:
-        """收尾/重建：撤掉冻结前缀和隐藏提示，正文交给最终那份 Markdown。"""
+        """撤掉流式阶段挂出的定稿块：只有整段要换成附件卡时才需要。"""
         for widget in getattr(self, "_stream_frozen", []) or []:
             try:
                 widget.remove()
             except Exception:
                 pass
-        marker = getattr(self, "_stream_hidden_marker", None)
-        if marker is not None:
-            try:
-                marker.remove()
-            except Exception:
-                pass
-        self._stream_hidden_marker = None
         self._stream_frozen = []
         self._stream_frozen_upto = self._stream_offset
 

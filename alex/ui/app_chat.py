@@ -130,24 +130,32 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
         )
 
     def _render_stream_segment(self, content: str) -> None:
-        """流式正文收尾：有文件链接时在正文位置换成卡片并移除流式块。"""
+        """流式正文收尾：只定稿尾巴，已定稿的块保持原样。
+
+        以前这里会把冻结前缀全部撤掉、把整段交给一个 Markdown 控件重排，
+        于是屏幕上「原文」在收尾那一帧突然变成排版，长回答还会卡一下。
+        现在前缀块各自就是最终排版，只把尾巴补成 Markdown 即可。
+        """
         md = self._stream_md
         if md is None:
             return
-        # 冻结前缀只是流式阶段的临时镜像，最终正文一次性换成 Markdown。
-        self._drop_stream_frozen()
         parts = split_file_links(content)
-        if not any(isinstance(part, Attachment) for part in parts):
-            md.update(content)
+        if any(isinstance(part, Attachment) for part in parts):
+            # 附件卡要按正文顺序重排整段，定稿块只能撤掉重来。
+            self._drop_stream_frozen()
+            widgets = content_widgets(content, self.current_theme, ctx=self._block_context())
+            parent = md.parent
+            if parent is not None and widgets:
+                parent.mount_all(widgets, before=md)
+                md.remove()
+            else:
+                md.update(content)
+            self._stream_md = None
             return
-        widgets = content_widgets(content, self.current_theme, ctx=self._block_context())
-        parent = md.parent
-        if parent is not None and widgets:
-            parent.mount_all(widgets, before=md)
-            md.remove()
-        else:
-            md.update(content)
-        self._stream_md = None
+        start = max(
+            0, int(getattr(self, "_stream_frozen_upto", 0)) - self._stream_offset
+        )
+        md.update(content[start:])
 
     def _build_queue_card(self, content: str) -> QueueCard | None:
         try:

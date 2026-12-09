@@ -349,7 +349,10 @@ def markdown_to_text(
 
 
 class MarkdownStatic(Static):
-    """Markdown 文本块：渲染为 ``Text``，可直接选中复制；流式阶段接收 ``Text``。
+    """Markdown 文本块：渲染为 ``Text``，可直接选中复制。
+
+    流式尾巴也挂在这里：传 Markdown 源串就排版（块级切分后的尾巴），
+    传 ``Text`` 就按纯文本显示（超长尾巴与未闭合的大代码块兜底）。
 
     ``width`` 用于历史重建：此时控件还没挂载、拿不到 ``content_region``，
     但聊天区宽度已经确定，提前按这个宽度排好版，挂上去的第一帧就有正文，
@@ -366,6 +369,7 @@ class MarkdownStatic(Static):
         app=None,
         width: int = 0,
         context=None,
+        cache: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(Text(""), **kwargs)
@@ -374,6 +378,9 @@ class MarkdownStatic(Static):
         self._render_epoch = -1
         self._host_app = app
         self._hint_width = int(width or 0)
+        # 流式尾巴每一帧都是新文本，进 LRU 只会把历史块挤出去；这种块直接
+        # 渲染，不进缓存。定稿的块照常走缓存，后续 resize / 换主题才便宜。
+        self._cache_markdown = bool(cache)
         # 注意：不能叫 ``_context``——``MessagePump._context`` 是消息泵自己
         # 的上下文管理器，同名实例属性会把它覆盖掉，挂载时直接 TypeError。
         self._render_ctx = context
@@ -458,7 +465,18 @@ class MarkdownStatic(Static):
         self._render_width = width
         self._render_epoch = epoch
         if context is not None:
-            super().update(context.render(self._markdown, width))
+            if self._cache_markdown:
+                super().update(context.render(self._markdown, width))
+            else:
+                style_theme, syntax_theme = context.themes()
+                super().update(
+                    markdown_to_text(
+                        self._markdown,
+                        width,
+                        style_theme=style_theme,
+                        syntax_theme=syntax_theme,
+                    )
+                )
             return
         host = self._host_app
         if host is None:

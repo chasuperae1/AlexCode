@@ -360,7 +360,6 @@ class EventRouterMixin:
         self._stream_offset = 0
         self._stream_frozen = []
         self._stream_frozen_upto = 0
-        self._stream_hidden_marker = None
         self._live_runs.clear()
         self._live_tool_data.clear()
         self._refresh_task_status()

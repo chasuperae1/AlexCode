@@ -159,9 +159,11 @@ class AlexApp(
 
         # 当前正文块从 stream_text 的哪个位置开始（回答选择题后另起一块）
         self._stream_offset = 0
-        # 流式阶段已经冻结成独立控件的前缀块，以及冻结到的绝对偏移
+        # 流式阶段已经定稿成独立控件的块，以及定稿到的绝对偏移
         self._stream_frozen: list = []
         self._stream_frozen_upto = 0
+        # 尾巴上一次按行渲染时用过的 (类型, 行数)，用来跳过行内增量
+        self._stream_tail_key: tuple | None = None
 
         # 本轮是否收到过正文增量（没有时在结束时用全文兜底）
         self._turn_text_streamed = False

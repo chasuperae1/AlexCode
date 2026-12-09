@@ -665,7 +665,6 @@ class HistoryMixin:
         self._stream_offset = 0
         self._stream_frozen = []
         self._stream_frozen_upto = 0
-        self._stream_hidden_marker = None
         self._turn_text_streamed = False
         self._turn_diff_cards = 0
         self._concise_card = None

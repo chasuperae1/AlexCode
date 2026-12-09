@@ -402,7 +402,6 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self._stream_offset = 0
         self._stream_frozen = []
         self._stream_frozen_upto = 0
-        self._stream_hidden_marker = None
         if self._thinking_box is not None:
             self._finish_thinking(self.view.thinking.strip())
         self.view.thinking = ""
