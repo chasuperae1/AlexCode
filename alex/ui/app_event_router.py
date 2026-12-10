@@ -324,16 +324,21 @@ class EventRouterMixin:
 
     # ---------------------------------------------------------------- 人工接管
     def _on_takeover_request(self, data: dict) -> None:
-        self.run_worker(
-            self._show_takeover(data), exclusive=True, group="takeover"
-        )
+        # 同步落卡：接管卡必须在事件顺序里就位，不能被后来者取消掉
+        self._show_takeover(data, self._active_tab())
 
     def _on_takeover_card(self, data: dict) -> None:
         request_id = str(data.get("request_id", ""))
+        if not request_id:
+            return
+        state = self._takeover_advance(request_id, str(data.get("state") or "waiting"))
+        owner = getattr(self, "_takeover_owner", None)
+        if owner is not None and isinstance(getattr(owner, "takeover", None), dict):
+            if str(owner.takeover.get("request_id") or "") == request_id:
+                owner.takeover["state"] = state
         if request_id != self._takeover_request_id:
             return
-        state = str(data.get("state") or "waiting")
-        if self._takeover_payload:
+        if self._takeover_payload is not None:
             self._takeover_payload["state"] = state
         card = self._takeover_card
         if card is not None and state in {"waiting", "active", "checking"}:
@@ -341,18 +346,13 @@ class EventRouterMixin:
 
     def _on_takeover_end(self, data: dict) -> None:
         request_id = str(data.get("request_id", ""))
-        if request_id != self._takeover_request_id:
+        if not request_id:
             return
-        card = self._takeover_card
-        if card is not None:
-            card.set_state(
-                "done" if str(data.get("status") or "") == "completed" else "stop"
-            )
-        self._takeover_card = None
-        self._takeover_payload = None
-        self._takeover_request_id = ""
-        self._set_takeover_lock(False)
-        self._set_activity("")
+        self._settle_takeover(
+            getattr(self, "_takeover_owner", None),
+            request_id,
+            str(data.get("status") or ""),
+        )
 
     # ---------------------------------------------------------------- 上下文 / 历史
     def _on_compaction(self, data: dict) -> None:

@@ -53,6 +53,8 @@ class WorkspaceTab:
         default_factory=asyncio.Lock, repr=False, compare=False
     )
     closing: bool = False
+    # 未结的接管请求挂在发起它的标签上：切走时收进这里，切回来再摆出来
+    takeover: dict | None = None
 
     @property
     def name(self) -> str:
@@ -348,6 +350,23 @@ class TabsMixin:
             # 旧连接退场后的迟到事件：不改徽标、不清状态、不触发重连
             return
         active = tab is self._active_tab()
+        # 接管卡属于标签：后台标签也记下来，前台照旧画界面。
+        if kind == "takeover_request":
+            tab.takeover = dict(data)
+        elif kind == "takeover_card" and isinstance(tab.takeover, dict):
+            if str(tab.takeover.get("request_id") or "") == str(
+                data.get("request_id") or ""
+            ):
+                # 迟到的事件不能让卡片倒退：只按状态机往前推
+                tab.takeover["state"] = self._takeover_advance(
+                    str(data.get("request_id") or ""),
+                    str(data.get("state") or "waiting"),
+                )
+        elif kind == "takeover_end" and isinstance(tab.takeover, dict):
+            if str(tab.takeover.get("request_id") or "") == str(
+                data.get("request_id") or ""
+            ):
+                tab.takeover = None
         was_need = tab.need
         changed = self._sync_tab_state(tab, kind, data, active=active)
         if active:
@@ -484,6 +503,8 @@ class TabsMixin:
         self.link = link
         self._workspace = str(target.workspace)
         self._reset_session_view()
+        # 上一张标签的接管锁必须跟着它的卡一起收走，否则 B 的输入被 A 锁住
+        self._set_takeover_lock(False)
         try:
             data = await link.rpc("snapshot")
         except LinkError:
@@ -495,6 +516,9 @@ class TabsMixin:
         # 回包晚到：界面已经属于别的标签或换过连接，这份快照只能丢掉
         if self.link is not link or target is not self._active_tab():
             return
+        # 快照是权威：会话已经不再等待，就别把旧卡再摆回来
+        pending = data.get("pending_takeover") if isinstance(data, dict) else None
+        target.takeover = dict(pending) if isinstance(pending, dict) else None
         self._apply_snapshot(data)
         target.unread = False
         target.need = False
@@ -525,6 +549,13 @@ class TabsMixin:
         self._turn_diff_cards = 0
         self._permission_card = None
         self._settings_cache = None
+        # 屏上的接管卡只属于上一张标签：先收掉，别让 A 的卡跟到 B
+        self._takeover_card = None
+        self._takeover_card_id = ""
+        self._takeover_payload = None
+        self._takeover_request_id = ""
+        self._takeover_pending = False
+        self._takeover_owner = None
 
     def _tab_step(self, delta: int) -> None:
         if len(self._tabs) <= 1 or self._screen_stack_depth() > 1:

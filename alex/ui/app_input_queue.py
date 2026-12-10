@@ -87,6 +87,11 @@ class InputQueueMixin:
             # 权限卡继承 ToolDiffCard，Esc 必须先 Deny，而不是折叠卡片
             self._permission_card.action_deny()
             return
+        if getattr(self, "_takeover_pending", False):
+            # 接管未决时 Esc 就是取消：与取消按钮走同一条收口，状态机保证只生效一次
+            if self._takeover_owner_is_active():
+                self._handle_takeover_action(self._takeover_request_id, "cancel")
+            return
         card = self._focused_tool_card()
         if card is not None:
             card.action_toggle()

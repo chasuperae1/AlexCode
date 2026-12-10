@@ -721,6 +721,11 @@ reason: optional short internal note, not shown on the card."""
                 f"Takeover timed out for {target}. Do not continue the blocked "
                 "step; stop and report what the user still needs to do."
             )
+        elif status == "busy":
+            text = (
+                f"Another takeover is already pending; the request for {target} "
+                "was not shown. Wait for the pending one to finish, then ask again."
+            )
         else:
             text = (
                 f"User cancelled takeover for {target}. Stop the blocked step "

@@ -327,6 +327,14 @@ class ToolsMixin:
         """RequestTakeover 工具的会话侧：广播卡片并等待用户完成或取消。"""
         if self._stopping:
             return {"status": "cancelled", "reason": "session stopping"}
+        if self._pending_takeover is not None or self._takeover_future is not None:
+            # One hand-off at a time: a second request must never rewrite the
+            # first one's card or request id.
+            return {
+                "status": "busy",
+                "reason": "another takeover is already pending",
+                "target": str(payload.get("target") or ""),
+            }
         request_id = uuid.uuid4().hex
         request = {
             **payload,
@@ -384,14 +392,19 @@ class ToolsMixin:
         ):
             raise SessionError("stale_takeover", "no matching pending takeover")
         if action == "start":
-            if self._pending_takeover.get("state") == "active":
+            state = self._pending_takeover.get("state")
+            if state == "active":
+                # 重复开始是幂等的；卡片已经在 active，不做第二次广播
                 return
+            if state != "waiting":
+                # 已经开始过、已经完成或已取消：不能再走回 active（复活）
+                raise SessionError("stale_takeover", "takeover already moved on")
             self._pending_takeover["state"] = "active"
             self.emit("takeover_card", dict(self._pending_takeover))
             return
         if action == "complete":
-            if self._pending_takeover.get("state") not in {"waiting", "active"}:
-                raise SessionError("stale_takeover", "takeover is not active")
+            if self._pending_takeover.get("state") != "active":
+                raise SessionError("stale_takeover", "takeover was not started")
             self._pending_takeover["state"] = "checking"
             self.emit("takeover_card", dict(self._pending_takeover))
             if not self._takeover_future.done():
@@ -403,6 +416,13 @@ class ToolsMixin:
                 )
             return
         if action == "cancel":
+            state = self._pending_takeover.get("state")
+            if state == "cancelled":
+                # 已经取消过：同一条终态，第二次不再算一次结果
+                return
+            if state not in {"waiting", "active"}:
+                # 已经完成（checking）：取消不能把结果改成“取消”
+                raise SessionError("stale_takeover", "takeover already completed")
             self._pending_takeover["state"] = "cancelled"
             if not self._takeover_future.done():
                 self._takeover_future.set_result(

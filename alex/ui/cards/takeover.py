@@ -129,7 +129,7 @@ class TakeoverCard(PermissionDiffCard):
             )
             lines.append(
                 Text(
-                    "Alex is paused. It will verify before resuming.",
+                    "Alex is paused. Press Enter when you are done.",
                     style=theme.foreground,
                 )
             )
@@ -151,7 +151,7 @@ class TakeoverCard(PermissionDiffCard):
             )
             lines.append(
                 Text(
-                    "Press Enter when done. Alex verifies before resuming.",
+                    "Press Enter when done. Alex resumes the blocked step.",
                     style=theme.foreground,
                 )
             )
@@ -163,11 +163,10 @@ class TakeoverCard(PermissionDiffCard):
             )
         elif state == "checking":
             lines.append(
-                Text("Verifying sign-in state.", style=f"bold {theme.foreground}")
+                Text("Handing control back to Alex.", style=f"bold {theme.foreground}")
             )
-            lines.append(Text(f"✓ URL reached {target}.", style=theme.success))
             lines.append(
-                Text("… Reading the login marker.", style=theme.secondary)
+                Text("Takeover reported complete.", style=theme.secondary)
             )
         return lines
 
@@ -177,7 +176,7 @@ class TakeoverCard(PermissionDiffCard):
         icon, label, style = {
             "waiting": ("⚠", "Takeover required", theme.warning),
             "active": ("●", "Takeover active", theme.primary),
-            "checking": ("◌", "Checking sign-in", theme.accent),
+            "checking": ("…", "Resuming work", theme.accent),
             "done": ("✓", "Takeover complete", theme.success),
             "stop": ("⊘", "Takeover cancelled", theme.error),
         }.get(state, ("⚠", "Takeover required", theme.warning))
@@ -196,7 +195,7 @@ class TakeoverCard(PermissionDiffCard):
         elif state == "stop":
             label = "Agent stopped"
         elif state == "checking":
-            label = "snapshot"
+            label = "handoff"
         else:
             label = _mmss(time.monotonic() - self._started_at)
         return Text(label, style=self._theme.secondary)
@@ -218,7 +217,7 @@ class TakeoverCard(PermissionDiffCard):
                 style=theme.secondary,
             )
         elif state == "checking":
-            text.append("Checking", style=f"bold {theme.accent}")
+            text.append("Handing back", style=f"bold {theme.accent}")
             text.append(
                 f" · Alex paused · {self._takeover_target}",
                 style=theme.secondary,
@@ -268,6 +267,9 @@ class TakeoverCard(PermissionDiffCard):
         if state not in {"waiting", "active", "checking", "done", "stop"}:
             return
         self._state = state
+        settled = state in {"done", "stop"}
+        # 终态卡不参与焦点：Tab 不再停在它上面，也不把光标从输入框拉走
+        self.can_focus = not settled
         if state in {"done", "stop"} and self._timer is not None:
             try:
                 self._timer.stop()
@@ -275,6 +277,11 @@ class TakeoverCard(PermissionDiffCard):
                 pass
             self._timer = None
         self._refresh_state()
+        if settled and self.has_focus:
+            try:
+                self.app.set_focus(self.app.query_one("#prompt"))
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ 交互
     def choose(self, action: str) -> None:

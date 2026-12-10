@@ -121,19 +121,12 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             self._ask_payload = None
         pending_takeover = data.get("pending_takeover")
         if pending_takeover:
-            self.run_worker(
-                self._show_takeover(pending_takeover),
-                exclusive=True,
-                group="takeover",
-            )
+            self._show_takeover(pending_takeover, self._active_tab())
         elif getattr(self, "_takeover_pending", False):
             # Another window finished it, or the request disappeared while
             # this tab was disconnected: do not leave a stale takeover card.
-            self._on_takeover_end(
-                {
-                    "request_id": self._takeover_request_id,
-                    "status": "cancelled",
-                }
+            self._settle_takeover(
+                self._takeover_owner, self._takeover_request_id, "cancelled"
             )
 
     def _set_permission_lock(self, active: bool) -> None:
@@ -170,15 +163,38 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         prompt.placeholder = PROMPT_PLACEHOLDER
         prompt.focus()
 
-    def _takeover_card_state(self) -> str:
-        payload = self._takeover_payload or {}
-        state = str(payload.get("state") or "waiting")
-        return state if state in {"waiting", "active", "checking", "stop"} else "waiting"
+    # ------------------------------------------------------------ 接管：状态机
+    _TAKEOVER_RANK = {"waiting": 0, "active": 1, "checking": 2}
+    _TAKEOVER_SETTLED = {"completed": "done", "cancelled": "stop", "timeout": "stop"}
+
+    def _takeover_state_for(self, request_id: str, fallback: str = "waiting") -> str:
+        state = self._takeover_states.get(request_id, fallback)
+        # 终态也要如实返回：不然已经收口的卡会被当成 waiting 再放行动作
+        if state in self._TAKEOVER_RANK or state in {"done", "stop"}:
+            return state
+        return "waiting"
+
+    def _takeover_advance(self, request_id: str, state: str) -> str:
+        """Only move forward: a late ``waiting`` event must not undo ``active``."""
+        if state not in self._TAKEOVER_RANK:
+            return self._takeover_state_for(request_id)
+        current = self._takeover_states.get(request_id)
+        if current is None or self._TAKEOVER_RANK[state] >= self._TAKEOVER_RANK[current]:
+            self._takeover_states[request_id] = state
+            return state
+        return current
+
+    def _takeover_owner_is_active(self) -> bool:
+        owner = self._takeover_owner
+        return owner is not None and owner is self._active_tab()
 
     def _attach_takeover_card(self) -> None:
         """Mount a takeover card from the current payload (snapshot / rebuild)."""
         payload = dict(getattr(self, "_takeover_payload", None) or {})
         if not payload or not payload.get("request_id"):
+            return
+        if not self._takeover_owner_is_active():
+            # The card belongs to another session: never paint it here.
             return
         request_id = str(payload["request_id"])
         try:
@@ -195,70 +211,214 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             lambda action: self._handle_takeover_action(request_id, action),
         )
         self._takeover_card = card
+        self._takeover_card_id = request_id
         self._takeover_request_id = request_id
         chat.add_widget(card)
-        card.set_state(self._takeover_card_state())
-        card.focus()
+        state = self._takeover_state_for(request_id)
+        card.set_state(state)
+        if state != "stop":
+            card.focus()
 
-    async def _show_takeover(self, payload: dict) -> None:
+    def _show_takeover(self, payload: dict, tab=None) -> None:
         """Render the takeover request once; reconnect snapshots reuse the card."""
         request_id = str(payload.get("request_id") or "")
         if not request_id:
             return
+        tab = tab if tab is not None else self._active_tab()
+        if tab is None:
+            return
+        if request_id in self._takeover_ended:
+            # Already settled elsewhere: only a terminal card may appear, never
+            # a live one (that would be a revive).
+            self._show_settled_takeover(payload, tab)
+            return
+        if tab is not self._active_tab():
+            # Background session: remember it so the badge and the card come
+            # back on switch, but do not touch the visible chat.
+            if getattr(tab, "takeover", None) is None:
+                tab.takeover = dict(
+                    payload,
+                    state=self._takeover_state_for(
+                        request_id, str(payload.get("state") or "waiting")
+                    ),
+                )
+            return
+        self._takeover_owner = tab
+        self._takeover_request_id = request_id
         self._takeover_payload = dict(payload)
-        self._takeover_pending = True
+        self._takeover_payload["state"] = self._takeover_state_for(
+            request_id, str(payload.get("state") or "waiting")
+        )
+        tab.takeover = dict(self._takeover_payload)
         self._set_takeover_lock(True)
         self._set_activity("Waiting for takeover…")
+        card = getattr(self, "_takeover_card", None)
         if (
-            request_id == self._takeover_request_id
-            and getattr(self, "_takeover_card", None) is not None
-            and self._takeover_card.parent is not None
+            request_id == getattr(self, "_takeover_card_id", "")
+            and card is not None
+            and card.parent is not None
         ):
-            self._takeover_card.set_state(self._takeover_card_state())
+            card.set_state(self._takeover_payload["state"])
             return
         self._ensure_latest_window()
         self._attach_takeover_card()
 
+    def _show_settled_takeover(self, payload: dict, tab) -> None:
+        """A request that ended before its card mounted: show the outcome once."""
+        request_id = str(payload.get("request_id") or "")
+        if tab is not self._active_tab() or request_id in self._takeover_shown:
+            return
+        self._takeover_shown.add(request_id)
+        try:
+            chat = self._chat_ref or self.query_one("#chat", ChatLog)
+        except Exception:
+            return
+        card = TakeoverCard(
+            dict(payload, state="waiting"), self.current_theme, lambda action: None
+        )
+        chat.add_widget(card)
+        card.set_state(self._TAKEOVER_SETTLED.get(self._takeover_final.get(request_id, ""), "stop"))
+        self._restore_prompt_focus()
+
     def _handle_takeover_action(self, request_id: str, action: str) -> None:
         if request_id != self._takeover_request_id:
             return
-        card = getattr(self, "_takeover_card", None)
-        if card is None:
+        owner = self._takeover_owner
+        if owner is None or owner is not self._active_tab():
+            # Stale card in a session that no longer owns the request.
             return
+        card = getattr(self, "_takeover_card", None)
+        state = self._takeover_state_for(request_id)
         if action == "start":
-            card.set_state("active")
-            if self._takeover_payload:
-                self._takeover_payload["state"] = "active"
+            if state != "waiting":
+                return
+            state = "active"
         elif action == "complete":
-            card.set_state("checking")
-            if self._takeover_payload:
-                self._takeover_payload["state"] = "checking"
+            if state != "active":
+                # Finishing without starting is not allowed; the button is
+                # only drawn in the active state anyway.
+                return
+            state = "checking"
         elif action == "cancel":
-            card.set_state("stop")
-            if self._takeover_payload:
-                self._takeover_payload["state"] = "stop"
+            if state not in {"waiting", "active"}:
+                return
+            state = "stop"
         else:
             return
-        self.run_worker(
-            self._send_takeover(request_id, action),
-            exclusive=False,
-            group="takeover-rpc",
-        )
+        self._takeover_states[request_id] = state
+        if self._takeover_payload is not None:
+            self._takeover_payload["state"] = state
+        owner.takeover = dict(self._takeover_payload or {})
+        if card is not None:
+            card.set_state(state)
+        self._queue_takeover(owner, request_id, action)
 
-    async def _send_takeover(self, request_id: str, action: str) -> None:
+    # ------------------------------------------------------------ 接管：RPC
+    def _queue_takeover(self, tab, request_id: str, action: str) -> None:
+        """Serialize actions so request → start → complete keep their order."""
+        self._takeover_outbox.append((tab, request_id, action))
+        if self._takeover_flushing:
+            return
+        self._takeover_flushing = True
+        self.run_worker(self._flush_takeover(), exclusive=False, group="takeover-rpc")
+
+    async def _flush_takeover(self) -> None:
         try:
-            await self._rpc("takeover", request_id=request_id, action=action)
-        except Exception as exc:
-            if request_id != self._takeover_request_id:
+            while self._takeover_outbox:
+                tab, request_id, action = self._takeover_outbox.pop(0)
+                await self._send_takeover(tab, request_id, action)
+        finally:
+            self._takeover_flushing = False
+
+    async def _send_takeover(self, tab, request_id: str, action: str) -> None:
+        """Send to the session that asked, never to whichever tab is on screen."""
+        link = getattr(tab, "link", None)
+        if link is None:
+            await self._refresh_takeover(tab, request_id)
+            return
+        try:
+            await link.rpc("takeover", request_id=request_id, action=action)
+        except LinkError as exc:
+            if exc.code == "stale_takeover":
+                # Already settled: read the truth back, never resend the action.
+                await self._refresh_takeover(tab, request_id)
                 return
-            card = getattr(self, "_takeover_card", None)
-            if card is not None:
-                card.set_state("active" if action == "complete" else "waiting")
+            if exc.unknown or exc.code in {"link_error", "result_unknown"}:
+                await self._refresh_takeover(tab, request_id)
+                return
             self.notify(
                 f"Takeover command failed: {exc}",
                 severity="error",
                 timeout=5,
             )
+            await self._refresh_takeover(tab, request_id)
+        except Exception as exc:
+            self.notify(
+                f"Takeover command failed: {exc}",
+                severity="error",
+                timeout=5,
+            )
+            await self._refresh_takeover(tab, request_id)
+
+    async def _refresh_takeover(self, tab, request_id: str) -> None:
+        """Result unknown: ask the original session, do not replay the action."""
+        link = getattr(tab, "link", None)
+        data = None
+        if link is not None:
+            try:
+                data = await link.rpc("snapshot")
+            except Exception:
+                data = None
+        pending = data.get("pending_takeover") if isinstance(data, dict) else None
+        if pending and str(pending.get("request_id")) == request_id:
+            state = str(pending.get("state") or "waiting")
+            self._takeover_states[request_id] = state
+            if tab is self._takeover_owner and isinstance(
+                getattr(tab, "takeover", None), dict
+            ):
+                tab.takeover["state"] = state
+            if request_id == self._takeover_request_id:
+                if self._takeover_payload is not None:
+                    self._takeover_payload["state"] = state
+                card = getattr(self, "_takeover_card", None)
+                if card is not None:
+                    card.set_state(state)
+                    if state in {"waiting", "active"}:
+                        card.focus()
+                self._set_takeover_lock(True)
+            return
+        # 会话里已经没有这条请求：结果只可能是终态，别再把它当活的挂回去
+        self._settle_takeover(tab, request_id, "cancelled")
+
+    def _settle_takeover(
+        self, tab, request_id: str, status: str, reason: str = ""
+    ) -> None:
+        """One request gets exactly one terminal state; later ones are no-ops."""
+        if not request_id or request_id in self._takeover_ended:
+            return
+        self._takeover_ended.append(request_id)
+        del self._takeover_ended[:-20]
+        self._takeover_final[request_id] = status
+        while len(self._takeover_final) > 20:
+            self._takeover_final.pop(next(iter(self._takeover_final)))
+        self._takeover_states.pop(request_id, None)
+        if tab is not None and isinstance(getattr(tab, "takeover", None), dict):
+            if str(tab.takeover.get("request_id") or "") == request_id:
+                tab.takeover = None
+        if request_id != self._takeover_request_id:
+            return
+        card = getattr(self, "_takeover_card", None)
+        if card is not None:
+            card.set_state(self._TAKEOVER_SETTLED.get(status, "stop"))
+            # 这张卡已经在这个窗口亮过终态：重连快照不要再补一张
+            self._takeover_shown.add(request_id)
+        self._takeover_card = None
+        self._takeover_card_id = ""
+        self._takeover_payload = None
+        self._takeover_request_id = ""
+        self._takeover_owner = None
+        self._set_takeover_lock(False)
+        self._set_activity("")
 
     def _attach_permission_card(self) -> None:
         """按当前主题重建卡片（主题切换后文字颜色也要跟着变）。"""
