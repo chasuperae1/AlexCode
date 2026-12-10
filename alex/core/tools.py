@@ -441,6 +441,7 @@ IMPORTANT: Prefer dedicated tools over shell for file work:
 
 
 AskCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+TakeoverCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 class AskUser(ToolBase):
@@ -611,4 +612,122 @@ skip, continue with the most reasonable default and state the assumption.
                 + "\n".join(f"- {item}" for item in images)
             )
         return text
+
+
+_LABEL_OK = re.compile(r"^[A-Za-z0-9 ._:/+()·-]+$")
+
+
+class RequestTakeover(ToolBase):
+    """Ask the user to take over a manual-only browser or desktop step."""
+
+    name: str = "RequestTakeover"
+    description: str = """Pause and ask the user to finish a manual-only step.
+
+Use only when the current step cannot be completed by tools: login, SSO,
+password, MFA, CAPTCHA, a payment confirmation, or a page that must be clicked
+by a person. Do not use it for normal permission approval.
+
+The UI shows a takeover card and waits. The user starts, acts in the real
+browser/app, then finishes; only then should you resume and verify the page
+before continuing. Never ask the user to paste a password, MFA code or token
+into chat; those stay in the browser or system dialog.
+
+target: short ASCII product or service name for the card title (Jira, GitHub,
+        SSO, Bank). Do not put Chinese in UI labels.
+instruction: one short English sentence shown to the user.
+reason: optional short internal note, not shown on the card."""
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": "Short ASCII product/service name for the UI.",
+            },
+            "instruction": {
+                "type": "string",
+                "description": "One short English instruction.",
+                "default": "",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional internal reason; not shown on the card.",
+                "default": "",
+            },
+        },
+        "required": ["target"],
+    }
+    is_concurrency_safe: bool = False
+    is_read_only: bool = True
+    is_external_tool: bool = False
+    is_state_injected: bool = False
+
+    def __init__(self, takeover: TakeoverCallback | None = None) -> None:
+        super().__init__()
+        self._takeover = takeover
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context,
+    ) -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="Interactive takeover; no permission required.",
+            decision_reason="Waiting for a human takeover",
+        )
+
+    async def call(
+        self,
+        target: str,
+        instruction: str = "",
+        reason: str = "",
+    ) -> ToolChunk:
+        target = " ".join(str(target or "").split()).strip()
+        if not target:
+            return error_chunk("`target` is required.")
+        if not _LABEL_OK.match(target) or len(target) > 40:
+            return error_chunk(
+                "`target` must be a short ASCII product name (for example "
+                "Jira, GitHub, SSO or Bank); UI labels are English."
+            )
+        if self._takeover is None:
+            return ToolChunk(
+                content=[
+                    TextBlock(
+                        text=(
+                            "No interactive takeover UI is available. Do not "
+                            "continue this manual step; explain what the user "
+                            "must do and stop."
+                        )
+                    )
+                ],
+                state=ToolResultState.SUCCESS,
+            )
+        result = await self._takeover(
+            {
+                "target": target,
+                "instruction": str(instruction or "").strip()[:160],
+                "reason": str(reason or "").strip()[:160],
+            }
+        )
+        status = str(result.get("status") or "cancelled")
+        if status == "completed":
+            text = (
+                f"Takeover completed for {target}. Verify the current page or "
+                "window state before continuing the blocked step."
+            )
+        elif status == "timeout":
+            text = (
+                f"Takeover timed out for {target}. Do not continue the blocked "
+                "step; stop and report what the user still needs to do."
+            )
+        else:
+            text = (
+                f"User cancelled takeover for {target}. Stop the blocked step "
+                "and do not keep retrying the same manual action."
+            )
+        return ToolChunk(
+            content=[TextBlock(text=text)],
+            state=ToolResultState.SUCCESS,
+        )
 

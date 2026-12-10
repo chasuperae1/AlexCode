@@ -223,6 +223,10 @@ class AlexApp(
         self._permission_card = None
         self._permission_payload = None
         self._permission_pending = False
+        self._takeover_card = None
+        self._takeover_payload: dict | None = None
+        self._takeover_request_id = ""
+        self._takeover_pending = False
         self._ask_widget = None
         self._ask_request_id = ""
         self._ask_payload: dict | None = None

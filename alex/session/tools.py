@@ -24,6 +24,8 @@ from alex.session.common import (
     record_payload,
 )
 
+_TAKEOVER_TIMEOUT = 600.0  # 10 minutes; the card shows a live elapsed timer
+
 
 def skill_name_from_path(path: str) -> str:
     """从 ``<scope>/skills/<name>/SKILL.md`` 还原技能名；不是技能正文返回空串。"""
@@ -320,6 +322,98 @@ class ToolsMixin:
         if not self._pending_future.done():
             self._pending_future.set_result(value)
         self.emit("confirm_end", {"request_id": request_id, "choice": value.value})
+
+    async def _request_takeover(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """RequestTakeover 工具的会话侧：广播卡片并等待用户完成或取消。"""
+        if self._stopping:
+            return {"status": "cancelled", "reason": "session stopping"}
+        request_id = uuid.uuid4().hex
+        request = {
+            **payload,
+            "request_id": request_id,
+            "agent": "Alex",
+            "cwd": str(workspace_path()),
+            "state": "waiting",
+        }
+        self._pending_takeover = request
+        self._takeover_future = asyncio.get_running_loop().create_future()
+        self._phase = "waiting_takeover"
+        self._set_activity("Waiting for takeover…")
+        self.emit("takeover_request", request)
+        status = "cancelled"
+        reason = ""
+        try:
+            result = await asyncio.wait_for(
+                self._takeover_future, timeout=_TAKEOVER_TIMEOUT
+            )
+            status = str(result.get("status") or "cancelled")
+            reason = str(result.get("reason") or "")
+        except asyncio.TimeoutError:
+            status = "timeout"
+            reason = "no user action within 10 minutes"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            reason = "session interrupted"
+            raise
+        finally:
+            self._pending_takeover = None
+            self._takeover_future = None
+            self._phase = "running" if self._busy else "idle"
+            self._set_activity("")
+            self.emit(
+                "takeover_end",
+                {
+                    "request_id": request_id,
+                    "status": status,
+                    "reason": reason,
+                    "target": request.get("target", ""),
+                },
+            )
+        return {
+            "status": status,
+            "reason": reason,
+            "target": request.get("target", ""),
+        }
+
+    def takeover(self, request_id: str, action: str) -> None:
+        """UI 的接管动作：start / complete / cancel。"""
+        if (
+            self._pending_takeover is None
+            or self._takeover_future is None
+            or self._pending_takeover.get("request_id") != request_id
+        ):
+            raise SessionError("stale_takeover", "no matching pending takeover")
+        if action == "start":
+            if self._pending_takeover.get("state") == "active":
+                return
+            self._pending_takeover["state"] = "active"
+            self.emit("takeover_card", dict(self._pending_takeover))
+            return
+        if action == "complete":
+            if self._pending_takeover.get("state") not in {"waiting", "active"}:
+                raise SessionError("stale_takeover", "takeover is not active")
+            self._pending_takeover["state"] = "checking"
+            self.emit("takeover_card", dict(self._pending_takeover))
+            if not self._takeover_future.done():
+                self._takeover_future.set_result(
+                    {
+                        "status": "completed",
+                        "target": self._pending_takeover.get("target", ""),
+                    }
+                )
+            return
+        if action == "cancel":
+            self._pending_takeover["state"] = "cancelled"
+            if not self._takeover_future.done():
+                self._takeover_future.set_result(
+                    {
+                        "status": "cancelled",
+                        "reason": "user cancelled",
+                        "target": self._pending_takeover.get("target", ""),
+                    }
+                )
+            return
+        raise SessionError("internal", f"unknown takeover action: {action}")
 
     def _pending_ask_path(self) -> Path:
         return session_dir() / "pending_ask.json"

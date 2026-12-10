@@ -16,7 +16,12 @@ from alex.ui.constants import PROMPT_PLACEHOLDER
 from alex.ui.activity import SHELL_TOOLS
 from alex.ui.chat_blocks import permission_class as _permission_card_class
 from alex.ui.panels import ChatLog, CompactionStatus
-from alex.ui.widgets import PermissionDiffCard, PromptInput, ShellPermissionCard
+from alex.ui.widgets import (
+    PermissionDiffCard,
+    PromptInput,
+    ShellPermissionCard,
+    TakeoverCard,
+)
 
 from alex.ui.app_event_router import EventRouterMixin
 from alex.ui.app_history import HistoryMixin
@@ -114,6 +119,13 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         elif self._ask_payload:
             # 另一窗口已作答或请求已取消：不要在本窗口重建时复活旧问题
             self._ask_payload = None
+        pending_takeover = data.get("pending_takeover")
+        if pending_takeover:
+            self.run_worker(
+                self._show_takeover(pending_takeover),
+                exclusive=True,
+                group="takeover",
+            )
 
     def _set_permission_lock(self, active: bool) -> None:
         """权限未决时锁住输入；选择后恢复，但仍受 busy / goal / queue 约束。"""
@@ -131,6 +143,113 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         prompt.disabled = False
         prompt.placeholder = PROMPT_PLACEHOLDER
         prompt.focus()
+
+    def _set_takeover_lock(self, active: bool) -> None:
+        """接管未决时锁住输入，避免用户在等待期间再发一轮。"""
+        self._takeover_pending = active
+        try:
+            prompt = self.query_one("#prompt", PromptInput)
+        except Exception:
+            return
+        if active:
+            prompt.disabled = True
+            prompt.placeholder = "Waiting for takeover…"
+            return
+        if self._permission_pending or self._goal_confirming or self._queue_confirming:
+            return
+        prompt.disabled = False
+        prompt.placeholder = PROMPT_PLACEHOLDER
+        prompt.focus()
+
+    def _takeover_card_state(self) -> str:
+        payload = self._takeover_payload or {}
+        state = str(payload.get("state") or "waiting")
+        return state if state in {"waiting", "active", "checking", "stop"} else "waiting"
+
+    def _attach_takeover_card(self) -> None:
+        """Mount a takeover card from the current payload (snapshot / rebuild)."""
+        payload = dict(getattr(self, "_takeover_payload", None) or {})
+        if not payload or not payload.get("request_id"):
+            return
+        request_id = str(payload["request_id"])
+        try:
+            chat = self._chat_ref or self.query_one("#chat", ChatLog)
+        except Exception:
+            return
+        self._chat_ref = chat
+        old = getattr(self, "_takeover_card", None)
+        if old is not None and old.parent is not None:
+            old.remove()
+        card = TakeoverCard(
+            payload,
+            self.current_theme,
+            lambda action: self._handle_takeover_action(request_id, action),
+        )
+        self._takeover_card = card
+        self._takeover_request_id = request_id
+        chat.add_widget(card)
+        card.set_state(self._takeover_card_state())
+        card.focus()
+
+    async def _show_takeover(self, payload: dict) -> None:
+        """Render the takeover request once; reconnect snapshots reuse the card."""
+        request_id = str(payload.get("request_id") or "")
+        if not request_id:
+            return
+        self._takeover_payload = dict(payload)
+        self._takeover_pending = True
+        self._set_takeover_lock(True)
+        self._set_activity("Waiting for takeover…")
+        if (
+            request_id == self._takeover_request_id
+            and getattr(self, "_takeover_card", None) is not None
+            and self._takeover_card.parent is not None
+        ):
+            self._takeover_card.set_state(self._takeover_card_state())
+            return
+        self._ensure_latest_window()
+        self._attach_takeover_card()
+
+    def _handle_takeover_action(self, request_id: str, action: str) -> None:
+        if request_id != self._takeover_request_id:
+            return
+        card = getattr(self, "_takeover_card", None)
+        if card is None:
+            return
+        if action == "start":
+            card.set_state("active")
+            if self._takeover_payload:
+                self._takeover_payload["state"] = "active"
+        elif action == "complete":
+            card.set_state("checking")
+            if self._takeover_payload:
+                self._takeover_payload["state"] = "checking"
+        elif action == "cancel":
+            card.set_state("stop")
+            if self._takeover_payload:
+                self._takeover_payload["state"] = "stop"
+        else:
+            return
+        self.run_worker(
+            self._send_takeover(request_id, action),
+            exclusive=False,
+            group="takeover-rpc",
+        )
+
+    async def _send_takeover(self, request_id: str, action: str) -> None:
+        try:
+            await self._rpc("takeover", request_id=request_id, action=action)
+        except Exception as exc:
+            if request_id != self._takeover_request_id:
+                return
+            card = getattr(self, "_takeover_card", None)
+            if card is not None:
+                card.set_state("active" if action == "complete" else "waiting")
+            self.notify(
+                f"Takeover command failed: {exc}",
+                severity="error",
+                timeout=5,
+            )
 
     def _attach_permission_card(self) -> None:
         """按当前主题重建卡片（主题切换后文字颜色也要跟着变）。"""

@@ -387,16 +387,17 @@ class TabsMixin:
             set_flag("busy", bool(payload.get("busy")))
             set_flag(
                 "need",
-                bool(payload.get("pending_confirm") or payload.get("pending_ask")),
+                bool(payload.get("pending_confirm") or payload.get("pending_ask")
+                     or payload.get("pending_takeover")),
             )
             set_flag("failed", str(payload.get("phase") or "") == "failed")
         elif kind == "exchange_start":
             set_flag("busy", True)
             set_flag("unread", False)
             set_flag("failed", False)
-        elif kind in {"confirm_request", "ask_request"}:
+        elif kind in {"confirm_request", "ask_request", "takeover_request"}:
             set_flag("need", True)
-        elif kind in {"confirm_end", "ask_end"}:
+        elif kind in {"confirm_end", "ask_end", "takeover_end"}:
             set_flag("need", False)
         elif kind == "goal_card":
             awaiting = str(data.get("phase") or "") in {

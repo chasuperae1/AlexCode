@@ -54,6 +54,7 @@ class WorkspaceMixin:
             self.mcps = await build_mcps()
             self.agent, self.toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
+                takeover=self._request_takeover,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
@@ -110,6 +111,7 @@ class WorkspaceMixin:
             self._backend = backend
             self.agent, self.toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
+                takeover=self._request_takeover,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
@@ -275,6 +277,7 @@ class WorkspaceMixin:
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             agent, toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
+                takeover=self._request_takeover,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,

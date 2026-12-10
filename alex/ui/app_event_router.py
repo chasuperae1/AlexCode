@@ -47,6 +47,10 @@ class EventRouterMixin:
         "confirm_end": "_on_confirm_end",
         "ask_request": "_on_ask_request",
         "ask_end": "_on_ask_end",
+        # 人工接管
+        "takeover_request": "_on_takeover_request",
+        "takeover_card": "_on_takeover_card",
+        "takeover_end": "_on_takeover_end",
         # 上下文与历史
         "compaction": "_on_compaction",
         "compacting": "_on_compacting",
@@ -317,6 +321,38 @@ class EventRouterMixin:
 
     def _on_ask_end(self, data: dict) -> None:
         self._resolve_ask(data)
+
+    # ---------------------------------------------------------------- 人工接管
+    def _on_takeover_request(self, data: dict) -> None:
+        self.run_worker(
+            self._show_takeover(data), exclusive=True, group="takeover"
+        )
+
+    def _on_takeover_card(self, data: dict) -> None:
+        request_id = str(data.get("request_id", ""))
+        if request_id != self._takeover_request_id:
+            return
+        state = str(data.get("state") or "waiting")
+        if self._takeover_payload:
+            self._takeover_payload["state"] = state
+        card = self._takeover_card
+        if card is not None and state in {"waiting", "active", "checking"}:
+            card.set_state(state)
+
+    def _on_takeover_end(self, data: dict) -> None:
+        request_id = str(data.get("request_id", ""))
+        if request_id != self._takeover_request_id:
+            return
+        card = self._takeover_card
+        if card is not None:
+            card.set_state(
+                "done" if str(data.get("status") or "") == "completed" else "stop"
+            )
+        self._takeover_card = None
+        self._takeover_payload = None
+        self._takeover_request_id = ""
+        self._set_takeover_lock(False)
+        self._set_activity("")
 
     # ---------------------------------------------------------------- 上下文 / 历史
     def _on_compaction(self, data: dict) -> None:

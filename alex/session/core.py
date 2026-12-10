@@ -123,6 +123,9 @@ class CoreMixin(BootMixin):
         self._confirm_lock = asyncio.Lock()
         self._pending_ask: dict[str, Any] | None = None
         self._ask_future: asyncio.Future | None = None
+        # 人工接管：工具循环停在 RequestTakeover，等用户完成登录/验证码后恢复
+        self._pending_takeover: dict[str, Any] | None = None
+        self._takeover_future: asyncio.Future | None = None
         self._tool_started: dict[str, float] = {}
         self._tool_args: dict[str, str] = {}
         # 参数拼完、工具还没执行时记下目标文件原内容，供 Edit / Write 出 diff
@@ -335,6 +338,7 @@ class CoreMixin(BootMixin):
             "checkpoints": [asdict(item) for item in self._checkpoints],
             "pending_confirm": self._pending_confirm,
             "pending_ask": self._pending_ask,
+            "pending_takeover": self._pending_takeover,
             "tasks": self._tasks_payload(),
             "subagents": self._subagents_payload(),
             "progress": dict(self._progress_state),
@@ -744,6 +748,7 @@ class CoreMixin(BootMixin):
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             agent, toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
+                takeover=self._request_takeover,
                 on_compacting=self._notify_compacting,
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,

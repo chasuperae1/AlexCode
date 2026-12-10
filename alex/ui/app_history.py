@@ -144,6 +144,7 @@ class HistoryMixin:
         if self._window_start is not None and (
             getattr(self, "_ask_payload", None)
             or getattr(self, "_permission_pending", False)
+            or getattr(self, "_takeover_pending", False)
         ):
             self._window_start = None
             self._window_end = None
@@ -151,6 +152,8 @@ class HistoryMixin:
         # 正在展示的权限卡直接留在原处，避免 clear → 重挂之间出现空窗或叠卡；
         # 已落进 history 的 shell 卡则由下面的 _history_shell_card_entry 重建。
         active = getattr(self, "_permission_card", None)
+        if active is None:
+            active = getattr(self, "_takeover_card", None)
         keep = active if active is not None and active.parent is body else None
         skip_request = ""
         if keep is not None:
@@ -263,8 +266,10 @@ class HistoryMixin:
             self._restore_prompt_focus()
         chat.release(op)
         # 重启后还没有卡、但会话里仍有未决请求：补一张可交互的卡
-        if getattr(self, "_permission_pending", False) and active is None:
+        if getattr(self, "_permission_pending", False) and keep is None:
             self._attach_permission_card()
+        if getattr(self, "_takeover_pending", False) and keep is None:
+            self._attach_takeover_card()
         self._restore_chat_scroll(
             chat, at_bottom=at_bottom, anchor=anchor, record=record_anchor
         )

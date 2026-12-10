@@ -75,6 +75,8 @@ from alex.core.tools import (
     CompactTaskGet,
     CompactTaskList,
     CompactTaskUpdate,
+    RequestTakeover,
+    TakeoverCallback,
     WebSearch,
 )
 
@@ -253,6 +255,7 @@ async def build_agent(
     mcps,
     gate: PermissionGate | None = None,
     ask: AskCallback | None = None,
+    takeover: TakeoverCallback | None = None,
     on_compacting: Callable[[bool], Awaitable[None]] | None = None,
     on_compacted: (
         Callable[[str, int | None, int | None], Awaitable[None]] | None
@@ -278,6 +281,8 @@ async def build_agent(
     )
     # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
     await toolkit.add_tool(AskUser(ask=ask))
+    # 人工接管：登录 / SSO / 验证码 / 必须真人点击的步骤，交给用户操作
+    await toolkit.add_tool(RequestTakeover(takeover=takeover))
     workspace = workspace_path(create=True)
     memory = memory_root()
 
@@ -291,6 +296,9 @@ async def build_agent(
         "禁止用 ┌ ─ │ 等字符手绘表格，终端会把连续框线合并成错位的长行。\n"
         "当需要用户在多个方案中选择、或缺少关键信息时，调用 AskUser 工具给出"
         "简短选项，而不是在正文里反复追问。\n"
+        "当登录、SSO、密码、MFA、验证码或页面必须由真人点击时，调用 "
+        "RequestTakeover 暂停并把窗口交给用户；不要要求用户把密码或验证码"
+        "发到聊天里。用户完成接管后先校验页面，再继续原来的步骤。\n"
         "交付最终文件时，文件必须已经写完并真实存在。在回答正文里把每个文件单独放一行，"
         "写成 [文件名](绝对路径)，界面会把这一行换成文件卡；不要把同一路径再用纯文本重复一遍。"
         "只给最终交付物，不要给中间产物、日志或源码加这种链接。\n"

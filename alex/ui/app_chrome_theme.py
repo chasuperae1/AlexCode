@@ -32,6 +32,9 @@ class ChromeThemeMixin:
             if set_theme is not None:
                 set_theme(self.current_theme)
             return
+        if getattr(self, "_takeover_pending", False):
+            # 接管卡同样不能因重建而消失；接管未结束前不换主题。
+            return
         if settings_open:
             # 设置页盖住了聊天区：在这里重建用户根本看不见，
             # 记一笔，等关页返回时一次性重建。
@@ -51,6 +54,13 @@ class ChromeThemeMixin:
         if self._permission_pending and name != self.theme:
             self.notify(
                 "Permission required — resolve it before changing theme",
+                severity="warning",
+                timeout=3,
+            )
+            return
+        if getattr(self, "_takeover_pending", False) and name != self.theme:
+            self.notify(
+                "Takeover required — finish it before changing theme",
                 severity="warning",
                 timeout=3,
             )

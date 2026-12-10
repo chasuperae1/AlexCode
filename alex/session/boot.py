@@ -111,6 +111,7 @@ class BootMixin:
             self.mcps,
             gate=self._permission_gate,
             ask=self._ask_user,
+            takeover=self._request_takeover,
             on_compacting=self._notify_compacting,
             on_compacted=self._on_compacted,
         )

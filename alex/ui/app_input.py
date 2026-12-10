@@ -76,6 +76,13 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
                 timeout=3,
             )
             return
+        if getattr(self, "_takeover_pending", False):
+            self.notify(
+                "Takeover required — finish it before sending",
+                severity="warning",
+                timeout=3,
+            )
+            return
         value = event.value.strip()
         prompt = self.query_one("#prompt", PromptInput)
         if self._goal_editing:
@@ -220,6 +227,13 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
         if self._permission_pending:
             self.notify(
                 "Permission required — choose Allow or Deny first",
+                severity="warning",
+                timeout=3,
+            )
+            return
+        if getattr(self, "_takeover_pending", False):
+            self.notify(
+                "Takeover required — finish it before sending",
                 severity="warning",
                 timeout=3,
             )
