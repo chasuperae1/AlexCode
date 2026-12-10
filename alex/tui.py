@@ -55,7 +55,6 @@ from alex.screens.message_actions import MessageActionsScreen  # noqa: F401
 from alex.settings import SettingsScreen  # noqa: F401
 from alex.ui.markdown import MarkdownStatic, markdown_to_text  # noqa: F401
 from alex.ui.widgets import (  # noqa: F401
-    ChangesSummary,
     InlineDiffCard,
     ToolDiffCard,
 )
@@ -168,9 +167,6 @@ class AlexApp(
         # 本轮是否收到过正文增量（没有时在结束时用全文兜底）
         self._turn_text_streamed = False
 
-        # 本轮已经挂出的工具级 diff 卡片数量，用来避免结束时再重复一张整轮大卡
-        self._turn_diff_cards = 0
-
         # 简洁模式下当前这一轮的汇总卡
         self._concise_card = None
 
@@ -236,6 +232,9 @@ class AlexApp(
         self._takeover_shown: set[str] = set()
         self._takeover_outbox: dict[int, list[tuple]] = {}
         self._takeover_flushing: set[int] = set()
+        # 在途的“只读回查”观测身份：(id(标签), 请求号) -> 凭据。新状态、新动作、
+        # 新投影、真终态都会把对应凭据删掉，迟到的回包据此认输。
+        self._takeover_queries: dict[tuple[int, str], object] = {}
         self._ask_widget = None
         self._ask_request_id = ""
         self._ask_payload: dict | None = None

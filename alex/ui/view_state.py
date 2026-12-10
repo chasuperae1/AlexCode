@@ -168,10 +168,14 @@ class ChatViewState:
         return len(added)
 
     def begin_exchange(self, exchange_id: int, text: str) -> None:
-        """新一轮开始：记录用户消息，清空上一轮的流式缓冲。"""
+        """新一轮开始：记录用户消息，清空上一轮的流式缓冲。
+
+        这只是往尾部追加一条、再清空上一轮的流缓冲：本地已加载的那一段没被
+        换掉，“更早那一页还接不接得上”不受影响，所以不算换代。取页途中正好
+        开了一轮新对话时，那一页仍然是合法的。
+        """
         self.exchange_seq = exchange_id
         self.history.append((USER, text))
-        self._bump()
         self.stream_text = ""
         self.thinking = ""
 

@@ -122,9 +122,11 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         pending_takeover = data.get("pending_takeover")
         if pending_takeover:
             self._show_takeover(pending_takeover, self._active_tab())
-        elif getattr(self, "_takeover_pending", False):
+        elif "pending_takeover" in data and getattr(self, "_takeover_pending", False):
             # Another window finished it, or the request disappeared while
             # this tab was disconnected: do not leave a stale takeover card.
+            # 只有快照明确带着这个字段（且为空）才算权威口径；字段缺失说明
+            # 这份回包根本没读到接管状态，不能拿它收口。
             self._settle_takeover(
                 self._takeover_owner, self._takeover_request_id, "cancelled"
             )
@@ -176,6 +178,9 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
 
     def _takeover_advance(self, request_id: str, state: str) -> str:
         """Only move forward: a late ``waiting`` event must not undo ``active``."""
+        # 任何后续状态事件（哪怕状态没变）都比在途回查新：让旧观测作废，
+        # 否则那一次回查的迟到结论会把刚到的状态盖回去。
+        self._drop_takeover_query(request_id)
         if state not in self._TAKEOVER_RANK:
             return self._takeover_state_for(request_id)
         current = self._takeover_states.get(request_id)
@@ -183,6 +188,100 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             self._takeover_states[request_id] = state
             return state
         return current
+
+    # -------------------------------------------------------- 接管：在途回查
+    def _takeover_query_key(self, tab, request_id: str) -> tuple[int, str]:
+        return (id(tab), str(request_id))
+
+    def _drop_takeover_query(self, request_id: str, tab=None) -> None:
+        """作废在途回查：新状态、新动作、新投影、真终态都算“已经有更新的说法”。"""
+        request_id = str(request_id or "")
+        if not request_id:
+            return
+        if tab is not None:
+            self._takeover_queries.pop(self._takeover_query_key(tab, request_id), None)
+            return
+        for key in [item for item in self._takeover_queries if item[1] == request_id]:
+            self._takeover_queries.pop(key, None)
+
+    def _takeover_query_still_live(self, tab, request_id: str, token: object) -> bool:
+        return self._takeover_queries.get(
+            self._takeover_query_key(tab, request_id)
+        ) is token
+
+    def _takeover_source_still_valid(self, tab, request_id: str, link) -> bool:
+        """回包落地前复查：标签还在、请求还是它的当前请求、连接没被换掉。"""
+        if self._exiting or tab is None:
+            return False
+        if getattr(tab, "closing", False) or tab not in self._tabs:
+            return False
+        if link is not None and getattr(tab, "link", None) is not link:
+            return False
+        current = getattr(tab, "takeover", None)
+        if isinstance(current, dict):
+            owner = str(current.get("request_id") or "")
+            if owner and owner != str(request_id):
+                # 这个标签已经换成别的接管请求：旧请求的回查没有发言权了
+                return False
+        return True
+
+    def _takeover_unknown(self, tab, request_id: str, notice: str = "") -> None:
+        """不可观测：登记与输入锁都保留，只说清“命令没有重试，等同步”。
+
+        不能把这种情况收口成 cancelled：动作可能已经在会话里生效，写死一个
+        终态既会让卡再也点不动，也会把输入锁一起放开。
+        """
+        if request_id != self._takeover_request_id or not self._takeover_owner_is_active():
+            # 后台标签：只保留登记，不动当前标签的卡、锁、提示和焦点
+            return
+        self._set_takeover_lock(True)
+        self._set_activity("Waiting for takeover…")
+        self.notify(
+            notice
+            or "Takeover result unknown: waiting for the session to sync. "
+            "The command was not retried.",
+            title="Takeover",
+            severity="warning",
+            timeout=6,
+        )
+
+    def _takeover_snapshot_verdict(self, data, request_id: str) -> tuple[str, str]:
+        """把一次快照读成三种结论：同请求 / 权威地说没有 / 不可观测。"""
+        if not isinstance(data, dict) or "pending_takeover" not in data:
+            return "unobservable", ""
+        pending = data.get("pending_takeover")
+        if pending is None:
+            return "gone", ""
+        if not isinstance(pending, dict):
+            return "unobservable", ""
+        owner = pending.get("request_id")
+        state = str(pending.get("state") or "")
+        if not isinstance(owner, str) or not owner:
+            return "unobservable", ""
+        if state not in self._TAKEOVER_RANK:
+            return "unobservable", ""
+        if owner != str(request_id):
+            # 结构合法的另一条待处理请求：这一条确实不在待处理里了
+            return "gone", ""
+        return "same", state
+
+    def _apply_takeover_state(self, tab, request_id: str, state: str) -> None:
+        """快照说了算：连乐观的 stop/completing 也能被回退成会话里的真状态。"""
+        self._takeover_states[request_id] = state
+        if isinstance(getattr(tab, "takeover", None), dict) and str(
+            tab.takeover.get("request_id") or ""
+        ) == str(request_id):
+            tab.takeover["state"] = state
+        if request_id != self._takeover_request_id or not self._takeover_owner_is_active():
+            return
+        if self._takeover_payload is not None:
+            self._takeover_payload["state"] = state
+        card = getattr(self, "_takeover_card", None)
+        if card is not None:
+            card.set_state(state)
+            if state in {"waiting", "active"}:
+                card.focus()
+        self._set_takeover_lock(True)
 
     def _takeover_owner_is_active(self) -> bool:
         owner = self._takeover_owner
@@ -224,6 +323,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         request_id = str(payload.get("request_id") or "")
         if not request_id:
             return
+        # 新投影取代旧观测：还在途的回查不许把这张卡改回旧状态
+        self._drop_takeover_query(request_id)
         tab = tab if tab is not None else self._active_tab()
         if tab is None:
             return
@@ -287,6 +388,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         if owner is None or owner is not self._active_tab():
             # Stale card in a session that no longer owns the request.
             return
+        # 读者又点了一下：这次动作比任何在途回查都新，旧回查不许再改状态
+        self._drop_takeover_query(request_id)
         card = getattr(self, "_takeover_card", None)
         state = self._takeover_state_for(request_id)
         if action == "start":
@@ -341,64 +444,92 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 self._takeover_outbox.pop(key, None)
 
     async def _send_takeover(self, tab, request_id: str, action: str) -> None:
-        """Send to the session that asked, never to whichever tab is on screen."""
+        """Send to the session that asked, never to whichever tab is on screen.
+
+        连接在出发的这一刻定下来：失败后只许拿这条连接去回查，标签后来换了
+        连接也不跟过去——新连接上没有这条动作的任何线索，问它只会得到
+        “没有待处理请求”，把还在等结果的请求误收成终态。
+        """
         link = getattr(tab, "link", None)
         if link is None:
-            await self._refresh_takeover(tab, request_id)
+            await self._refresh_takeover(tab, request_id, link=None)
             return
         try:
             await link.rpc("takeover", request_id=request_id, action=action)
         except LinkError as exc:
             if exc.code == "stale_takeover":
                 # Already settled: read the truth back, never resend the action.
-                await self._refresh_takeover(tab, request_id)
+                await self._refresh_takeover(tab, request_id, link=link)
                 return
             if exc.unknown or exc.code in {"link_error", "result_unknown"}:
-                await self._refresh_takeover(tab, request_id)
+                await self._refresh_takeover(tab, request_id, link=link)
                 return
             self.notify(
                 f"Takeover command failed: {exc}",
                 severity="error",
                 timeout=5,
             )
-            await self._refresh_takeover(tab, request_id)
+            await self._refresh_takeover(tab, request_id, link=link)
         except Exception as exc:
             self.notify(
                 f"Takeover command failed: {exc}",
                 severity="error",
                 timeout=5,
             )
-            await self._refresh_takeover(tab, request_id)
+            await self._refresh_takeover(tab, request_id, link=link)
 
-    async def _refresh_takeover(self, tab, request_id: str) -> None:
-        """Result unknown: ask the original session, do not replay the action."""
-        link = getattr(tab, "link", None)
-        data = None
-        if link is not None:
-            try:
-                data = await link.rpc("snapshot")
-            except Exception:
-                data = None
-        pending = data.get("pending_takeover") if isinstance(data, dict) else None
-        if pending and str(pending.get("request_id")) == request_id:
-            state = str(pending.get("state") or "waiting")
-            self._takeover_states[request_id] = state
-            if tab is self._takeover_owner and isinstance(
-                getattr(tab, "takeover", None), dict
-            ):
-                tab.takeover["state"] = state
-            if request_id == self._takeover_request_id:
-                if self._takeover_payload is not None:
-                    self._takeover_payload["state"] = state
-                card = getattr(self, "_takeover_card", None)
-                if card is not None:
-                    card.set_state(state)
-                    if state in {"waiting", "active"}:
-                        card.focus()
-                self._set_takeover_lock(True)
+    async def _refresh_takeover(
+        self, tab, request_id: str, link=None, notice: str = ""
+    ) -> None:
+        """Result unknown: ask the original session once, do not replay the action.
+
+        三种结局必须分开：同一条请求还在（照它改状态）、权威地说这条请求已经
+        不在待处理里（收口）、以及根本读不到（保留登记和锁继续等）。只有
+        中间那种能收口——另外两种收口都会把可能已经生效的动作用错终态盖掉。
+        """
+        request_id = str(request_id or "")
+        if not request_id:
             return
-        # 会话里已经没有这条请求：结果只可能是终态，别再把它当活的挂回去
-        self._settle_takeover(tab, request_id, "cancelled")
+        source = link if link is not None else getattr(tab, "link", None)
+        token = object()
+        self._takeover_queries[self._takeover_query_key(tab, request_id)] = token
+        data = None
+        failed = source is None
+        if not failed:
+            try:
+                data = await source.rpc("snapshot")
+            except LinkError:
+                failed = True
+            except Exception:
+                failed = True
+        try:
+            if not self._takeover_query_still_live(tab, request_id, token):
+                # 期间到了更新的状态事件/新动作/新投影/真终态：迟到回包不得复活
+                return
+            if not self._takeover_source_still_valid(tab, request_id, source):
+                return
+            if not failed and int(getattr(source, "_pending_ui", 0) or 0) > 0:
+                # 原连接还有已收下、等着下一帧派发的事件：先让它们落地再说
+                self._takeover_unknown(tab, request_id, notice)
+                return
+            if failed:
+                self._takeover_unknown(tab, request_id, notice)
+                return
+            verdict, state = self._takeover_snapshot_verdict(data, request_id)
+            if verdict == "unobservable":
+                self._takeover_unknown(tab, request_id, notice)
+                return
+            if verdict == "gone":
+                self._settle_takeover(tab, request_id, "cancelled")
+                return
+            self._apply_takeover_state(tab, request_id, state)
+        finally:
+            if self._takeover_queries.get(
+                self._takeover_query_key(tab, request_id)
+            ) is token:
+                self._takeover_queries.pop(
+                    self._takeover_query_key(tab, request_id), None
+                )
 
     def _settle_takeover(
         self, tab, request_id: str, status: str, reason: str = ""
@@ -406,6 +537,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         """One request gets exactly one terminal state; later ones are no-ops."""
         if not request_id or request_id in self._takeover_ended:
             return
+        # 真终态是最终说法：在途回查一律作废，迟到结论不能再改状态
+        self._drop_takeover_query(request_id)
         self._takeover_ended.append(request_id)
         del self._takeover_ended[:-20]
         self._takeover_final[request_id] = status
@@ -731,6 +864,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         # 先立退出旗：还在建连的那一路握手回来会把新连接就地关掉，
         # 不会在退出过程中又挂回一个标签
         self._exiting = True
+        # 在途回查一并作废：应用都要退了，迟到的回包不许再改卡和锁
+        self._takeover_queries.clear()
         tabs = list(getattr(self, "_tabs", []))
         for tab in tabs:
             tab.closing = True

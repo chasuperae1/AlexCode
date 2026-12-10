@@ -24,7 +24,7 @@ from alex.ui.chat_window import (
 from alex.ui.panels import ChatLog, ConciseSummary
 from alex.ui.panels_chat import WindowEdge
 from alex.ui.cards import ShellPermissionCard
-from alex.ui.widgets import ChangesSummary, InlineDiffCard, ToolDiffCard
+from alex.ui.widgets import InlineDiffCard, ToolDiffCard
 
 
 def _parse_skill_record(text: str) -> tuple[str, float] | None:
@@ -836,8 +836,15 @@ class HistoryMixin:
         end = int(page.get("end", cursor) or cursor)
         # 一页必须正好贴在游标上：`end` 不在游标处就是缺口，`start + 条数`
         # 不等于游标就是重叠/重复。两种回包都不能动数据——接上去要么在中间
-        # 留一段谁也读不到的空档，要么把同一条记录挂成两份。
+        # 留一段谁也读不到的空档，要么把同一条记录挂成两份。结构不合法的
+        # 回包（元素不是 kind/text 对）同样原样丢弃，别让它半路炸在挂载里。
         if not items or start >= cursor or end != cursor or start + len(items) != cursor:
+            return
+        try:
+            pairs = [tuple(item) for item in items]
+        except (TypeError, ValueError):
+            return
+        if any(len(pair) != 2 for pair in pairs):
             return
         mounted = self._mounted_range(chat.query_one("#chat-body"))
         if mounted is not None:
@@ -849,7 +856,7 @@ class HistoryMixin:
         old_end = (
             self._window_end if self._window_end is not None else len(view.history)
         )
-        added = view.prepend_history(items, start)
+        added = view.prepend_history(pairs, start)
         if not added:
             return
         # 前插让所有本地下标整体后移：已经挂着的控件带着旧下标，
@@ -1213,7 +1220,6 @@ class HistoryMixin:
         self._stream_frozen = []
         self._stream_frozen_upto = 0
         self._turn_text_streamed = False
-        self._turn_diff_cards = 0
         self._concise_card = None
         self._thinking_box = None
         self._thinking_static = None
@@ -1389,7 +1395,7 @@ class HistoryMixin:
     def _history_changes_entry(
         self, build: _HistoryBuild, content: str
     ) -> None:
-        """整轮变更卡：本回合展示过逐条 diff 时还原成摘要行，否则还原整轮 diff。"""
+        """整轮变更卡：与实时路径同一张可展开卡，不再按逐条卡降级成摘要行。"""
         if build.concise:
             # 简洁模式的 Changes 行由 checkpoint 汇总卡承载
             return
@@ -1403,9 +1409,6 @@ class HistoryMixin:
         try:
             checkpoint = self._changes_checkpoint(raw)
         except (TypeError, ValueError):
-            return
-        if checkpoint.exchange_id in build.tool_card_done:
-            build.widgets.append(ChangesSummary(checkpoint))
             return
         card = InlineDiffCard(checkpoint, build.theme)
         build.widgets.append(card)
