@@ -82,6 +82,10 @@ class ChatViewState:
     # 已加载区间在会话完整历史里的起点：翻到本地第一条时用它当 before 游标
     history_offset: int = 0
     history_total: int = 0
+    # 历史内容的代次：整体替换、前插、追加都会 +1。异步回包要认出“我出发时
+    # 的那份历史还在不在”——游标相同并不代表同一份历史（快照重放可以换掉
+    # 全部内容却把 offset 留在原处）。
+    history_rev: int = 0
     # 去重索引：键是 "kind:key"，值是该记录在 history 里的下标
     _record_slots: dict[str, int] = field(default_factory=dict, repr=False)
 
@@ -89,6 +93,10 @@ class ChatViewState:
     def has_earlier(self) -> bool:
         """会话里还有没加载的更早记录。"""
         return self.history_offset > 0
+
+    def _bump(self) -> None:
+        """历史内容变了一代：异步回包据此判断出发时的历史是否还在。"""
+        self.history_rev = int(self.history_rev) + 1
 
     def _reindex(self) -> None:
         """按当前 history 重建去重索引（快照/重放替换历史后必须重建）。"""
@@ -116,10 +124,12 @@ class ChatViewState:
         slot = None if key is None else self._record_slots.get(f"{kind}:{key}")
         if slot is not None and slot < len(self.history):
             self.history[slot] = (kind, text)
+            self._bump()
             return False
         if key is not None:
             self._record_slots[f"{kind}:{key}"] = len(self.history)
         self.history.append((kind, text))
+        self._bump()
         return True
 
     def apply_snapshot(self, data: dict) -> None:
@@ -136,6 +146,7 @@ class ChatViewState:
             )
             self.stream_text = str(data.get("stream_text", "") or "")
             self.thinking = str(data.get("thinking", "") or "")
+            self._bump()
         self.exchange_seq = int(data.get("exchange_seq", 0) or 0)
         self.checkpoints = [
             Checkpoint(**item) for item in data.get("checkpoints", []) or []
@@ -154,6 +165,7 @@ class ChatViewState:
             return 0
         self.history[0:0] = added
         self.history_offset = max(0, int(start))
+        self._bump()
         self._reindex()
         return len(added)
 
@@ -161,6 +173,7 @@ class ChatViewState:
         """新一轮开始：记录用户消息，清空上一轮的流式缓冲。"""
         self.exchange_seq = exchange_id
         self.history.append((USER, text))
+        self._bump()
         self.stream_text = ""
         self.thinking = ""
 
@@ -176,6 +189,7 @@ class ChatViewState:
         """
         self.history = [tuple(item) for item in history or []]
         self.history_offset = max(0, int(offset))
+        self._bump()
         self.history_total = (
             int(total) if total is not None else self.history_offset + len(self.history)
         )

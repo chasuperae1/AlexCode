@@ -282,8 +282,21 @@ class ChatLog(VerticalScroll):
             and self._anchor_released
             and not self._suspend_scroll
             and new_value >= self.max_scroll_y - 1
+            and self._no_newer_history()
         ):
+            # 只有真的读到会话末尾才恢复跟随：翻历史时“这一屏的底”只是
+            # 已挂载区间的底，后面还有更晚的记录，不能当成最新。
             self._anchor_released = False
+
+    def _check_anchor(self) -> None:
+        """框架“滚到底就恢复跟随”的判定点：翻历史时这一屏的底不是会话末尾。
+
+        只改这一处，不另屏蔽 watcher：真正的会话末尾、主动 Jump to latest
+        仍然照框架原样恢复跟随。
+        """
+        if not self._no_newer_history():
+            return
+        super()._check_anchor()
 
     def _scroll_down_for_pointer(self, **_kwargs) -> bool:
         return self._wheel(1)
@@ -319,9 +332,12 @@ class ChatLog(VerticalScroll):
         top = 0.0
         bottom = self.max_scroll_y
         pos = self.scroll_target_y
-        if direction < 0 and pos <= top:
+        here = float(self.scroll_y)
+        at_top = here <= top or pos <= top
+        at_bottom = here >= bottom - 0.5 or pos >= bottom - 0.5
+        if direction < 0 and at_top:
             self._request_page("earlier")
-        elif direction > 0 and pos >= bottom and not self.is_following:
+        elif direction > 0 and at_bottom and not self.is_following and not self._no_newer_history():
             self._request_page("newer")
         target = max(top, min(bottom, pos + direction * self.WHEEL_STEP))
         self.scroll_to(
@@ -331,11 +347,30 @@ class ChatLog(VerticalScroll):
             easing=self.WHEEL_EASING,
             immediate=True,
         )
-        if direction > 0 and target >= self.max_scroll_y:
+        if direction > 0 and target >= self.max_scroll_y and self._no_newer_history():
             # 滚到底就重新挂上跟随：之后新内容继续自动贴底。已经贴底时
             # scroll_to 不会改 scroll_y，watch_scroll_y 也就不会触发。
             self._anchor_released = False
         return True
+
+    def _no_newer_history(self) -> bool:
+        """整段会话后面还有没有没挂上来的记录；不知道时按“没有”处理。"""
+        probe = getattr(self.app, "is_at_history_end", None)
+        if not callable(probe):
+            return True
+        try:
+            return bool(probe())
+        except Exception:  # pragma: no cover - 应用侧查询失败不能卡住滚轮
+            return True
+
+    def jump_to(self, y: float) -> None:
+        """程序把视口放到某个位置：实际位置和动画目标一起改。
+
+        只写 `scroll_y` 时 `scroll_target_y` 还停在老地方，下一格滚轮就
+        从那个旧目标起算（前插补偿后“接着上滚又去取页”就是这么来的）。
+        """
+        target = max(0.0, float(y))
+        self.scroll_to(y=target, animate=False, immediate=True)
 
     def _request_page(self, direction: str) -> None:
         """到边界后请求相邻页；补页失败或已在补都只当没发生。"""

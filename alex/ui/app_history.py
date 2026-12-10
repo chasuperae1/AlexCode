@@ -121,6 +121,8 @@ class HistoryMixin:
     # 正在分帧前插/后接一页：这期间滚到边界不要再次发起补页。
     _earlier_mounting = False
     _newer_mounting = False
+    _page_owner: object | None = None
+    _page_direction: str | None = None
     # 换页时每帧挂几个控件：长篇回复一页几十块，一次挂完会把事件循环按住
     # 几百毫秒；分成几帧挂，读者滑动时感觉不到长停顿。
     PAGE_CHUNK = 8
@@ -130,6 +132,9 @@ class HistoryMixin:
     def _render_history(self) -> None:
         """重建整个聊天区：用户消息 → 折叠的调试组 → 回答。"""
         self._prepend_token += 1
+        # 挂到一半的那次补页从此不属于屏上内容：标志位交还，排队回来的
+        # mount/settle/done/restore 靠自己的凭据和旧 token 认输。
+        self._abort_page_ops()
         chat = self.query_one("#chat", ChatLog)
         self._chat_ref = chat
         body = chat.query_one("#chat-body")
@@ -153,11 +158,27 @@ class HistoryMixin:
         # 重建会清空再重挂，滚动位置会被重置到顶部；先记住重建前的状态。
         # 正在跟随贴底的中间态也算“在底部”，否则连续两次重建（history_reset
         # 紧跟 checkpoints）会把视口定格在半途。
-        at_bottom = chat.is_vertical_scroll_end or chat.is_following
+        # “这一屏的底”不等于“会话末尾”：翻历史时后面还有更晚的记录，
+        # 这时重建要按锚点留在原处，不能整份换成最新尾窗再贴底。
+        at_bottom = (
+            chat.is_vertical_scroll_end or chat.is_following
+        ) and self.is_at_history_end()
         anchor = int(chat.scroll_y)
         # 记的是“屏上第一条正文记录 + 它相对视口顶的行号”，不是原始 scroll_y：
         # 重建后行号会随宽度变，但同一条正文仍能找回来。
         record_anchor = self._visible_record(chat)
+        # 从正文锚点恢复时，锚点上方必须留够一屏多：补偿滚动一旦被夹在顶部，
+        # 读者眼前那行就只能落到别的行号上（−2 变 −4 那种漂移）。
+        if (
+            record_anchor is not None
+            and self._window_start is not None
+            and start <= record_anchor[0] < end
+        ):
+            rows = int(chat.content_region.height or chat.region.height or 24)
+            need = record_anchor[0] - (rows + PAGE_UNITS)
+            if need < start:
+                start = max(0, need)
+                self._window_start = start
         # 正在翻旧窗口时，当前回合的实时卡/流式块不属于这个区间。
         # 尾部窗口的判定看“是否跟随最新”，不能只看 end：前插页的 end 也可能
         # 正好等于总数，但视口其实停在旧内容中间。
@@ -321,10 +342,13 @@ class HistoryMixin:
     # 由锚点或明确的落点决定——这样内容变了，眼前这句话也可以不动。
 
     def _record_widgets(self, body) -> list:
+        # 已经交给 Textual 排队移除的控件还在 children 里，但它们不再属于
+        # “屏上内容”：裁剪/搬位置/补页都不能拿它们当边界参考。
         return [
             widget
             for widget in body.children
             if getattr(widget, "_history_index", None) is not None
+            and not getattr(widget, "_pruning", False)
         ]
 
     def _first_record_widget(self, body):
@@ -334,6 +358,20 @@ class HistoryMixin:
     def _last_record_widget(self, body):
         widgets = self._record_widgets(body)
         return widgets[-1] if widgets else None
+
+    def _mounted_range(self, body) -> tuple[int, int] | None:
+        """屏上真正挂着的记录区间 `[first, last+1)`；空屏返回 None。
+
+        窗口字段（`_window_start/_window_end`）记的是“打算挂哪一段”的
+        预算，裁剪之后实际首条往往比它晚。补页只能从真实首条往两头接，
+        否则会留下没人挂的空档——记录还在、却有一段怎么滚都读不到。
+        """
+        indices = [
+            int(widget._history_index) for widget in self._record_widgets(body)
+        ]
+        if not indices:
+            return None
+        return min(indices), max(indices) + 1
 
     def _visible_anchor(self, chat) -> tuple[Any, int] | None:
         """视口里第一条还没完全滚过去的记录控件，以及它相对视口顶的行偏移。
@@ -355,8 +393,12 @@ class HistoryMixin:
                 return widget, region.y - top
         return None
 
-    def _visible_record(self, chat) -> tuple[int, int] | None:
-        """可见锚点的可重建写法：记录下标 + 相对视口顶的行偏移。"""
+    def _visible_record(self, chat) -> tuple[int, int, int] | None:
+        """可见锚点的可重建写法：记录下标 + 同下标里第几个控件 + 行偏移。
+
+        同一条提问会长出角色行、气泡、附件好几个控件，只记下标的话重建后
+        会挑回第一个，读者眼前那句正文就上下跳一两个文本行。
+        """
         anchor = self._visible_anchor(chat)
         if anchor is None:
             return None
@@ -364,7 +406,17 @@ class HistoryMixin:
         index = getattr(widget, "_history_index", None)
         if index is None:
             return None
-        return int(index), int(offset)
+        try:
+            siblings = [
+                item
+                for item in chat.query_one("#chat-body").children
+                if getattr(item, "_history_index", None) is not None
+                and int(item._history_index) == int(index)
+            ]
+            nth = siblings.index(widget)
+        except (ValueError, Exception):  # pragma: no cover - 控件已换掉
+            nth = 0
+        return int(index), int(nth), int(offset)
 
     def _hold_anchor(self, chat, anchor) -> bool:
         """把锚点控件顶回它原来的屏幕位置。"""
@@ -375,7 +427,7 @@ class HistoryMixin:
             return False
         delta = (widget.region.y - chat.region.y) - offset
         if delta:
-            chat.scroll_y = max(0.0, chat.scroll_y + delta)
+            chat.jump_to(max(0.0, chat.scroll_y + delta))
         return True
 
     def _place_record(self, chat, body, index: int, edge: str) -> bool:
@@ -394,12 +446,10 @@ class HistoryMixin:
         # region 是屏幕坐标：要“滚到它”，得加上当前滚动值，不能直接拿它赋值。
         delta = widget.region.y - chat.region.y
         if edge == "top":
-            chat.scroll_y = max(0.0, chat.scroll_y + delta)
+            chat.jump_to(max(0.0, chat.scroll_y + delta))
         else:
             # 接缝落在视口最下面：首眼看到的是这一段新历史的尾侧。
-            chat.scroll_y = max(
-                0.0, chat.scroll_y + delta - max(1, view_height - 2)
-            )
+            chat.jump_to(max(0.0, chat.scroll_y + delta - max(1, view_height - 2)))
         return True
 
     def _start_page_backfill(self, build: "_HistoryBuild") -> None:
@@ -554,7 +604,8 @@ class HistoryMixin:
                     body.move_child(widget, before=first)
             if added > 0:
                 # 和“挂到前面”同一次布局：正文往下推多少，滚动值就补多少。
-                chat.scroll_y = max(0.0, chat.scroll_y + added)
+                # 目标位一起改，否则下一格滚轮还从旧目标起算。
+                chat.jump_to(max(0.0, chat.scroll_y + added))
 
             def settle(frames: int = 2) -> None:
                 if self._prepend_token != token:
@@ -614,29 +665,6 @@ class HistoryMixin:
             message = f"Later records · {count} loaded after {label}"
         self.notify(message, title="History", timeout=2, severity="information")
 
-    def _restore_record(self, chat, anchor: tuple[int, int]) -> bool:
-        """把某条记录的首行放回它原来相对视口顶的行号。"""
-        try:
-            body = chat.query_one("#chat-body")
-        except Exception:
-            return False
-        index, offset = anchor
-        widget = next(
-            (
-                item
-                for item in body.children
-                if getattr(item, "_history_index", None) is not None
-                and int(item._history_index) >= index
-            ),
-            None,
-        )
-        if widget is None:
-            return False
-        chat.scroll_y = max(
-            0.0, chat.scroll_y + (widget.region.y - chat.region.y) - offset
-        )
-        return True
-
     def _record_label(self, index: int) -> str:
         """离接缝最近的那条提问的标题；没有提问就说真实记录位置。"""
         history = self.view.history
@@ -667,11 +695,13 @@ class HistoryMixin:
         if not history:
             return
         chat = self.query_one("#chat", ChatLog)
-        current = (
-            self._window_start
-            if self._window_start is not None
-            else tail_start(history)
-        )
+        mounted = self._mounted_range(chat.query_one("#chat-body"))
+        if mounted is not None:
+            current = mounted[0]
+        elif self._window_start is not None:
+            current = self._window_start
+        else:
+            current = tail_start(history)
         if current <= 0:
             self._fetch_earlier_page(landing)
             return
@@ -692,6 +722,11 @@ class HistoryMixin:
     ) -> None:
         history = self.view.history
         body = chat.query_one("#chat-body")
+        # 先领这次的凭据再动窗口/接缝行：领不到就说明有别的一页在挂，
+        # 这时候连窗口都不许改，否则记账会和屏上内容对不上。
+        owner = self._begin_page_op("earlier")
+        if owner is None:
+            return
         build = self._build_range(body, new_start, current)
         if self._window_start is None and self._window_end is None:
             self._window_end = len(history)
@@ -702,7 +737,6 @@ class HistoryMixin:
                 edge.remove()
         anchor = self._visible_anchor(chat)
         land = ("bottom", current) if landing == "seam" else None
-        self._earlier_mounting = True
 
         def restore() -> None:
             if landing == "seam":
@@ -713,7 +747,10 @@ class HistoryMixin:
                 self._hold_anchor(chat, anchor)
 
         def done() -> None:
-            self._earlier_mounting = False
+            if not self._owns_page_op(owner):
+                # 这次挂载已经被重建/换页丢下了：不碰新页、不拉视口。
+                return
+            self._end_page_op(owner)
             self._trim_around_anchor(chat, body)
             self._refresh_edges(chat, body)
             # 入口行和裁剪都会再改一次布局：连校三帧，最后那帧才算数。
@@ -752,6 +789,7 @@ class HistoryMixin:
         """拉一页更早的历史，接到现有窗口上方；不清屏、不换屏。"""
         view = self.view
         cursor = int(view.history_offset)
+        rev = int(getattr(view, "history_rev", 0))
         chat = self.query_one("#chat", ChatLog)
         chat.stop_follow()
         self._earlier_fetching = True
@@ -769,17 +807,25 @@ class HistoryMixin:
             self._earlier_fetching = False
         # 回包要认出发时的那个视图和游标：等 RPC 的这段时间里可能切了标签、
         # 重置了会话，或者又翻过一页。旧回包只能丢掉，绝不能转给新投影的前插入口。
-        if self.view is not view or int(view.history_offset) != cursor:
+        if (
+            self.view is not view
+            or int(view.history_offset) != cursor
+            or int(getattr(view, "history_rev", rev)) != rev
+        ):
+            # 同一视图、同一游标也可能已经不是同一份历史：快照重放会整份换掉
+            # 内容却把 offset 留在原处，这时候旧回包接上去就是往新记录里掺旧页。
             return
         items = page.get("items") or []
         start = int(page.get("start", 0) or 0)
         if not items or start >= cursor:
             return
-        old_start = (
-            self._window_start
-            if self._window_start is not None
-            else tail_start(view.history)
-        )
+        mounted = self._mounted_range(chat.query_one("#chat-body"))
+        if mounted is not None:
+            old_start = mounted[0]
+        elif self._window_start is not None:
+            old_start = self._window_start
+        else:
+            old_start = tail_start(view.history)
         old_end = (
             self._window_end if self._window_end is not None else len(view.history)
         )
@@ -822,39 +868,54 @@ class HistoryMixin:
         stream = getattr(self, "_stream_md", None)
         return stream is not None and getattr(stream, "is_mounted", False)
 
-    def _trim_prepended(self, chat: ChatLog, body, start: int) -> None:
-        """裁掉视口以下、已经读过的旧尾部内容，让控件数量不随翻页增长。
+    def _begin_page_op(self, direction: str) -> object | None:
+        """开一次挂载操作；已有人在挂就拒绝，返回属于这次操作的凭据。"""
+        if self._page_owner is not None:
+            return None
+        owner = object()
+        self._page_owner = owner
+        self._page_direction = direction
+        if direction == "earlier":
+            self._earlier_mounting = True
+        else:
+            self._newer_mounting = True
+        return owner
 
-        裁的是屏幕外的控件，读者眼前的内容不动。窗口下界记成计划宽度
-        （``start + PAGE_UNITS + 10``）而不是“最后一块还挂着的”：读者停在页面
-        中段时，cut 以上原本挂在屏幕里的内容会留着，但它们属于已读部分，不该
-        再算进窗口，否则“Load newer”的剩余条数会算少。
-        """
-        history = self.view.history
-        view_bottom = chat.region.y + chat.region.height
-        cut = forward_end(history, start, PAGE_UNITS + 10)
-        if self._window_end is not None and cut >= self._window_end:
+    def _end_page_op(self, owner: object) -> None:
+        """收尾：只有当初开这次操作的凭据才放得开标志位。"""
+        if self._page_owner is not owner:
             return
-        # 刚搬上来的控件还没排版，region 一律是 0；只按屏幕位置判断会把它们
-        # 当成“还在屏上”而全部留下，控件数就随翻页一路涨。所以再按记录下标
-        # 留出抬头上方一屏：锚点之后的 `view_rows` 条一律不裁。
-        anchor = self._visible_record(chat)
-        view_rows = int(chat.content_region.height or chat.region.height or 0) + 2
-        keep_upto = (anchor[0] + view_rows) if anchor is not None else None
-        for widget in list(body.children):
-            index = getattr(widget, "_history_index", None)
-            if index is None or index < cut:
-                continue
-            if keep_upto is not None:
-                # 锚点上方一屏之外都算屏幕外，不必等这次排版的结果
-                if index > keep_upto:
-                    widget.remove()
-                continue
-            # 还看得见的内容不能裁，否则眼前的字会消失；留给下一次翻页。
-            if widget.region.y < view_bottom:
-                continue
-            widget.remove()
-        self._window_end = min(cut, len(history))
+        self._page_owner = None
+        self._page_direction = None
+        self._earlier_mounting = False
+        self._newer_mounting = False
+
+    def _owns_page_op(self, owner: object) -> bool:
+        return self._page_owner is owner
+
+    def _abort_page_ops(self) -> None:
+        """整屏重建/换页：挂了一半的那次操作已经不属于屏上内容，交还标志位。
+
+        不是“重建入口清布尔值”就算好：被丢下的那次操作带着自己的凭据，
+        之后排队回来的 mount/settle/done/restore 一律认不出自己是主人，
+        不会去动新页、不会拉视口，也不会替新操作解锁。
+        """
+        self._page_owner = None
+        self._page_direction = None
+        self._earlier_mounting = False
+        self._newer_mounting = False
+
+    def is_at_history_end(self) -> bool:
+        """整段会话后面还有没有没挂上来的记录（滚轮据此判断“到达最新”）。"""
+        history = self.view.history
+        if not history or self._window_start is None:
+            return True
+        end = (
+            self._window_end
+            if self._window_end is not None
+            else forward_end(history, self._window_start)
+        )
+        return end >= len(history)
 
     def _trim_around_anchor(self, chat: ChatLog, body) -> None:
         """把屏上的内容收到读者身边：上面一页多，下面一屏加一页。
@@ -876,9 +937,12 @@ class HistoryMixin:
                 continue
             widget.remove()
         if self._window_start is not None:
-            # “跟随最新”的尾窗没有上界，别把 None 变成具体下标
-            self._window_start = low
-            self._window_end = high
+            # 窗口按“实际还挂着的连续区间”记账：预算位裁完后未必真挂着，
+            # 记成预算位会让下一次补页从空档上方接，中间那段永远读不到。
+            mounted = self._mounted_range(body)
+            if mounted is not None:
+                self._window_start = mounted[0]
+                self._window_end = mounted[1]
 
     def load_newer_history(self) -> None:
         """按钮 / Ctrl+↓：往后跳一段，落在这一段历史的页首，紧接原接缝。"""
@@ -895,13 +959,15 @@ class HistoryMixin:
         if not history or self._window_start is None:
             # 已经在“跟随最新”的尾窗里：往下没有更晚的历史了。
             return
-        start = (
-            self._window_end
-            if self._window_end is not None
-            else forward_end(history, self._window_start)
-        )
         chat = self.query_one("#chat", ChatLog)
         body = chat.query_one("#chat-body")
+        mounted = self._mounted_range(body)
+        if mounted is not None:
+            start = mounted[1]
+        elif self._window_end is not None:
+            start = self._window_end
+        else:
+            start = forward_end(history, self._window_start)
         if start >= len(history):
             # 已加载的历史已经全部挂上：窗口不再需要下界，回到“跟随最新”。
             # 视口原地不动——进入含最新消息的窗口不等于用户要滚到底。
@@ -914,6 +980,9 @@ class HistoryMixin:
                 self._render_history()
             return
         chat.stop_follow()
+        owner = self._begin_page_op("newer")
+        if owner is None:
+            return
         if start >= tail_start(history):
             # 这一屏已经含最新消息：窗口回到“跟随最新”，但视口仍停在页首。
             # 只有用户明确点 Jump to latest 才直接贴底并恢复跟随。
@@ -931,7 +1000,6 @@ class HistoryMixin:
         for edge in list(chat.query(WindowEdge)):
             if edge.direction == "newer":
                 edge.remove()
-        self._newer_mounting = True
 
         def restore() -> None:
             if landing == "seam":
@@ -941,7 +1009,9 @@ class HistoryMixin:
                 self._hold_anchor(chat, anchor)
 
         def done() -> None:
-            self._newer_mounting = False
+            if not self._owns_page_op(owner):
+                return
+            self._end_page_op(owner)
             if self._window_start is not None:
                 # 只在还有上界的窗口里收拢；刚并进“跟随最新”的那一屏不做
                 # 位移，否则内容变矮会把视口夹到底部，顺带重新挂上跟随。
@@ -1004,26 +1074,42 @@ class HistoryMixin:
 
         chat._stop_follow()
 
-        def _restore_anchor() -> None:
+        def _restore_anchor(frames: int = 3, applied: float | None = None) -> None:
+            if applied is not None and abs(float(chat.scroll_y) - applied) > 1:
+                # 用户已经自己滚了（滚轮/快捷键），别用重建前的锚点把他拽回来。
+                return
             if record is not None:
                 body = chat.query_one("#chat-body")
-                index, offset = record
-                widget = next(
-                    (
+                index, nth, offset = record
+                same = [
+                    item
+                    for item in body.children
+                    if getattr(item, "_history_index", None) is not None
+                    and int(item._history_index) == index
+                ]
+                if not same:
+                    # 那一条被裁掉/撤销了：退到下标不小于它的第一条。
+                    same = [
                         item
                         for item in body.children
                         if getattr(item, "_history_index", None) is not None
                         and int(item._history_index) >= index
-                    ),
-                    None,
-                )
-                if widget is not None:
-                    chat.scroll_y = max(
+                    ][:1]
+                if same:
+                    widget = same[min(nth, len(same) - 1)]
+                    target = max(
                         0.0,
                         chat.scroll_y + (widget.region.y - chat.region.y) - offset,
                     )
+                    chat.jump_to(target)
+                    if frames > 1:
+                        # 控件的 region 常要两三轮排版才定稿：连校几帧，
+                        # 不然第一帧的偏差就成了“那行往上跳了两行”。
+                        self.call_after_refresh(
+                            lambda: _restore_anchor(frames - 1, float(target))
+                        )
                     return
-            chat.scroll_y = anchor
+            chat.jump_to(anchor)
 
         self.call_after_refresh(_restore_anchor)
 
