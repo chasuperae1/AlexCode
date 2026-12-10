@@ -9,7 +9,7 @@ from rich.text import Text
 
 from alex.config import workspace_path
 from alex.core.snapshots import Checkpoint
-from alex.screens.diff import DiffScreen, diff_lines, parse_diff
+from alex.screens.diff import DiffScreen, diff_lines, first_changed_line, parse_diff
 from alex.screens.message_actions import REVERT
 from alex.ui.activity import SHELL_TOOLS
 from alex.ui.chat_blocks import diff_card
@@ -72,14 +72,18 @@ class ChatDiffMixin:
             if not self._concise and raw_name in SHELL_TOOLS:
                 self._append_shell_result_card(data)
             return
-        card = diff_card(diff_text, self.current_theme)
+        card = diff_card(
+            diff_text,
+            self.current_theme,
+            path_hint=str(data.get("path") or data.get("file_path") or ""),
+        )
         if card is None:
             return
         if self._concise:
             files = parse_diff(diff_text)
             additions = sum(item.additions for item in files)
             deletions = sum(item.deletions for item in files)
-            path = files[0].path or "(unknown)"
+            path = files[0].path or str(data.get("path") or "") or "(unknown)"
             if len(files) > 1:
                 path = f"{path}  +{len(files) - 1} more"
             card_concise = self._concise_card_widget()
@@ -191,6 +195,8 @@ class ChatDiffMixin:
             # 路径与 +/− 数已经在卡片标题上，正文不再重复这一行
             lines = lines[1:]
         card.set_lines(lines)
+        if files:
+            card.set_location(line=first_changed_line(files[0]))
 
     def _checkpoint_for(self, exchange_id: int) -> Checkpoint | None:
         for checkpoint in self.view.checkpoints:

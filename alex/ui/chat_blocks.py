@@ -288,11 +288,17 @@ def tool_label(name: str) -> tuple[str, str]:
     return _tool_label(name)
 
 
-def diff_card(diff_text: str, theme, *, clock: str = "") -> Any | None:
+def diff_card(
+    diff_text: str,
+    theme,
+    *,
+    clock: str = "",
+    path_hint: str = "",
+) -> Any | None:
     """unified diff → 可折叠 diff 卡；解析不出来返回 None（调用方降级成一行）。"""
     import time
 
-    from alex.screens.diff import diff_lines, parse_diff
+    from alex.screens.diff import diff_lines, first_changed_line, parse_diff
     from alex.ui.cards import ToolDiffCard
 
     try:
@@ -307,7 +313,12 @@ def diff_card(diff_text: str, theme, *, clock: str = "") -> Any | None:
         return None
     additions = sum(item.additions for item in files)
     deletions = sum(item.deletions for item in files)
-    path = files[0].path or "(unknown)"
+    # diff 里偶尔没有文件头（只给了 hunk），这时用工具参数里的真实路径兜底，
+    # 标题行绝不能只剩一个图标
+    parsed_path = files[0].path.strip()
+    if parsed_path in ("", "(unknown)"):
+        parsed_path = path_hint.strip() or "(unknown)"
+    path = parsed_path
     if len(files) > 1:
         extra = len(files) - 1
         path = f"{path}  +{extra} more file{'s' if extra != 1 else ''}"
@@ -317,6 +328,7 @@ def diff_card(diff_text: str, theme, *, clock: str = "") -> Any | None:
         lines,
         clock or time.strftime("%H:%M:%S"),
         theme,
+        line=first_changed_line(files[0]),
     )
 
 

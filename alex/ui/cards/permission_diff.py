@@ -10,7 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
-from alex.screens.diff import diff_lines, parse_diff
+from alex.screens.diff import diff_lines, first_changed_line, parse_diff
 from alex.ui.permission_choice import PermissionChoiceMixin
 
 from alex.ui.cards.base import DiffAction
@@ -124,16 +124,26 @@ class PermissionDiffCard(PermissionChoiceMixin, ToolDiffCard):
             path = files[0].path or str(payload.get("detail") or self.tool_name)
             additions = sum(item.additions for item in files)
             deletions = sum(item.deletions for item in files)
+            change_line = first_changed_line(files[0])
             has_diff = True
         else:
             path = self.tool_name
             additions = deletions = 0
+            change_line = None
             detail = str(payload.get("detail") or "").strip()
             if detail:
                 lines = [Text(detail, style=theme.foreground)]
             has_diff = False
 
-        super().__init__(path, (additions, deletions), lines, "", theme, **kwargs)
+        super().__init__(
+            path,
+            (additions, deletions),
+            lines,
+            "",
+            theme,
+            line=change_line,
+            **kwargs,
+        )
         self.add_class("permission-diff-card")
         self._has_diff = has_diff
         self._max_lines = 18
@@ -190,9 +200,8 @@ class PermissionDiffCard(PermissionChoiceMixin, ToolDiffCard):
             style = self._theme.error
         elif getattr(self, "_state", "pending") == "allowed":
             style = self._theme.success
-        text = Text()
-        text.append("▤ ", style=f"bold {style}")
-        text.append(self._path, style=self._theme.foreground)
+        text = super()._header_path()
+        text.stylize(f"bold {style}", 0, 2)
         return text
 
     # ------------------------------------------------------------ 组装

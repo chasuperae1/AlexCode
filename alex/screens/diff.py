@@ -254,6 +254,16 @@ def parse_diff(text: str) -> list[FileDiff]:
     return [item for item in files if item.path or item.lines]
 
 
+def first_changed_line(item: FileDiff) -> int | None:
+    """第一个增/删行在文件里的行号：删除取旧号，新增取新号。"""
+    for entry in item.lines:
+        if entry.kind == "del" and entry.old_no is not None:
+            return entry.old_no
+        if entry.kind == "add" and entry.new_no is not None:
+            return entry.new_no
+    return None
+
+
 def diff_lines(
     text: str, width: int | None = None, dark: bool = True
 ) -> list[Text]:

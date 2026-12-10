@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -16,6 +17,49 @@ from alex.ui.cards.base import HeadToggleMixin
 
 if TYPE_CHECKING:
     from alex.ui.panels_chat import ChatLog
+
+
+_HEAD_FIXED_CELLS = 25  # 边框/内边距 + 图标 + 计数 + 提示占位
+
+
+def _cells_left(text: str, budget: int) -> str:
+    """按终端显示宽度从左截取，中文按两格算。"""
+    used = 0
+    out: list[str] = []
+    for char in text:
+        width = cell_len(char)
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(out)
+
+
+def _cells_right(text: str, budget: int) -> str:
+    used = 0
+    out: list[str] = []
+    for char in reversed(text):
+        width = cell_len(char)
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(reversed(out))
+
+
+def _fit_path(path: str, budget: int) -> str:
+    """超长路径中间省略，保住末尾文件名。"""
+    if budget <= 0 or cell_len(path) <= budget:
+        return path
+    if budget <= 1:
+        return "…"
+    name = path.rsplit("/", 1)[-1]
+    tail = f"…/{name}" if "/" in path else f"…{name}"
+    if cell_len(tail) <= budget:
+        return tail
+    left = _cells_left(tail, (budget - 1) // 2)
+    right = _cells_right(tail, budget - 1 - cell_len(left))
+    return f"{left}…{right}"
 
 
 class ToolDiffCard(HeadToggleMixin, Vertical):
@@ -38,8 +82,13 @@ class ToolDiffCard(HeadToggleMixin, Vertical):
     }
     ToolDiffCard .tdc-head { height: 1; }
     ToolDiffCard .tdc-head:hover { background: $boost; }
-    ToolDiffCard .tdc-path { width: 1fr; }
-    ToolDiffCard .tdc-counts { width: auto; }
+    ToolDiffCard .tdc-path {
+        width: 1fr;
+        height: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    ToolDiffCard .tdc-counts { width: auto; padding: 0 0 0 1; }
     ToolDiffCard .tdc-hint { width: auto; padding: 0 1 0 2; color: $text-muted; }
     ToolDiffCard .tdc-body { height: auto; display: none; }
     ToolDiffCard.-open .tdc-body { display: block; }
@@ -63,10 +112,13 @@ class ToolDiffCard(HeadToggleMixin, Vertical):
         lines: list[Text],
         clock: str,
         theme,
+        *,
+        line: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(classes="tool-diff", **kwargs)
         self._path = path
+        self._line = line
         self._additions, self._deletions = counts
         self._lines = lines
         self._clock = clock
@@ -94,9 +146,16 @@ class ToolDiffCard(HeadToggleMixin, Vertical):
 
     # ------------------------------------------------------------ 文案
     def _header_path(self) -> Text:
+        suffix = f":{self._line}" if self._line is not None else ""
+        budget = max(8, self.size.width - _HEAD_FIXED_CELLS) if self.size.width else 0
+        shown = self._path.strip() or "(unknown)"
+        if budget:
+            shown = _fit_path(shown, budget - cell_len(suffix))
         text = Text()
         text.append("▤ ", style=f"bold {self._theme.primary}")
-        text.append(self._path, style=self._theme.foreground)
+        text.append(shown, style=self._theme.foreground)
+        if suffix:
+            text.append(suffix, style=self._theme.secondary)
         return text
 
     def _header_counts(self) -> Text:
@@ -141,6 +200,10 @@ class ToolDiffCard(HeadToggleMixin, Vertical):
     def on_mount(self) -> None:
         self._write_lines()
 
+    def on_resize(self, event) -> None:
+        # 宽度变了重排标题：路径先中间省略，行号永远留在末尾
+        self._path_static.update(self._header_path())
+
     def set_lines(self, lines: list[Text]) -> None:
         """异步取回 diff 后回填卡片，主题切换重建时也会走这里。"""
         self._lines = list(lines)
@@ -150,6 +213,15 @@ class ToolDiffCard(HeadToggleMixin, Vertical):
         self._write_lines()
         if self._open:
             self._code.styles.height = min(max(1, len(self._lines)), self._max_lines)
+
+    def set_location(self, *, path: str | None = None, line: int | None = None) -> None:
+        """历史卡拿到 diff 后补上真实路径与起始行，标题不再留空。"""
+        if path and path.strip():
+            self._path = path
+        if line is not None:
+            self._line = line
+        if (path and path.strip()) or line is not None:
+            self._path_static.update(self._header_path())
 
     def _write_lines(self) -> None:
         self._code.clear()

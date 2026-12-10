@@ -732,6 +732,10 @@ class ReplyMixin:
         diff_text = self._tool_change_diff(event.tool_call_id, name)
         if not ok:
             diff_text = ""
+        # diff 只是渲染素材；路径单独带上，卡片标题不会被解析失败拖成空白
+        change_path = self._tool_arg(event.tool_call_id, "file_path") or self._tool_arg(
+            event.tool_call_id, "path"
+        )
         if not card_logged:
             self.history.append((kind, text))
         self._save_history()
@@ -750,6 +754,7 @@ class ReplyMixin:
                 "elapsed": elapsed,
                 "text": text,
                 "diff": diff_text,
+                "path": change_path,
                 "card_logged": card_logged,
                 "command": payload.get("command", "") if payload else "",
                 "stdout": stats.get("stdout", ""),
