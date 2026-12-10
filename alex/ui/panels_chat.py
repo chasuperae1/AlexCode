@@ -155,6 +155,9 @@ class ChatLog(VerticalScroll):
     # 旧的布局帧）看到标志已经换了主人就必须住手，否则会把新操作的挂起
     # 提前放掉，读者正被钉住的视口就重新交给贴底跟随。
     _suspend_owner: object | None = None
+    # 读者眼前这一段（记录下标 + 同下标里第几个控件 + 相对视口顶的行号）：
+    # 终端改宽高会让整段正文重排，行号全变，靠它把同一段正文找回来。
+    _reading_anchor: tuple[int, int, int] | None = None
     # 正在前插补页时的“长高就补滚动”持有者与上一帧的高度基线。
 
     DEFAULT_CSS = """
@@ -287,6 +290,25 @@ class ChatLog(VerticalScroll):
             # 只有真的读到会话末尾才恢复跟随：翻历史时“这一屏的底”只是
             # 已挂载区间的底，后面还有更晚的记录，不能当成最新。
             self._anchor_released = False
+        # 记录阅读锚点要等这一帧布局定下来：watch_scroll_y 触发时子控件的
+        # region 还是上一帧的，当场量出来的是“滚之前”那一屏。
+        self.call_after_refresh(self._remember_reading_anchor)
+
+    def _remember_reading_anchor(self) -> None:
+        """记住读者眼前这一段：改宽高重排后要靠它回到同一段正文。
+
+        补页/重建正在改视口的中间态不记——那时候屏上内容还在动，
+        记下来的是半途位置，恢复时反而把人放错地方。
+        """
+        if self._suspend_scroll:
+            return
+        probe = getattr(self.app, "_visible_record", None)
+        if not callable(probe):
+            return
+        try:
+            self._reading_anchor = probe(self)
+        except Exception:  # pragma: no cover - 布局中途取不到就留上一次的
+            pass
 
     def _check_anchor(self) -> None:
         """框架“滚到底就恢复跟随”的判定点：翻历史时这一屏的底不是会话末尾。
@@ -386,6 +408,10 @@ class ChatLog(VerticalScroll):
         # 聊天区宽度是 Markdown 排版的唯一来源：布局定下来后写进渲染上下文，
         # 块跟着统一重排（同一宽度同一份源文本只会解析一次）。
         self.call_after_refresh(self.sync_render_width)
+        # 改宽高之后整段正文重排，行号全变：把读者正在看的那一段放回视口。
+        handler = getattr(self.app, "_rehold_reading_anchor", None)
+        if callable(handler):
+            self.call_after_refresh(handler)
 
     def sync_render_width(self) -> None:
         try:

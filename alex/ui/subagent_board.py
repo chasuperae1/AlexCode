@@ -16,6 +16,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
 from alex.core.formatting import format_duration
+from alex.ui.chat_blocks import shorten_target
 
 
 def _clip(value: object, limit: int) -> str:
@@ -90,6 +91,15 @@ class SubagentCard(Vertical):
             return line
         line.append(" · ", style=theme.secondary)
         line.append(str(last.get("name") or "Tool"), style=theme.foreground)
+        target = str(last.get("text") or "")
+        if target:
+            # 完成行文案形如 ``Read a/b.py:1-20 · 12 lines · 0.3s``：只取目标一段
+            head = target.split(" ", 1)
+            if len(head) == 2:
+                piece = head[1].split(" · ", 1)[0]
+                if piece:
+                    line.append(" ")
+                    line.append(shorten_target(piece), style=theme.secondary)
         elapsed = float(last.get("elapsed") or 0.0)
         if elapsed:
             line.append(f" · {elapsed:.1f}s", style=theme.secondary)

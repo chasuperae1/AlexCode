@@ -92,6 +92,10 @@ class _HistoryBuild:
     changes_exchanges: set[int] = field(default_factory=set)
     # 上一条历史类型：连续 verifier_text 只挂一次角色行
     last_kind: str = ""
+    # 这一批攒着要凝成一张摘要卡的工具/变更记录的区间：卡片要带着它报销
+    # 自己代表的那几条，否则屏上认不出这段已经挂过了
+    pending_start: int | None = None
+    pending_end: int = 0
 
 
 def _changes_exchanges(history: list[tuple[str, str]]) -> set[int]:
@@ -370,10 +374,17 @@ class HistoryMixin:
         窗口字段（`_window_start/_window_end`）记的是“打算挂哪一段”的
         预算，裁剪之后实际首条往往比它晚。补页只能从真实首条往两头接，
         否则会留下没人挂的空档——记录还在、却有一段怎么滚都读不到。
+
+        一张控件可以代表连续好几条（简洁模式的步骤摘要卡），这时按它带着
+        的区间算，只认单条下标会把卡里的记录当成没挂上。
         """
-        indices = [
-            int(widget._history_index) for widget in self._record_widgets(body)
-        ]
+        indices: list[int] = []
+        for widget in self._record_widgets(body):
+            span = getattr(widget, "_history_span", None)
+            if span is not None:
+                indices.extend((int(span[0]), int(span[1]) - 1))
+                continue
+            indices.append(int(widget._history_index))
         if not indices:
             return None
         return min(indices), max(indices) + 1
@@ -822,7 +833,11 @@ class HistoryMixin:
             return
         items = page.get("items") or []
         start = int(page.get("start", 0) or 0)
-        if not items or start >= cursor:
+        end = int(page.get("end", cursor) or cursor)
+        # 一页必须正好贴在游标上：`end` 不在游标处就是缺口，`start + 条数`
+        # 不等于游标就是重叠/重复。两种回包都不能动数据——接上去要么在中间
+        # 留一段谁也读不到的空档，要么把同一条记录挂成两份。
+        if not items or start >= cursor or end != cursor or start + len(items) != cursor:
             return
         mounted = self._mounted_range(chat.query_one("#chat-body"))
         if mounted is not None:
@@ -860,6 +875,9 @@ class HistoryMixin:
             if index is None:
                 continue
             widget._history_index = int(index) + shift
+            span = getattr(widget, "_history_span", None)
+            if span is not None:
+                widget._history_span = (int(span[0]) + shift, int(span[1]) + shift)
 
     def _needs_rebuild_for_page(self) -> bool:
         """聊天区里有换页会误删的临时控件吗：未决审批/选择题、流式块。"""
@@ -938,7 +956,16 @@ class HistoryMixin:
         high = min(len(history), index + view_rows + PAGE_UNITS)
         for widget in list(body.children):
             position = getattr(widget, "_history_index", None)
-            if position is None or low <= position < high:
+            if position is None:
+                continue
+            span = getattr(widget, "_history_span", None)
+            first, last = (
+                (int(span[0]), int(span[1]))
+                if span is not None
+                else (int(position), int(position) + 1)
+            )
+            # 代表一整段的那张卡只要还挨着预算范围就留着，不能从中截断
+            if last > low and first < high:
                 continue
             widget.remove()
         if self._window_start is not None:
@@ -1118,6 +1145,63 @@ class HistoryMixin:
 
         self.call_after_refresh(_restore_anchor)
 
+    def _rehold_reading_anchor(self) -> None:
+        """终端改宽高后行号全部重排：把读者正在看的那一段放回视口。
+
+        只收拾“没在跟随最新”的读者：贴底的人本来就该继续贴在最新那一屏。
+        补页正在挂的时候也不动，那次的收尾回调自己会把锚点钉回去。
+        """
+        try:
+            chat = self.query_one("#chat", ChatLog)
+        except Exception:  # pragma: no cover - 聊天区还没组装好
+            return
+        if chat.is_following or self._page_owner is not None:
+            return
+        record = getattr(chat, "_reading_anchor", None)
+        if record is None:
+            return
+        index, nth, offset = record
+        chat._stop_follow()
+
+        def settle(ticks: int = 12, calm: int = 0) -> None:
+            # 重排要好几轮才定稿：每轮按当时的真实位置纠一次，连续两轮不动才算稳。
+            widget = self._same_record_widget(chat, index, nth)
+            if widget is None:
+                return
+            delta = (widget.region.y - chat.region.y) - int(offset)
+            if delta:
+                chat.jump_to(max(0.0, chat.scroll_y + delta))
+                calm = 0
+            else:
+                calm += 1
+            if ticks > 1 and calm < 2:
+                self.set_timer(0.05, lambda: settle(ticks - 1, calm))
+
+        self.call_after_refresh(settle)
+
+    def _same_record_widget(self, chat: ChatLog, index: int, nth: int):
+        """按“记录下标 + 同下标里第几个控件”找回那一个控件。"""
+        try:
+            body = chat.query_one("#chat-body")
+        except Exception:  # pragma: no cover - 聊天区还没组装好
+            return None
+        same = [
+            item
+            for item in body.children
+            if getattr(item, "_history_index", None) is not None
+            and int(item._history_index) == int(index)
+        ]
+        if same:
+            return same[min(int(nth), len(same) - 1)]
+        # 那一条被裁掉/撤销了：退到下标不小于它的第一条
+        later = [
+            item
+            for item in body.children
+            if getattr(item, "_history_index", None) is not None
+            and int(item._history_index) >= int(index)
+        ]
+        return later[0] if later else None
+
     def _reset_history_view(self) -> None:
         self._ask_widget = None
         self._ask_request_id = ""
@@ -1155,6 +1239,7 @@ class HistoryMixin:
         while index < end:
             kind, content = items[index]
             mark = len(build.widgets)
+            pending_mark = len(build.pending)
             if kind in ("rule", "skill"):
                 # 来源已由顶部 Rules 行 / 摘要卡统一呈现，旧历史里的公告行不再重复
                 build.last_kind = kind
@@ -1176,9 +1261,15 @@ class HistoryMixin:
                 self._history_user_entry(build, index, content, checkpoint_by_user)
             else:
                 self._history_reply_entry(build, kind, content)
+            if len(build.pending) > pending_mark:
+                # 这条记录进了积压：摘要卡将来代表 [pending_start, index] 这一段
+                if build.pending_start is None:
+                    build.pending_start = index
+                build.pending_end = index + 1
             # 记下来源记录下标：向上翻页时按它精确裁掉视口外的尾部控件。
             for widget in build.widgets[mark:]:
-                widget._history_index = index
+                if getattr(widget, "_history_index", None) is None:
+                    widget._history_index = index
             build.last_kind = kind
             index += 1
         if build.concise:
@@ -1555,14 +1646,23 @@ class HistoryMixin:
                 if checkpoint is not None
                 else build.current_exchange
             )
-            build.widgets.append(
-                self._build_concise_card(
-                    build.pending,
-                    checkpoint,
-                    exchange_id,
-                )
+            card = self._build_concise_card(
+                build.pending,
+                checkpoint,
+                exchange_id,
             )
+            # 一张卡代表攒起来的那几条记录：只写“我代表哪一段”，页边界才对得上。
+            # 不写的话卡片在屏上不存在（挂载区间看不见它），补页会一遍遍把它重挂。
+            if build.pending_start is not None:
+                card._history_index = int(build.pending_start)
+                card._history_span = (
+                    int(build.pending_start),
+                    max(int(build.pending_start) + 1, int(build.pending_end)),
+                )
+            build.widgets.append(card)
             build.pending = []
+            build.pending_start = None
+            build.pending_end = 0
         if build.deferred:
             build.widgets.extend(build.deferred)
             build.deferred = []

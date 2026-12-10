@@ -113,6 +113,9 @@ class SubagentMixin:
                 "diff": str(data.get("diff") or ""),
                 "path": str(data.get("path") or ""),
                 "error": str(data.get("error") or ""),
+                # 文件类工具的目标与整行文案：子页据此画出「读了什么」
+                "target": str(data.get("target") or ""),
+                "text": str(data.get("text") or ""),
             },
         )
         self._refresh_subagent_board()

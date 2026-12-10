@@ -82,9 +82,9 @@ class ChatViewState:
     # 已加载区间在会话完整历史里的起点：翻到本地第一条时用它当 before 游标
     history_offset: int = 0
     history_total: int = 0
-    # 历史内容的代次：整体替换、前插、追加都会 +1。异步回包要认出“我出发时
-    # 的那份历史还在不在”——游标相同并不代表同一份历史（快照重放可以换掉
-    # 全部内容却把 offset 留在原处）。
+    # 历史代次：本地已加载的那一段被整份换掉（快照重放、重置会话、前插）时 +1。
+    # 只是往尾部追加、或就地覆盖某条记录不改代次——那些变化影响不到“更早的
+    # 那一页还接不接得上”，算成换代会让取页途中的正常追加把合法页一起丢掉。
     history_rev: int = 0
     # 去重索引：键是 "kind:key"，值是该记录在 history 里的下标
     _record_slots: dict[str, int] = field(default_factory=dict, repr=False)
@@ -124,12 +124,10 @@ class ChatViewState:
         slot = None if key is None else self._record_slots.get(f"{kind}:{key}")
         if slot is not None and slot < len(self.history):
             self.history[slot] = (kind, text)
-            self._bump()
             return False
         if key is not None:
             self._record_slots[f"{kind}:{key}"] = len(self.history)
         self.history.append((kind, text))
-        self._bump()
         return True
 
     def apply_snapshot(self, data: dict) -> None:

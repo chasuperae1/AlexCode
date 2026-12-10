@@ -234,8 +234,8 @@ class AlexApp(
         self._takeover_ended: list[str] = []
         self._takeover_final: dict[str, str] = {}
         self._takeover_shown: set[str] = set()
-        self._takeover_outbox: list[tuple] = []
-        self._takeover_flushing = False
+        self._takeover_outbox: dict[int, list[tuple]] = {}
+        self._takeover_flushing: set[int] = set()
         self._ask_widget = None
         self._ask_request_id = ""
         self._ask_payload: dict | None = None

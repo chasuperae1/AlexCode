@@ -35,6 +35,7 @@ from alex.ui.chat_blocks import (
     tool_label,
     tool_line,
     tool_row,
+    tool_run_line,
 )
 from alex.ui.markdown import MarkdownStatic
 
@@ -316,6 +317,8 @@ class SubagentScreen(ModalScreen[None]):
                 "line_count",
                 "diff",
                 "error",
+                "target",
+                "text",
             )
             return json.dumps(
                 [str(item.get(key) or "") for key in keys], ensure_ascii=False
@@ -353,9 +356,16 @@ class SubagentScreen(ModalScreen[None]):
         if spec["done"]:
             label = tool_label(name)[1]
             elapsed = float(item.get("elapsed") or 0.0)
+            # 完成行优先用会话层写好的文案：Read/Grep 的目标、行段、命中数都在里面
+            brief = str(item.get("text") or "")
+            if brief:
+                return tool_line(brief, spec["ok"], theme)
             text = f"{label} · {elapsed:.1f}s" if elapsed else label
             return tool_line(text, spec["ok"], theme)
-        # 运行中：与主区同一行的构造方式
+        # 运行中：与主区同一行的构造方式，参数一到就显示读的是哪一段
+        target = str(item.get("target") or "")
+        if target:
+            return tool_run_line(name, target, theme)
         kind_name, label = tool_label(name)
         line = event_line(kind_name, label, theme)
         line.append(" …", style=theme.secondary)

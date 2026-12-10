@@ -394,6 +394,7 @@ levels: main agent + one sub agent).
         from agentscope.message import Msg
 
         from alex.core.tool_output import (
+            FILE_TOOLS,
             PATCH_TOOLS,
             SHELL_TOOLS,
             change_diff,
@@ -403,6 +404,8 @@ levels: main agent + one sub agent).
             read_before,
             result_text,
             shell_summary,
+            tool_summary,
+            tool_text,
         )
 
         workspace = workspace_path(create=True)
@@ -458,6 +461,7 @@ levels: main agent + one sub agent).
         tool_names: dict[str, str] = {}
         tool_args: dict[str, str] = {}
         tool_before: dict[str, tuple[str, str] | None] = {}
+        tool_briefed: set[str] = set()
         steps = 0
         final_text = ""
 
@@ -473,6 +477,30 @@ levels: main agent + one sub agent).
                 args.get("file_path") or args.get("path") or ""
             ).strip())
 
+        def announce_target(tool_call_id: str) -> None:
+            """参数拼齐后把目标补进运行中的那一行：子页也能看到读了什么。"""
+            name = tool_names.get(tool_call_id, "")
+            if name not in FILE_TOOLS or tool_call_id in tool_briefed:
+                return
+            args = parse_args(tool_args.get(tool_call_id, ""))
+            if not args:
+                return
+            target, _detail = tool_summary(name, args, workspace=workspace)
+            if not target:
+                return
+            tool_briefed.add(tool_call_id)
+            emit(
+                "subagent_tool",
+                {
+                    "call_id": tool_call_id,
+                    "name": name,
+                    "phase": "label",
+                    "state": "running",
+                    "elapsed": 0.0,
+                    "target": target,
+                },
+            )
+
         def handle(event: Any) -> None:
             nonlocal steps
             if isinstance(event, TextBlockDeltaEvent):
@@ -485,6 +513,7 @@ levels: main agent + one sub agent).
                     tool_args.get(event.tool_call_id, "") + event.delta
                 )
                 capture(event.tool_call_id)
+                announce_target(event.tool_call_id)
             elif isinstance(event, ToolCallStartEvent):
                 steps += 1
                 progress["steps"] = steps
@@ -508,6 +537,7 @@ levels: main agent + one sub agent).
                 name = tool_names.pop(event.tool_call_id, "Tool")
                 ok = str(state) == "success"
                 args = parse_args(tool_args.pop(event.tool_call_id, ""))
+                tool_briefed.discard(event.tool_call_id)
                 payload: dict[str, Any] = {
                     "call_id": event.tool_call_id,
                     "name": name,
@@ -517,6 +547,18 @@ levels: main agent + one sub agent).
                     "ok": ok,
                 }
                 text = result_text(getattr(agent.state, "context", None), event.tool_call_id)
+                if name in FILE_TOOLS:
+                    # 与主区同一份文案：路径与行段、/pattern/ 与命中数写在行里
+                    payload["text"] = tool_text(
+                        name,
+                        name,
+                        args,
+                        ok=ok,
+                        state=str(state),
+                        elapsed=elapsed,
+                        result=text,
+                        workspace=workspace,
+                    )
                 if name in SHELL_TOOLS:
                     payload.update(shell_summary(text, ok))
                     payload["command"] = command_of(args)

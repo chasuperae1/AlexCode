@@ -315,20 +315,30 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
 
     # ------------------------------------------------------------ 接管：RPC
     def _queue_takeover(self, tab, request_id: str, action: str) -> None:
-        """Serialize actions so request → start → complete keep their order."""
-        self._takeover_outbox.append((tab, request_id, action))
-        if self._takeover_flushing:
-            return
-        self._takeover_flushing = True
-        self.run_worker(self._flush_takeover(), exclusive=False, group="takeover-rpc")
+        """Serialize one tab's actions so request → start → complete keep order.
 
-    async def _flush_takeover(self) -> None:
+        队列按标签分开：A 里卡住的在途请求只能拖住 A 自己的动作，不能把 B 的
+        接管按钮一起堵死。
+        """
+        key = id(tab)
+        self._takeover_outbox.setdefault(key, []).append((tab, request_id, action))
+        if key in self._takeover_flushing:
+            return
+        self._takeover_flushing.add(key)
+        self.run_worker(
+            self._flush_takeover(key), exclusive=False, group="takeover-rpc"
+        )
+
+    async def _flush_takeover(self, key: int) -> None:
         try:
-            while self._takeover_outbox:
-                tab, request_id, action = self._takeover_outbox.pop(0)
+            queue = self._takeover_outbox.get(key) or []
+            while queue:
+                tab, request_id, action = queue.pop(0)
                 await self._send_takeover(tab, request_id, action)
         finally:
-            self._takeover_flushing = False
+            self._takeover_flushing.discard(key)
+            if not self._takeover_outbox.get(key):
+                self._takeover_outbox.pop(key, None)
 
     async def _send_takeover(self, tab, request_id: str, action: str) -> None:
         """Send to the session that asked, never to whichever tab is on screen."""
