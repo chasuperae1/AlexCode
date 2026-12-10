@@ -153,9 +153,12 @@ class EventRouterMixin:
         if self._queue_confirming:
             self._set_queue_confirming(False)
         prompt = self.query_one("#prompt", PromptInput)
+        self._goal_editing = False
+        if self._input_locked():
+            # 接管/权限/确认还没收口：idle 只做普通收尾，输入锁和焦点都留着
+            return
         prompt.disabled = False
         prompt.placeholder = PROMPT_PLACEHOLDER
-        self._goal_editing = False
         # 选择题把焦点交给了卡片，回复结束后交还输入框
         if self._ask_widget is None:
             prompt.focus()

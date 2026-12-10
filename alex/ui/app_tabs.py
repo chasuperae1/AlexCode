@@ -352,7 +352,19 @@ class TabsMixin:
         active = tab is self._active_tab()
         # 接管卡属于标签：后台标签也记下来，前台照旧画界面。
         if kind == "takeover_request":
-            tab.takeover = dict(data)
+            request_id = str(data.get("request_id") or "")
+            if request_id and request_id in self._takeover_ended:
+                # 已经收口的请求重投：不改当前登记，也不能把徽标重新点亮
+                pass
+            elif request_id:
+                tab.takeover = dict(
+                    data,
+                    state=self._takeover_state_for(
+                        request_id, str(data.get("state") or "waiting")
+                    ),
+                )
+            else:
+                tab.takeover = dict(data)
         elif kind == "takeover_card" and isinstance(tab.takeover, dict):
             if str(tab.takeover.get("request_id") or "") == str(
                 data.get("request_id") or ""
@@ -367,6 +379,9 @@ class TabsMixin:
                 data.get("request_id") or ""
             ):
                 tab.takeover = None
+                # 后台不画界面，但这条请求的在途只读回查同样过期了：
+                # 不然它迟到的结论还会把刚清掉的登记再写回来
+                self._drop_takeover_query(str(data.get("request_id") or ""), tab)
         was_need = tab.need
         changed = self._sync_tab_state(tab, kind, data, active=active)
         if active:
@@ -404,18 +419,19 @@ class TabsMixin:
         elif kind == "snapshot":
             payload = data.get("payload") if isinstance(data.get("payload"), dict) else data
             set_flag("busy", bool(payload.get("busy")))
-            set_flag(
-                "need",
-                bool(payload.get("pending_confirm") or payload.get("pending_ask")
-                     or payload.get("pending_takeover")),
-            )
+            # 接管只认结构完整的未决请求：读不到不等于没有了，别替用户清掉
+            set_flag("need", self._snapshot_need(payload, getattr(tab, "need", False)))
             set_flag("failed", str(payload.get("phase") or "") == "failed")
         elif kind == "exchange_start":
             set_flag("busy", True)
             set_flag("unread", False)
             set_flag("failed", False)
-        elif kind in {"confirm_request", "ask_request", "takeover_request"}:
+        elif kind in {"confirm_request", "ask_request"}:
             set_flag("need", True)
+        elif kind == "takeover_request":
+            request_id = str(data.get("request_id") or "")
+            if not request_id or request_id not in self._takeover_ended:
+                set_flag("need", True)
         elif kind in {"confirm_end", "ask_end", "takeover_end"}:
             set_flag("need", False)
         elif kind == "goal_card":
@@ -516,12 +532,15 @@ class TabsMixin:
         # 回包晚到：界面已经属于别的标签或换过连接，这份快照只能丢掉
         if self.link is not link or target is not self._active_tab():
             return
-        # 快照是权威：会话已经不再等待，就别把旧卡再摆回来
-        pending = data.get("pending_takeover") if isinstance(data, dict) else None
-        target.takeover = dict(pending) if isinstance(pending, dict) else None
+        # 快照是权威：会话已经不再等待，就别把旧卡再摆回来。但“读不到”
+        # 不是“没有了”——不完整的快照不许清掉登记，也不许无条件清徽标。
+        if isinstance(data, dict) and "pending_takeover" in data:
+            pending = self._pending_takeover_payload(data)
+            target.takeover = dict(pending) if pending is not None else None
         self._apply_snapshot(data)
         target.unread = False
-        target.need = False
+        if isinstance(data, dict):
+            target.need = self._snapshot_need(data, target.need)
         self._refresh_tabs_bar()
         self._save_tabs()
 
