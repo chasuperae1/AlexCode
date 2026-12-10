@@ -57,6 +57,20 @@ class TakeoverCard(PermissionDiffCard):
     TakeoverCard.-active {
         border: round $primary 55%;
     }
+    TakeoverCard.-done {
+        border: round $success 35%;
+    }
+    TakeoverCard.-done:focus,
+    TakeoverCard.-done:focus-within {
+        border: round $success;
+    }
+    TakeoverCard.-stop {
+        border: round $error 35%;
+    }
+    TakeoverCard.-stop:focus,
+    TakeoverCard.-stop:focus-within {
+        border: round $error;
+    }
     TakeoverCard.-done .tdc-body,
     TakeoverCard.-stop .tdc-body,
     TakeoverCard.-done .pdc-foot,
@@ -168,7 +182,7 @@ class TakeoverCard(PermissionDiffCard):
             "stop": ("⊘", "Takeover cancelled", theme.error),
         }.get(state, ("⚠", "Takeover required", theme.warning))
         text = Text()
-        text.append(f"{icon} ", style=f"bold {style}")
+        text.append(f"{icon}  ", style=f"bold {style}")
         text.append(label, style=theme.foreground)
         return text
 
@@ -254,6 +268,12 @@ class TakeoverCard(PermissionDiffCard):
         if state not in {"waiting", "active", "checking", "done", "stop"}:
             return
         self._state = state
+        if state in {"done", "stop"} and self._timer is not None:
+            try:
+                self._timer.stop()
+            except Exception:
+                pass
+            self._timer = None
         self._refresh_state()
 
     # ------------------------------------------------------------ 交互

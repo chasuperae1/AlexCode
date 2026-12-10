@@ -126,6 +126,15 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 exclusive=True,
                 group="takeover",
             )
+        elif getattr(self, "_takeover_pending", False):
+            # Another window finished it, or the request disappeared while
+            # this tab was disconnected: do not leave a stale takeover card.
+            self._on_takeover_end(
+                {
+                    "request_id": self._takeover_request_id,
+                    "status": "cancelled",
+                }
+            )
 
     def _set_permission_lock(self, active: bool) -> None:
         """权限未决时锁住输入；选择后恢复，但仍受 busy / goal / queue 约束。"""
