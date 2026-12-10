@@ -151,6 +151,11 @@ class ChatLog(VerticalScroll):
     WHEEL_EASING = "out_cubic"
     # 历史重建 / 补页期间由应用接管视口，这里不要再触发“回到底部就跟随”。
     _suspend_scroll = False
+    # 挂起标志的持有者：只有发起它的那次操作能解除。过期回调（旧的前插、
+    # 旧的布局帧）看到标志已经换了主人就必须住手，否则会把新操作的挂起
+    # 提前放掉，读者正被钉住的视口就重新交给贴底跟随。
+    _suspend_owner: object | None = None
+    # 正在前插补页时的“长高就补滚动”持有者与上一帧的高度基线。
 
     DEFAULT_CSS = """
     ChatLog {
@@ -286,15 +291,39 @@ class ChatLog(VerticalScroll):
     def _scroll_up_for_pointer(self, **_kwargs) -> bool:
         return self._wheel(-1)
 
+    def suspend(self, owner: object) -> None:
+        """由 `owner` 接管视口；期间不自动重新挂上贴底跟随。"""
+        self._suspend_scroll = True
+        self._suspend_owner = owner
+
+    def release(self, owner: object | None = None) -> None:
+        """解除挂起。只解除 `owner` 自己那次；别人持有就什么都不做。"""
+        if owner is not None and self._suspend_owner is not owner:
+            return
+        self._suspend_scroll = False
+        self._suspend_owner = None
+
     def _wheel(self, direction: int) -> bool:
         """滚轮：按目标位置累加并做短缓动，连续滚动是连续位移。
 
         ``immediate=True`` 很关键：容器版的 ``scroll_to`` 默认延后到下一次
         刷新才真正滚动，每个滚轮事件都白白多等一帧，滑起来就是拖沓。
+
+        已经贴在边界上还继续往同方向滚，就不再把目标位推出边界：先把这一
+        下截住，再让应用去补相邻的一页。补页只往数据层和屏幕外的区域长，
+        补完视口还在原处，读者接着滚就顺势读到新内容——像读一份连续文档，
+        而不是每到边界都要先去找按钮。
         """
         if not self.allow_vertical_scroll:
             return False
-        target = self.scroll_target_y + direction * self.WHEEL_STEP
+        top = 0.0
+        bottom = self.max_scroll_y
+        pos = self.scroll_target_y
+        if direction < 0 and pos <= top:
+            self._request_page("earlier")
+        elif direction > 0 and pos >= bottom and not self.is_following:
+            self._request_page("newer")
+        target = max(top, min(bottom, pos + direction * self.WHEEL_STEP))
         self.scroll_to(
             y=target,
             animate=True,
@@ -307,6 +336,16 @@ class ChatLog(VerticalScroll):
             # scroll_to 不会改 scroll_y，watch_scroll_y 也就不会触发。
             self._anchor_released = False
         return True
+
+    def _request_page(self, direction: str) -> None:
+        """到边界后请求相邻页；补页失败或已在补都只当没发生。"""
+        handler = getattr(
+            self.app,
+            "ensure_earlier_page" if direction == "earlier" else "ensure_newer_page",
+            None,
+        )
+        if handler is not None:
+            handler()
 
     def on_resize(self, event) -> None:
         # 聊天区宽度是 Markdown 排版的唯一来源：布局定下来后写进渲染上下文，
