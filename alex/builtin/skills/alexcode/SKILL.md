@@ -130,7 +130,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 | 加密 | Windows 用 DPAPI（绑定当前用户），类 Unix 用 Fernet（密钥在 `~/.alex/keys/secrets.key`） |
 | 句柄语法 | `{{secret:NAME}}`，`NAME` 为 `SHORT_UPPER_SNAKE`，如 `{{secret:GITHUB_TOKEN}}` |
 | 条目字段 | `kind`、`target`、`chars`、`created`、`updated`、`cipher`、加密后的 `value`、可选的 `hosts` |
-| 一次性值 | 不进文件，只在进程内存里活 5 分钟（`store: false`），**按项目分桶**（换项目看不到别处刚填的值），同样脱敏、同样逐次批准、永不复用 |
+| 一次性值 | 不进文件，只在进程内存里活约 5 分钟（`store: false`），**按项目分桶**（换项目看不到别处刚填的值），同样脱敏、同样逐次批准；有效期内句柄可多次引用，过期即弃 |
 | 文件损坏 | 读不出来的 `secrets.json` 会被挪成 `secrets.json.bad-<时间戳>` 留底，然后从空库开始——不会静默覆盖已存的值，也不会让所有工具调用报错 |
 
 四条硬约束（缺一条这个设计就不成立）：
@@ -152,7 +152,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 | `kind` | 自由文本（≤24），如 `token` / `password` / `db-host` / `ssh-passphrase` | `token` |
 | `label` | 卡片上的标签（≤40），不填就按 `kind` 生成 | 空 |
 | `mask` | 是否遮罩。显式值优先；缺省时**除明文种类外一律遮罩**（明文种类只有 username / email / url / host / region / project 等） | 遮罩 |
-| `store` | `false` = 一次性值，只进内存、不落盘、不复用 | `true` |
+| `store` | `false` = 一次性值，只进内存、不落盘；约 5 分钟内句柄可多次引用，过期即弃 | `true` |
 | `optional` | `true` = 用户可以留空 | `false` |
 | `placeholder` | 空输入框里的提示（≤60） | 空 |
 
@@ -165,8 +165,13 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   `title` 决定卡片标题（不填就按"像不像登录"猜 Login / Secret）。
 - 只问缺的：已经存过的字段不会再画出来，卡片上只留一行"Already stored"提示；全部已存则
   静默复用、不弹卡。
+- 卡片键盘：Enter 在非末项是"下一项"、末项才提交（右下角提示跟着焦点走）；缺必填项时在框旁
+  显示"⚠ Required"而不是静默移焦点；单字段卡 Enter 直接提交；Esc 取消。窄屏或中文标签太长时
+  标签自动堆到输入框上方，按真实显示宽度（中文两列）对齐，不再截断。
 - **一次性码不走这张卡**：kind 里带 otp / totp / hotp / 2fa / mfa / captcha / 验证码 / 短信 的字段
   会被 `RequestSecret` 拒绝并要求改调 `RequestTakeover`，由用户自己在网站或应用里输入。
+  调 `RequestTakeover` 前先等几秒、复查页面，确认真的人工步骤（登录框 / 验证码 / 扫码 / 支付确认）
+  已在屏幕上，并填 `evidence` 说明看到了什么；页面只是慢就继续等，缺 evidence 或"还在加载"会被拒绝。
   确实需要"用完即弃"的值（比如一次性下载口令）用 `store: false`。
 - 句柄可以写进任何工具参数：`Cmd("curl -H 'Authorization: Bearer {{secret:GITHUB_TOKEN}}' ...")`、
   配置文件内容、请求头。替换只发生在真正执行时。

@@ -213,29 +213,20 @@ class Subagent(ToolBase):
     """派发一个独立子代理处理自包含的子任务。"""
 
     name: str = "Subagent"
-    description: str = """Dispatches an isolated sub agent to complete one delegated task.
+    description: str = """Dispatch an isolated sub agent to complete one delegated task.
 
-Each call creates a fresh agent with its own context and full tools. You
-define the agent's role entirely in `prompt`; there are no predefined agent
-types. The sub agent cannot see this conversation and returns only its final
-text result.
+Each call creates a fresh agent with its own context and full tools. You define
+its role entirely in `prompt`; there are no predefined agent types. It cannot
+see this conversation and returns only its final text result.
 
-Call this tool multiple times in the same reply to run sub agents
-concurrently. Calls in one reply execute in parallel (one fresh instance per
-call), so use a separate call per independent task and put the role, goal and
-output format in each prompt.
+Call this tool several times in one reply to run sub agents concurrently — one
+fresh instance per call — so give each independent task its own call and put
+role, goal and output format in the prompt.
 
-When to use:
-- Independent, self-contained subtasks that would flood this conversation.
-- Parallel investigations or implementations that do not depend on each other.
-
-When NOT to use:
-- One-step work (read a file, run one command, answer a question).
-- Tasks that need back-and-forth with the user.
-- Anything you cannot fully specify in a single prompt.
-
-Sub agents are leaf agents: they cannot delegate further (max depth is 2
-levels: main agent + one sub agent).
+Use for independent, self-contained subtasks that would flood this conversation,
+or parallel work that does not depend on itself. Do not use for one-step work,
+for anything needing back-and-forth with the user, or for work you cannot fully
+specify in a single prompt; sub agents are leaves and cannot delegate further.
 """
     input_schema: dict[str, Any] = {
         "type": "object",

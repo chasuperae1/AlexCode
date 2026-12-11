@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
@@ -152,11 +153,37 @@ class SecretCard(Vertical):
         margin: 1 0 0 2;
     }
     SecretCard .sc-label {
-        width: 12;
+        width: auto;
         height: 1;
         overflow: hidden;
         text-overflow: ellipsis;
         color: $secondary;
+    }
+    SecretCard .sc-warn {
+        width: auto;
+        height: 1;
+        display: none;
+        padding: 0 0 0 1;
+        color: $error;
+    }
+    SecretCard .sc-warn.-on {
+        display: block;
+    }
+    /* 窄屏 / 标签太长：标签在上、输入框在下，中文标签也能读全 */
+    SecretCard.-stacked .sc-row {
+        layout: vertical;
+        height: auto;
+    }
+    SecretCard.-stacked .sc-label {
+        width: 1fr;
+        height: 1;
+    }
+    SecretCard.-stacked .sc-field {
+        width: 1fr;
+    }
+    SecretCard.-stacked .sc-warn {
+        width: 1fr;
+        padding: 0;
     }
     SecretCard .sc-field {
         width: 1fr;
@@ -307,6 +334,9 @@ class SecretCard(Vertical):
         self._submit_cb = submit
         self._cancel_cb = cancel
         self._inputs: list[Input] = []
+        self._labels: list[Static] = []
+        self._warns: list[Static] = []
+        self._foot_right_w: Static | None = None
         self._pending_values: dict[str, str] = {}
         self._answer_text = ""
         self._submitted = False
@@ -356,7 +386,8 @@ class SecretCard(Vertical):
     def _note(self) -> str:
         if self.stores_none:
             return (
-                "Not saved · kept in memory for about 5 minutes · never reused"
+                "Not saved to disk · usable for about 5 minutes (reusable until it "
+                "expires) · then forgotten"
             )
         if self.stores_all:
             return f"Saved in {self.path} · this project only · reused without asking"
@@ -364,48 +395,75 @@ class SecretCard(Vertical):
         verb = "stays" if count == 1 else "stay"
         return (
             f"Saved in {self.path} · this project only · "
-            f"{count} field{'s' if count > 1 else ''} {verb} in memory only"
+            f"{count} field{'s' if count > 1 else ''} {verb} in memory only (~5 min)"
         )
 
     def _foot_left(self) -> str:
         if self.stores_none:
-            return "One-time input · never saved"
+            return "Memory only · forgotten in ~5 min"
         if self.stores_all:
             return "Needs your input · project only"
         return "Needs your input · part of it is never saved"
 
-    def _foot_right(self) -> str:
-        if self.stores_none:
-            return "Enter Use once · Esc Cancel"
+    def _submit_hint(self) -> str:
         if self.stores_all:
             return "Enter Save for this project · Esc Cancel"
         return "Enter Continue · Esc Cancel"
 
-    def _label_width(self) -> int:
-        """标签列跟着最长标签走，封顶 24，再长就省略号。"""
+    def _focused_index(self) -> int:
+        focused = self.app.focused
+        if focused in self._inputs:
+            return self._inputs.index(focused)
+        return len(self._inputs) - 1
+
+    def _foot_right(self) -> str:
+        # Enter 的语义跟着焦点走：非末项是"下一项"，末项才是提交
+        if self._focused_index() < len(self._inputs) - 1:
+            return "Enter Next · Esc Cancel"
+        return self._submit_hint()
+
+    def _label_cells(self) -> int:
+        """按真实显示宽度量标签：中文占两列，不能按字符数算。"""
         labels = [field_label(item) for item in self.fields]
-        return min(24, max((len(label) for label in labels), default=8)) + 2
+        return max((cell_len(label) for label in labels), default=8)
+
+    def _relayout(self) -> None:
+        """宽屏按显示宽度对齐标签；窄屏或标签太长改成上下堆叠。"""
+        available = self.size.width - 4  # 去掉边框与左右 padding
+        if available <= 0:
+            return
+        needed = self._label_cells() + 2
+        stacked = available < 64 or needed > min(40, available - 24)
+        self.set_class(stacked, "-stacked")
+        for label in self._labels:
+            # 宽屏给标签固定列宽；堆叠时清掉内联宽度，交给 CSS 的 1fr
+            label.styles.width = None if stacked else needed
 
     # ------------------------------------------------------------------ 渲染
     def compose(self) -> ComposeResult:
-        width = self._label_width()
         with Horizontal(classes="sc-head"):
             yield Static(self._title(), classes="sc-title", markup=False)
             yield Static("never sent to the model", classes="sc-right", markup=False)
         if self.purpose:
             yield Static(self.purpose, classes="sc-purpose", markup=False)
+        self._inputs = []
+        self._labels = []
+        self._warns = []
         for item in self.fields:
+            label = Static(field_label(item), classes="sc-label", markup=False)
+            field = Input(
+                placeholder=str(item.get("placeholder") or ""),
+                password=bool(item["mask"]),
+                classes="sc-field",
+            )
+            warn = Static("", classes="sc-warn", markup=False)
+            self._inputs.append(field)
+            self._labels.append(label)
+            self._warns.append(warn)
             with Horizontal(classes="sc-row"):
-                label = Static(field_label(item), classes="sc-label", markup=False)
-                label.styles.width = width
                 yield label
-                field = Input(
-                    placeholder=str(item.get("placeholder") or ""),
-                    password=bool(item["mask"]),
-                    classes="sc-field",
-                )
-                self._inputs.append(field)
                 yield field
+                yield warn
         handle = Text()
         handle.append("Model sees ", style="")
         handle.append(self._handles(), style=f"bold {self.app.current_theme.accent}")
@@ -415,9 +473,10 @@ class SecretCard(Vertical):
         if stored:
             yield Static(stored, classes="sc-stored", markup=False)
         yield Static(self._note(), classes="sc-note", markup=False)
+        self._foot_right_w = Static(self._foot_right(), classes="sc-foot-right", markup=False)
         with Horizontal(classes="sc-foot"):
             yield Static(self._foot_left(), classes="sc-foot-left", markup=False)
-            yield Static(self._foot_right(), classes="sc-foot-right", markup=False)
+            yield self._foot_right_w
         yield Horizontal(
             Static("●", classes="sc-dot"),
             Static("", classes="sc-answer-text"),
@@ -430,7 +489,12 @@ class SecretCard(Vertical):
             # 卡片挂载前请求就已经收口：直接把收起行补上
             self._apply_mark()
             return
+        self._relayout()
         self._focus_first_empty()
+        self._update_foot()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._relayout()
 
     def _focus_first_empty(self) -> None:
         for field in self._inputs:
@@ -440,10 +504,42 @@ class SecretCard(Vertical):
         if self._inputs:
             self._inputs[0].focus()
 
+    def _update_foot(self) -> None:
+        if self._foot_right_w is not None:
+            self._foot_right_w.update(self._foot_right())
+
+    def _clear_warns(self) -> None:
+        for warn in self._warns:
+            warn.remove_class("-on")
+
+    def _show_required(self, index: int) -> None:
+        self._clear_warns()
+        if 0 <= index < len(self._warns):
+            self._warns[index].update("⚠ Required")
+            self._warns[index].add_class("-on")
+
     # ------------------------------------------------------------------ 键盘
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
+        if self._submitted or self._done:
+            return
+        try:
+            index = self._inputs.index(event.input)
+        except ValueError:
+            index = len(self._inputs) - 1
+        if index < len(self._inputs) - 1:
+            # 还没到最后一项：Enter 只是去下一项，不提交整张卡
+            self._inputs[index + 1].focus()
+            self._update_foot()
+            return
         self.submit_values()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        # 一开始打字就撤掉"必填"提示
+        self._clear_warns()
+
+    def on_input_blurred(self, event: Input.Blurred) -> None:
+        self._update_foot()
 
     def on_key(self, event: events.Key) -> None:
         if self._done:
@@ -458,18 +554,22 @@ class SecretCard(Vertical):
         if self._submitted or self._done:
             return
         values: dict[str, str] = {}
-        for field, item in zip(self._inputs, self.fields):
+        for index, (field, item) in enumerate(zip(self._inputs, self.fields)):
             value = field.value
             if not value:
                 if item["optional"]:
                     # 可选字段留空就是"没有"，不拦提交
                     continue
+                # 缺必填项：在框旁边说明原因，而不是静默移焦点
+                self._show_required(index)
                 field.focus()
+                self._update_foot()
                 return
             values[item["name"]] = value
         if not values:
             return
         self._submitted = True
+        self._clear_warns()
         self._pending_values = dict(values)
         # 值不再留在控件上：即便重绘、截图或切标签，也读不到已提交的内容
         for field in self._inputs:
@@ -480,9 +580,11 @@ class SecretCard(Vertical):
         """提交失败时允许用户重新填。"""
         if not self._done:
             self._submitted = False
+            self._clear_warns()
             for field, item in zip(self._inputs, self.fields):
                 field.value = self._pending_values.get(item["name"], "")
             self._focus_first_empty()
+            self._update_foot()
 
     def handle_escape(self) -> None:
         if self._done or self._submitted:
@@ -672,7 +774,7 @@ class SecretUseCard(Vertical):
                 yield Static(f"→ {{secret:{name}}}", classes="su-name", markup=False)
                 where = self.host
                 if name in self.oneshot:
-                    where += " · one-time, never saved"
+                    where += " · memory only, ~5 min"
                 yield Static(where, classes="su-where", markup=False)
         with Horizontal(classes="su-foot"):
             yield Static(self._hint(), classes="su-hint", markup=False)

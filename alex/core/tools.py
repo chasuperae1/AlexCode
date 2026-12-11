@@ -16,13 +16,17 @@ from typing import Any, Awaitable, Callable
 from agentscope.message import TextBlock
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import (
+    Edit,
+    Glob,
     Grep,
+    Read,
     TaskCreate,
     TaskGet,
     TaskList,
     TaskUpdate,
     ToolBase,
     ToolChunk,
+    Write,
 )
 from agentscope.tool._response import ToolResultState
 
@@ -100,9 +104,68 @@ class CompactGrep(Grep):
 
 - pattern: regular expression; path: file or directory (default cwd)
 - output_mode: content (matching lines), files_with_matches (default), count
-- glob / type: filter files; -A / -B / -C / context: show surrounding lines
+- glob / type: filter files; context: lines around each match
 - i: case-insensitive; multiline: let . match newlines
 - head_limit / offset: cap and page the result set"""
+
+    # 父类还挂了 -A / -B / -C / n / case_insensitive 几个别名：语义与
+    # context / i 完全重合，n 又恒为 true，留着只会让模型多一种选错的方式。
+    # 父类 call 用 **kwargs 取它们，从 schema 里删掉不影响任何行为。
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "Regular expression to search for in file contents.",
+            },
+            "path": {
+                "type": "string",
+                "description": "File or directory to search; defaults to cwd.",
+            },
+            "output_mode": {
+                "type": "string",
+                "enum": ["content", "files_with_matches", "count"],
+                "description": "content = matching lines; files_with_matches "
+                "(default) = paths only; count = matches per file.",
+                "default": "files_with_matches",
+            },
+            "glob": {
+                "type": "string",
+                "description": "Glob filter for files, e.g. '*.js', '*.{ts,tsx}'.",
+            },
+            "type": {
+                "type": "string",
+                "description": "File type filter (rg --type), e.g. js, py, rust.",
+            },
+            "context": {
+                "type": "integer",
+                "description": "Context lines before and after each match "
+                "(content mode).",
+            },
+            "i": {
+                "type": "boolean",
+                "description": "Case-insensitive search.",
+                "default": False,
+            },
+            "multiline": {
+                "type": "boolean",
+                "description": "Let . match newlines so patterns span lines.",
+                "default": False,
+            },
+            "head_limit": {
+                "type": "integer",
+                "description": "Cap results; default 250, 0 = unlimited.",
+                "minimum": 0,
+            },
+            "offset": {
+                "type": "integer",
+                "description": "Skip the first N results.",
+                "default": 0,
+                "minimum": 0,
+            },
+        },
+        "required": ["pattern"],
+    }
 
     async def _run_ripgrep(
         self,
@@ -149,6 +212,49 @@ class CompactGrep(Grep):
         return [
             line.rstrip("\r") for line in raw.removesuffix("\n").split("\n")
         ]
+
+
+class CompactRead(Read):
+    """Read 的精简描述：保留路径/分页这两条会直接影响调用成败的语义。
+
+    父类的 description 是由 ``_DESCRIPTION_HEAD`` + 图片/PDF 说明拼出来的
+    property，这里只换掉 head：多模态与 PDF 的渲染说明仍按模型的
+    ``model_input_types`` 动态生成，能力与行为都不变。
+    """
+
+    _DESCRIPTION_HEAD: str = """Read a file from disk. `file_path` must be absolute; any file on this machine can be read.
+Output is cat -n style: line number, a tab, then the line's content.
+Reads from the top (up to 2000 lines) unless you pass offset / limit."""
+
+
+class CompactEdit(Edit):
+    """Edit 的精简描述：Read 前置、精确匹配、唯一性这三条留下来，删掉通用劝告。"""
+
+    description: str = """Replace an exact string in a file.
+
+- Read the file first: an edit without a prior Read fails.
+- old_string must match exactly, whitespace included; strip the line-number prefix that Read prints.
+- Fails when old_string is not unique: add surrounding context, or set replace_all.
+- Prefer editing existing files over writing new ones."""
+
+
+class CompactWrite(Write):
+    """Write 的精简描述：覆盖写与 Read 前置是关键，其余是通用劝告。"""
+
+    description: str = """Write a file on disk; overwrites an existing path.
+
+- Read an existing file before overwriting it, or the call fails.
+- Prefer Edit for changes to existing files; create new files only when needed.
+- Do not create docs or README files unless asked."""
+
+
+class CompactGlob(Glob):
+    """Glob 的精简描述：模式、基准目录、分页三项足够，其余是重复说明。"""
+
+    description: str = """Find files by glob pattern, newest modified first.
+
+- pattern: e.g. '**/*.py', 'src/**/*.ts'; path: base directory (default cwd)
+- head_limit / offset paginate the result list."""
 
 
 def resolve_ripgrep() -> str | None:
@@ -237,25 +343,17 @@ class Cmd(ToolBase):
     name: str = "Cmd"
     description: str = """Executes a Windows cmd.exe command and returns its output.
 
-Two ways to call it:
- - command: one cmd.exe command string (supports pipes, redirects, &&).
- - argv: program + argument array, each element passed verbatim. Use this
-   whenever an argument contains spaces, quotes or backslashes — no shell
-   quoting is involved, so nothing gets re-split or escaped twice.
+Call it two ways:
+ - command: one cmd.exe string (pipes, redirects and && work).
+ - argv: program plus argument array, each element passed verbatim. Prefer this
+   when an argument contains spaces, quotes or backslashes — no shell quoting,
+   so nothing gets re-split or escaped twice.
 
-Use this for all Windows shell commands. PowerShell is intentionally not
-available; cmd.exe is the only Windows shell backend. Each call runs in the
-configured working directory; session state does not persist. On failure the
-result echoes the exact program and arguments that ran (secrets masked), so
-you can see whether the program, the shell or the command itself broke.
-Encoding is switched to UTF-8 (chcp 65001) so Chinese output is readable.
+cmd.exe is the only Windows shell here (no PowerShell). Each call starts in the
+working directory; session state does not persist. Failures echo the exact
+program and arguments that ran (secrets masked). Output encoding is UTF-8.
 
-IMPORTANT: Prefer dedicated tools over shell for file work:
- - File search: Glob (NOT dir /s)
- - Content search: Grep (NOT findstr)
- - Read files: Read (NOT type)
- - Edit files: Edit
- - Write files: Write (NOT echo >)
+Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
 """
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -624,42 +722,19 @@ class RequestSecret(ToolBase):
     name: str = "RequestSecret"
     description: str = """Ask the user to enter a credential in a local card.
 
-Use it when a step needs a token, password, account, key or any other value that
-is not in <workdir>/.alex/secrets.json yet. The user types it on their own
-machine; you receive only a handle such as {{secret:GITHUB_TOKEN}} and never the
-value. Stored values are reused for this project without asking again.
+The user types it on their own machine; you receive only a handle such as
+{{secret:GITHUB_TOKEN}} and never the value. Reference the handle in any tool
+argument — the substitution happens at execution time. Values already stored
+for this project are reused without asking again.
 
-After it returns, reference the credential in any tool argument with the handle
-(for example `curl -H "Authorization: Bearer {{secret:GITHUB_TOKEN}}" ...`). The
-exchange happens at execution time; sending it off the machine asks the user
-once more. Never print a secret value: you never see it, and tool output is
-masked anyway.
+One-time codes (OTP, 2FA, SMS, CAPTCHA) are not collected here: call
+RequestTakeover and let the user type the code on the site.
 
-One-time codes (OTP, 2FA, SMS, verification codes, CAPTCHA) must NOT be
-requested here. Call RequestTakeover instead, let the user type the code on the
-site themselves, then verify the result and continue.
-
-name: SHORT_UPPER_SNAKE identifier, e.g. GITHUB_TOKEN. With `fields` it is only
-      the card label.
-title: optional card title, e.g. "Login", "SSH key", "Database". Defaults to
-       "Login" for a multi-field card, "Secret" otherwise.
-purpose: one short English sentence on the card explaining why it is needed.
-kind: free-text field type, e.g. token, password, username, private-key, api-key.
-      Anything you invent is masked by default; only clearly non-secret kinds
-      (username, email, url, host, region, project, ...) stay readable.
-target: optional file the secret will be written into, e.g. config/config.json.
-fields: fields of a multi-field card (max 6). Each field:
-        name        SHORT_UPPER_SNAKE handle name (required)
-        kind        free text; also the default label
-        label       optional label shown on the card
-        mask        true | false — override the default masking
-        store       false = one-time value: kept in memory for ~5 minutes,
-                    never written to disk, never reused
-        optional    true = the user may leave it empty
-        placeholder optional hint shown inside the empty input
-Fields already stored for this project are not asked again; the card only shows
-what is missing.
-"""
+name: SHORT_UPPER_SNAKE handle, e.g. GITHUB_TOKEN (with `fields`, a card label).
+title / purpose / kind: optional card title, one-line reason, free-text kind.
+target: optional file the value belongs to, e.g. config/config.json.
+fields: multi-field card (max 6); each item takes name, kind, label, mask,
+        store (false = memory-only ~5 min, reusable until expiry), optional, placeholder."""
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -698,7 +773,7 @@ what is missing.
                         },
                         "store": {
                             "type": "boolean",
-                            "description": "false = one-time value, memory only, never saved.",
+                            "description": "false = memory-only ~5 min, reusable until it expires, never saved to disk.",
                             "default": True,
                         },
                         "optional": {
@@ -824,8 +899,8 @@ what is missing.
                     )
                 if oneshot:
                     parts.append(
-                        "One-time, kept in memory for about 5 minutes and never "
-                        "written to disk: "
+                        "Memory-only for about 5 minutes (the handle stays usable "
+                        "until it expires), never written to disk: "
                         + " ".join("{{secret:" + item + "}}" for item in oneshot)
                         + "."
                     )
@@ -911,25 +986,42 @@ RequestSecret to avoid asking again for something that is already stored.
         return ToolChunk(content=[TextBlock(text=text)], state=ToolResultState.SUCCESS)
 
 
+# 接管前置确认：evidence 里出现「还在进行中」的词、又没有任何「人工专属」信号时，
+# 说明页面可能只是慢，先等再观察，不许弹卡。两组词都只作门槛，不上卡片。
+_TAKEOVER_PROGRESS_MARKERS = (
+    "loading", "spinner", "still running", "in progress", "not finished",
+    "hasn't finished", "not done", "timeout", "timed out", "pending",
+    "加载中", "还在加载", "还在跑", "还在处理", "处理中", "未完成",
+    "没跑完", "没加载完", "尚未完成", "超时",
+)
+_TAKEOVER_HUMAN_MARKERS = (
+    "login", "log in", "sign in", "signin", "password", "captcha", "qr",
+    "mfa", "otp", "2fa", "sso", "verification code", "payment",
+    "登录", "登陆", "密码", "验证码", "扫码", "二维码", "支付",
+)
+
+
 class RequestTakeover(ToolBase):
     """Ask the user to take over a manual-only browser or desktop step."""
 
     name: str = "RequestTakeover"
     description: str = """Pause and ask the user to finish a manual-only step.
 
-Use only when the current step cannot be completed by tools: login, SSO,
-password, MFA, CAPTCHA, a payment confirmation, or a page that must be clicked
-by a person. Do not use it for normal permission approval.
+Use only when tools truly cannot finish the step: login, SSO, password, MFA,
+CAPTCHA, a payment confirmation, or a click only a person can make. Not for
+normal permission approval. Never ask the user to paste a password, code or
+token into chat.
 
-The UI shows a takeover card and waits. The user starts, acts in the real
-browser/app, then finishes; only then should you resume and verify the page
-before continuing. Never ask the user to paste a password, MFA code or token
-into chat; those stay in the browser or system dialog.
+`evidence` is required and is the gate: wait a few seconds, observe the page
+again, then state the human-only element you actually see and how you know the
+page settled. A page that is still loading, or a task that may finish on its
+own, is not a takeover — keep waiting instead of calling this tool. Once the
+user finishes, verify the page before continuing.
 
 target: short ASCII product or service name for the card title (Jira, GitHub,
-        SSO, Bank). Do not put Chinese in UI labels.
+        SSO, Bank). UI labels are English.
 instruction: one short English sentence shown to the user.
-reason: optional short internal note, not shown on the card."""
+reason: optional internal note, not shown on the card."""
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -942,13 +1034,20 @@ reason: optional short internal note, not shown on the card."""
                 "description": "One short English instruction.",
                 "default": "",
             },
+            "evidence": {
+                "type": "string",
+                "description": (
+                    "Human-only element you see now, plus how you confirmed "
+                    "the page settled after waiting."
+                ),
+            },
             "reason": {
                 "type": "string",
                 "description": "Optional internal reason; not shown on the card.",
                 "default": "",
             },
         },
-        "required": ["target"],
+        "required": ["target", "evidence"],
     }
     is_concurrency_safe: bool = False
     is_read_only: bool = True
@@ -975,6 +1074,7 @@ reason: optional short internal note, not shown on the card."""
         target: str,
         instruction: str = "",
         reason: str = "",
+        evidence: str = "",
     ) -> ToolChunk:
         target = " ".join(str(target or "").split()).strip()
         if not target:
@@ -983,6 +1083,25 @@ reason: optional short internal note, not shown on the card."""
             return error_chunk(
                 "`target` must be a short ASCII product name (for example "
                 "Jira, GitHub, SSO or Bank); UI labels are English."
+            )
+        evidence = " ".join(str(evidence or "").split()).strip()
+        if len(evidence) < 20:
+            return error_chunk(
+                "`evidence` is required: wait a few seconds, observe the page "
+                "again, then describe the human-only element you actually see "
+                "(login form, CAPTCHA, QR code, payment confirmation) and how "
+                "you confirmed the page settled. A slow or still-loading page "
+                "is not a reason for takeover; keep waiting instead."
+            )
+        lowered = evidence.lower()
+        progressing = any(m in lowered for m in _TAKEOVER_PROGRESS_MARKERS)
+        human_only = any(m in lowered for m in _TAKEOVER_HUMAN_MARKERS)
+        if progressing and not human_only:
+            return error_chunk(
+                "The page looks still in progress, not blocked on a human. "
+                "Do not raise the takeover card yet: wait a few seconds, "
+                "re-observe, and call again only if a login / CAPTCHA / QR / "
+                "payment-confirmation element is actually on screen."
             )
         if self._takeover is None:
             return ToolChunk(

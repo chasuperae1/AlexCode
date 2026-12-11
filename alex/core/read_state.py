@@ -27,10 +27,9 @@ from typing import Any, AsyncGenerator
 from agentscope.tool import ToolChunk
 from agentscope.tool._base import ToolMiddlewareBase
 from agentscope.tool._builtin._backend import BackendBase
-from agentscope.tool._builtin._edit import Edit
-from agentscope.tool._builtin._write import Write
 
 from alex.core.tool_chunks import error_chunk
+from alex.core.tools import CompactEdit, CompactWrite
 
 READ_TOOLS = {"Read"}
 GATED_TOOLS = {"Edit", "Write"}
@@ -255,21 +254,20 @@ def _prepend_note(chunk: ToolChunk, note: str) -> ToolChunk:
     return chunk
 
 
-class GuardedEdit(Edit):
+class GuardedEdit(CompactEdit):
     """Edit 的装配用子类：只补一句失败原因说明，行为仍归 agentscope。"""
 
-    description: str = Edit.description + """
+    description: str = CompactEdit.description + """
 
-If this tool refuses, the message tells you which case you are in: the file
-was never read, it changed on disk after you read it (with both timestamps),
-or you used a different path spelling. Re-read the file and retry."""
+If it refuses, the message says which case you are in: never read, changed on
+disk after the read (both timestamps given), or a different path spelling.
+Re-read the file and retry."""
 
 
-class GuardedWrite(Write):
+class GuardedWrite(CompactWrite):
     """Write 的装配用子类：说明覆写已有文件前的读取要求。"""
 
-    description: str = Write.description + """
+    description: str = CompactWrite.description + """
 
-Overwriting an existing file requires a prior read in this session; the
-error message states whether it was never read, changed on disk since the
-read, or reached through a different path spelling."""
+Overwriting an existing file requires a prior read this session; the error says
+whether it was never read, changed since the read, or spelled differently."""

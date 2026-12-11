@@ -27,9 +27,7 @@ from agentscope.skill import LocalSkillLoader
 from agentscope.state import AgentState
 from agentscope.tool import (
     Bash,
-    Glob,
     LocalBackend,
-    Read,
     Toolkit,
 )
 
@@ -70,7 +68,9 @@ from alex.core.tools import (
     AskCallback,
     AskUser,
     Cmd,
+    CompactGlob,
     CompactGrep,
+    CompactRead,
     CompactTaskCreate,
     CompactTaskGet,
     CompactTaskList,
@@ -132,10 +132,10 @@ def build_toolkit(backend: LocalBackend, mcps: list[MCPClient]) -> Toolkit:
     # 读取状态台账：缓存被淘汰、路径写法不同、文件被外部改过，都能各说各话
     guard = ReadStateGuard()
     tools = [
-        Read(backend=backend, middlewares=[guard]),
+        CompactRead(backend=backend, middlewares=[guard]),
         GuardedWrite(backend=backend, middlewares=[guard]),
         GuardedEdit(backend=backend, middlewares=[guard]),
-        Glob(backend=backend),
+        CompactGlob(backend=backend),
         CompactGrep(backend=backend),
         CompactTaskList(),
         CompactTaskGet(),
@@ -207,9 +207,9 @@ def build_verifier(model, backend, on_result=None) -> Agent:
     # 只要带着值就原样进了模型上下文。
     toolkit = StableToolkit(
         tools=[
-            Read(backend=backend),
-            Glob(backend=backend),
-            Grep(backend=backend),
+            CompactRead(backend=backend),
+            CompactGlob(backend=backend),
+            CompactGrep(backend=backend),
         ]
     )
     return VerifierAgent(
@@ -312,8 +312,12 @@ async def build_agent(
         "当需要用户在多个方案中选择、或缺少关键信息时，调用 AskUser 工具给出"
         "简短选项，而不是在正文里反复追问。\n"
         "当登录、SSO、密码、MFA、验证码或页面必须由真人点击时，调用 "
-        "RequestTakeover 暂停并把窗口交给用户；不要要求用户把密码或验证码"
-        "发到聊天里。用户完成接管后先校验页面，再继续原来的步骤。\n"
+        "RequestTakeover 暂停并把窗口交给用户；它只管这类人工步骤，不要用它"
+        "代替普通的权限确认。不要要求用户把密码或验证码"
+        "发到聊天里。调用前必须先等几秒、重新观察页面，确认真的人工步骤已经"
+        "出现在屏幕上（登录框、验证码、扫码、支付确认），并在 evidence 里写清"
+        "看到了什么、怎么确认页面已稳定；页面只是加载慢、任务可能自己跑完时"
+        "继续等，不要弹接管卡。用户完成接管后先校验页面，再继续原来的步骤。\n"
         "需要 token、API key、密码或账号，而且它还没存在本项目 .alex/secrets.json "
         "里时，调用 RequestSecret 让用户在本机填写；你只会拿到 {{secret:NAME}} 句柄，"
         "永远看不到值。用法先用 ListSecrets 查一下，已经存过的直接用句柄，不要重复问。"

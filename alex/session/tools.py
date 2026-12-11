@@ -57,7 +57,7 @@ def _secret_summary(
         size = sum(chars) if chars else 0
         text = f"{label} saved · {size} chars · .alex/secrets.json"
         if oneshot:
-            text += f" · {', '.join(oneshot)} one-time, not saved"
+            text += f" · {', '.join(oneshot)} not saved · memory ~5 min"
         return text
     if status == "timeout":
         return f"{label} · no input in time · nothing stored"
