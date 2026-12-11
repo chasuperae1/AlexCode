@@ -10,6 +10,7 @@ from typing import Any
 
 
 from alex.config import CONFIG
+from alex.core.delegation import policy_hint
 
 from alex.session.common import (
     GOAL_RESTATEMENT_PROMPT,
@@ -79,6 +80,9 @@ class GoalPipelineMixin:
         self._phase = "running"
         self._emit_status()
         start = len(self.history) if history_start is None else history_start
+        # 目标轮次自带事件流，_turn_stream 不会再追加策略句；这里补上，
+        # 否则 goal 模式下模型完全收不到当前档位（关掉也拦不住）。
+        goal_prompt = f"{state['goal']}\n\n{policy_hint()}"
         self._reply_task = asyncio.create_task(
             self._reply(
                 state["goal"],
@@ -88,7 +92,7 @@ class GoalPipelineMixin:
                 label=state["display"],
                 events=self._goal_events(
                     pipeline.reply_stream(
-                        UserMsg(name="user", content=state["goal"])
+                        UserMsg(name="user", content=goal_prompt)
                     )
                 ),
             )

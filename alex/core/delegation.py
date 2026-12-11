@@ -3,16 +3,25 @@
 为什么不做随机采样或工具闸门：这两条都会动到请求前缀（改 system prompt
 或改 tools），一次切档就要重写整段对话缓存；把策略句放在用户消息末尾，
 前缀全程可命中，代价只有每轮几十个 token。
+
+策略句是拼进用户消息本体里的，会跟着上下文一起落盘。切档、换工作区或
+从磁盘恢复后，旧轮次里留下的还是老档位那句（例如一串"子代理已关闭"），
+模型据此继续不派子代理。:func:`normalize_state` 在每轮开跑前把历史里的
+旧句原地改写成当前档位：只动那一行，不改消息结构与顺序，代价是切档后
+第一次请求的前缀缓存失效一次。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from alex.config import CONFIG
 
 DEFAULT_LEVEL = "balanced"
 CONFIG_KEY = "subagent_level"
+POLICY_MARK = "[subagent policy]"
+_POLICY_RE = re.compile(re.escape(POLICY_MARK) + r"[^\n]*")
 
 # 顺序即弹窗里的顺序；hint 会原样追加到本轮用户消息末尾
 LEVELS: tuple[dict[str, str], ...] = (
@@ -64,4 +73,100 @@ def catalog() -> list[dict[str, Any]]:
 
 def policy_hint() -> str:
     """本轮追加到用户消息末尾的策略句，前缀缓存不受影响。"""
-    return f"[subagent policy] {_BY_ID[current_level()]['hint']}"
+    return f"{POLICY_MARK} {_BY_ID[current_level()]['hint']}"
+
+
+def rewrite_text(text: str, line: str | None = None) -> tuple[str, int]:
+    """把文本里的旧策略句全部换成当前档位那一行；返回 (新文本, 改写条数)。"""
+    if not isinstance(text, str) or POLICY_MARK not in text:
+        return text, 0
+    target = line or policy_hint()
+    count = 0
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal count
+        found = match.group(0)
+        if found == target:
+            # 已经是当前档位：不动，也不计数，免得白写一遍
+            return found
+        count += 1
+        return target
+
+    return _POLICY_RE.sub(_replace, text), count
+
+
+def _block_text(block: Any) -> str | None:
+    if isinstance(block, dict):
+        value = block.get("text")
+    else:
+        value = getattr(block, "text", None)
+    return value if isinstance(value, str) else None
+
+
+def _set_block_text(block: Any, text: str) -> None:
+    if isinstance(block, dict):
+        block["text"] = text
+        return
+    try:
+        setattr(block, "text", text)
+    except Exception:  # 冻结的块改不了就跳过，不能因此让整轮发不出去
+        pass
+
+
+def _rewrite_content(content: Any, line: str) -> tuple[Any, int]:
+    """消息内容可能是字符串，也可能是块列表；只动文本块。"""
+    if isinstance(content, str):
+        new, count = rewrite_text(content, line)
+        return (new if count else content), count
+    if not isinstance(content, (list, tuple)):
+        return content, 0
+    total = 0
+    for block in content:
+        text = _block_text(block)
+        if text is None or POLICY_MARK not in text:
+            continue
+        new, count = rewrite_text(text, line)
+        if not count or new == text:
+            continue
+        total += count
+        _set_block_text(block, new)
+    return content, total
+
+
+def normalize_state(state: Any, line: str | None = None) -> int:
+    """把 state 里的历史策略句统一成当前档位；返回改写条数。
+
+    只改写与当前档位不一致的那一行，消息顺序、条数和 id 都不动，所以
+    记忆中间件、checkpoint 与撤销逻辑看到的结构完全不变。
+    """
+    if state is None:
+        return 0
+    target = line or policy_hint()
+    total = 0
+    summary = getattr(state, "summary", None)
+    if isinstance(summary, str) and POLICY_MARK in summary:
+        new, count = rewrite_text(summary, target)
+        if count and new != summary:
+            try:
+                state.summary = new
+                total += count
+            except Exception:
+                pass
+    for message in getattr(state, "context", None) or []:
+        if isinstance(message, dict):
+            content = message.get("content")
+        else:
+            content = getattr(message, "content", None)
+        new_content, count = _rewrite_content(content, target)
+        if not count:
+            continue
+        total += count
+        if new_content is not content:
+            try:
+                if isinstance(message, dict):
+                    message["content"] = new_content
+                else:
+                    message.content = new_content
+            except Exception:
+                pass
+    return total

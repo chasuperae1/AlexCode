@@ -13,7 +13,7 @@ from typing import Any
 
 from alex.config import CONFIG, ROOT, data_path, workspace_path
 from alex.core.ai_errors import classify, describe
-from alex.core.delegation import policy_hint
+from alex.core.delegation import normalize_state, policy_hint
 from alex.core.images import build_user_message
 from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
@@ -246,17 +246,20 @@ class ReplyMixin:
         attempt_no: int,
     ) -> Any:
         """本轮事件源。第二次起传 ``None``：不追加用户消息，接着上下文跑。"""
+        if events is None and attempt_no != 1:
+            return self.agent.reply_stream(None, yield_final_msg=True)
+        # 历史轮次里的策略句可能还是旧档位（切档、换工作区、从磁盘恢复）：
+        # 先原地改写成当前档位，否则模型看到一串"子代理已关闭"就继续不派。
+        normalize_state(getattr(self.agent, "state", None))
         if events is not None:
             return events
-        if attempt_no == 1:
-            # 派发策略只追加在本轮消息末尾：system prompt 和工具集都不动，
-            # 前缀缓存全程可命中，代价只有这几十个 token
-            prompt = f"{content}\n\n{policy_hint()}" if content else policy_hint()
-            return self.agent.reply_stream(
-                build_user_message(prompt, images, vision=self._model_supports_vision()),
-                yield_final_msg=True,
-            )
-        return self.agent.reply_stream(None, yield_final_msg=True)
+        # 派发策略只追加在本轮消息末尾：system prompt 和工具集都不动，
+        # 前缀缓存全程可命中，代价只有这几十个 token
+        prompt = f"{content}\n\n{policy_hint()}" if content else policy_hint()
+        return self.agent.reply_stream(
+            build_user_message(prompt, images, vision=self._model_supports_vision()),
+            yield_final_msg=True,
+        )
 
     def _retry_worthwhile(
         self,
