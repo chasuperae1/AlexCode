@@ -66,6 +66,22 @@ class StableToolkit(Toolkit):
         await super().add_tool(tool, group_name)
         self._invalidate()
 
+    async def _get_available_tools(self, groups: list[str] | None = None) -> dict:
+        """补挂机密中间件：真正会被调用的工具都在这张表里。
+
+        中间件是按工具对象存的（``ToolBase._middlewares``），而构造器里的工具
+        和 ``client.list_tools()`` 拿到的 MCP 工具都不经过 ``add_tool``——只在
+        ``add_tool`` 里挂，主力工具会全部漏掉：句柄不替换、回包不脱敏、出网
+        确认卡不弹。这里在父类收齐工具之后统一补挂，``attach`` 幂等，重复
+        进出这张表不会叠层。
+        """
+        tools = await super()._get_available_tools(groups)
+        from alex.core.secrets import attach
+
+        for registered in tools.values():
+            attach(getattr(registered, "tool", None))
+        return tools
+
     async def remove_tool(self, tool_name: str | list[str]) -> None:
         await super().remove_tool(tool_name)
         self._invalidate()

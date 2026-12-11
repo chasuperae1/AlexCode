@@ -203,7 +203,9 @@ class VerifierAgent(Agent):
 
 def build_verifier(model, backend, on_result=None) -> Agent:
     """构建 /goal 的验收 Agent：独立状态、只读工具。"""
-    toolkit = Toolkit(
+    # StableToolkit：验收 agent 也要过机密中间件，否则它 Read 回来的文件里
+    # 只要带着值就原样进了模型上下文。
+    toolkit = StableToolkit(
         tools=[
             Read(backend=backend),
             Glob(backend=backend),

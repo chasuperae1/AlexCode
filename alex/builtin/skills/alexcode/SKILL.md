@@ -130,7 +130,8 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 | 加密 | Windows 用 DPAPI（绑定当前用户），类 Unix 用 Fernet（密钥在 `~/.alex/keys/secrets.key`） |
 | 句柄语法 | `{{secret:NAME}}`，`NAME` 为 `SHORT_UPPER_SNAKE`，如 `{{secret:GITHUB_TOKEN}}` |
 | 条目字段 | `kind`、`target`、`chars`、`created`、`updated`、`cipher`、加密后的 `value`、可选的 `hosts` |
-| 一次性值 | 不进文件，只在进程内存里活 5 分钟（`store: false`），同样脱敏、同样逐次批准、永不复用 |
+| 一次性值 | 不进文件，只在进程内存里活 5 分钟（`store: false`），**按项目分桶**（换项目看不到别处刚填的值），同样脱敏、同样逐次批准、永不复用 |
+| 文件损坏 | 读不出来的 `secrets.json` 会被挪成 `secrets.json.bad-<时间戳>` 留底，然后从空库开始——不会静默覆盖已存的值，也不会让所有工具调用报错 |
 
 四条硬约束（缺一条这个设计就不成立）：
 
@@ -139,7 +140,9 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 3. **落盘与复用**：值写进项目文件后，读该文件同样脱敏，否则"写进去再读出来"就绕过去了；
    同一项目里再需要同一个名字时直接复用，不再弹卡。
 4. **出网逐次批准**：句柄出现在会发往外部的调用里时先弹卡显示目标主机，可"按主机记住"
-   （一次性值不吃这一条，它每次都问）。
+   （一次性值不吃这一条，它每次都问）。**shell 永远逐次问**：命令里能认出 URL 就按那个
+   主机显示，认不出就是 `local shell`，而 `local shell` 进不了白名单——否则点一次"记住"
+   之后任何 `curl` 都能把值送走。
 
 字段口径由 `alex/core/secrets.py` 统一归一化，工具、会话、卡片都从它取值：
 

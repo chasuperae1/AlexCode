@@ -26,19 +26,74 @@ import os
 import re
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Iterator
 
 from agentscope.tool import ToolChunk, ToolMiddlewareBase
 
 MASK = "***"
 HANDLE_RE = re.compile(r"\{\{secret:([A-Za-z0-9_.\-]{1,64})\}\}")
+# 短于这个长度的值不做「无脑全文替换」——一个 2 字符的值会把整段回包涂掉；
+# 短值改用「整词边界」替换（见 ``_mask``），既不漏也不毁输出。
 _MIN_SECRET_LEN = 4
+# shell 没有"记住这个主机"这一说：一次 curl 就能把值送到任何地方。
+SHELL_HOST = "local shell"
+_URL_RE = re.compile(r"\b(?:https?|ftp|ssh|git)://(?:[^\s/@]+@)?([A-Za-z0-9.\-]+)")
 _ENTRY_KEYS = {"kind", "target", "chars", "created", "updated", "cipher", "value", "hosts"}
 
 
 class SecretError(Exception):
     """机密库读写失败。"""
+
+
+_UNREADABLE = object()
+# 最近一次「机密文件读不出来」的人话说明，供会话/UI 提示用户去捡 .bad-* 备份。
+_load_warning = ""
+
+
+def load_warning() -> str:
+    return _load_warning
+
+
+@contextmanager
+def _file_lock(path: Path, timeout: float = 5.0) -> Iterator[None]:
+    """跨进程互斥：多个标签页同时存机密不能互相覆盖。
+
+    ``O_EXCL`` 建锁文件；抢不到就等，超过 ``timeout`` 仍然继续（宁可极小概率
+    丢一次并发写，也不让保存卡死）。陈旧锁（进程被强杀）30 秒后会被抢走。
+    """
+    lock = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > 30:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------- 位置
@@ -295,46 +350,64 @@ def normalize_fields(
 # --------------------------------------------------------------------- 一次性值
 # 只在内存里活几分钟：一次性码、临时 token、按次有效的凭据。永不落盘。
 EPHEMERAL_TTL = 300.0
-_ephemeral: dict[str, tuple[str, float]] = {}
+# 按机密文件路径分桶：换工作区/换项目之后，看不到别处刚填的一次性值。
+# 之前是进程级一个 dict，项目 A 填的值 5 分钟内能被项目 B 的同名句柄取走。
+_ephemeral: dict[str, dict[str, tuple[str, float]]] = {}
 
 
-def put_ephemeral(name: str, value: str, ttl: float = EPHEMERAL_TTL) -> None:
+def _ephemeral_scope() -> str:
+    try:
+        return str(secrets_path())
+    except Exception:  # 配置还没就绪：退化成进程级单桶，不影响可用性
+        return ""
+
+
+def _bucket(scope: str | None = None) -> dict[str, tuple[str, float]]:
+    return _ephemeral.setdefault(_ephemeral_scope() if scope is None else str(scope), {})
+
+
+def put_ephemeral(
+    name: str, value: str, ttl: float = EPHEMERAL_TTL, *, scope: str | None = None
+) -> None:
     key = normalize_name(name)
     text = str(value)
     if not key or not text:
         raise SecretError("a one-time value needs a name and a value")
-    _ephemeral[key] = (text, time.monotonic() + max(0.01, float(ttl)))
+    _bucket(scope)[key] = (text, time.monotonic() + max(0.01, float(ttl)))
 
 
-def ephemeral_value(name: str) -> str | None:
+def ephemeral_value(name: str, *, scope: str | None = None) -> str | None:
     """取一次性值；过期即删并返回 None。"""
     key = normalize_name(name)
-    item = _ephemeral.get(key)
+    bucket = _bucket(scope)
+    item = bucket.get(key)
     if item is None:
         return None
     text, expires = item
     if time.monotonic() >= expires:
-        _ephemeral.pop(key, None)
+        bucket.pop(key, None)
         return None
     return text
 
 
-def ephemeral_active(name: str) -> bool:
-    return ephemeral_value(name) is not None
+def ephemeral_active(name: str, *, scope: str | None = None) -> bool:
+    return ephemeral_value(name, scope=scope) is not None
 
 
-def ephemeral_names() -> list[str]:
+def ephemeral_names(*, scope: str | None = None) -> list[str]:
+    bucket = _bucket(scope)
     now = time.monotonic()
-    for key in [key for key, (_, exp) in _ephemeral.items() if now >= exp]:
-        _ephemeral.pop(key, None)
-    return sorted(_ephemeral)
+    for key in [key for key, (_, exp) in bucket.items() if now >= exp]:
+        bucket.pop(key, None)
+    return sorted(bucket)
 
 
-def drop_ephemeral(name: str) -> None:
-    _ephemeral.pop(normalize_name(name), None)
+def drop_ephemeral(name: str, *, scope: str | None = None) -> None:
+    _bucket(scope).pop(normalize_name(name), None)
 
 
 def clear_ephemeral() -> None:
+    """清空所有桶（测试与彻底重置用）。"""
     _ephemeral.clear()
 
 
@@ -359,6 +432,26 @@ class SecretStore:
             return None
         return (stat.st_mtime_ns, stat.st_size)
 
+    def _quarantine(self) -> None:
+        """坏文件挪开，绝不覆盖：下一次 ``save()`` 写的是新库，旧内容还在 ``.bad-*`` 里。
+
+        之前的两种结局都不可接受：结构不对就抛 ``SecretError``（中间件里没兜，
+        一次调用失败变成全部工具调用失败），解析失败就静默当空库（第一次保存
+        把已存机密全部覆盖掉）。
+        """
+        global _load_warning
+        name = self._path.name
+        try:
+            bad = self._path.with_name(
+                f"{name}.bad-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+            )
+            self._path.replace(bad)
+            _load_warning = f"{name} was unreadable; kept a copy at {bad.name}"
+        except OSError as exc:
+            # 挪不动（被占用/无权限）就宁可报错，也不能覆盖：值丢了找不回来。
+            _load_warning = f"{name} is unreadable and could not be set aside ({exc})"
+            raise SecretError(f"malformed secrets file: {self._path}") from exc
+
     def _load(self) -> dict[str, Any]:
         stamp = self._stamp_of()
         if stamp is not None and stamp == self._stamp:
@@ -368,11 +461,12 @@ class SecretStore:
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                raw = None
+                raw = _UNREADABLE
             if isinstance(raw, dict) and isinstance(raw.get("secrets"), dict):
                 data = raw
-            elif raw is not None:
-                raise SecretError(f"malformed secrets file: {self._path}")
+            else:
+                self._quarantine()
+                stamp = None
         self._cache = data
         self._stamp = stamp
         self._plain.clear()
@@ -381,7 +475,8 @@ class SecretStore:
     def _write(self, data: dict[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        tmp = self._path.with_suffix(".tmp")
+        # 临时文件名带 pid：两个标签同时写不会踩同一个 .tmp。
+        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
         tmp.write_text(text, encoding="utf-8")
         try:
             os.chmod(tmp, 0o600)
@@ -429,19 +524,27 @@ class SecretStore:
         return text
 
     def known_values(self) -> list[str]:
-        """所有能解开的值，按长度倒序（长值先替换，避免前缀互相截断）。"""
+        """所有能解开的值，按长度倒序（长值先替换，避免前缀互相截断）。
+
+        任何一条读不出来都不能让整条工具链挂掉：单条解密失败跳过，库本身
+        读不出来（``_load`` 抛 ``SecretError``）时只脱敏一次性值。
+        """
         values: list[str] = []
-        for name in self.names():
+        try:
+            names = self.names()
+        except SecretError:
+            names = []
+        for name in names:
             try:
                 text = self.value(name)
             except SecretError:
                 continue
-            if text and len(text) >= _MIN_SECRET_LEN:
+            if text:
                 values.append(text)
         # 一次性值同样要脱敏：它们比落盘的值更不该出现在回包里
         for name in ephemeral_names():
             text = ephemeral_value(name)
-            if text and len(text) >= _MIN_SECRET_LEN:
+            if text:
                 values.append(text)
         return sorted(set(values), key=len, reverse=True)
 
@@ -460,58 +563,67 @@ class SecretStore:
         text = str(value)
         if not text:
             raise SecretError("refusing to store an empty secret")
-        data = self._load()
-        secrets = data.setdefault("secrets", {})
-        previous = secrets.get(key) if isinstance(secrets.get(key), dict) else {}
         cipher, payload = protect(text)
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
-        entry = {
-            "kind": str(kind or "token"),
-            "target": str(target or ""),
-            "chars": len(text),
-            "created": str(previous.get("created") or now),
-            "updated": now,
-            "cipher": cipher,
-            "value": payload,
-        }
-        if previous.get("hosts"):
-            entry["hosts"] = list(previous["hosts"])
-        secrets[key] = entry
-        self._write(data)
+        with _file_lock(self._path):
+            self._stamp = None  # 锁内重读：别拿别的标签刚写完的旧快照去合并
+            data = self._load()
+            secrets = data.setdefault("secrets", {})
+            previous = secrets.get(key) if isinstance(secrets.get(key), dict) else {}
+            entry = {
+                "kind": str(kind or "token"),
+                "target": str(target or ""),
+                "chars": len(text),
+                "created": str(previous.get("created") or now),
+                "updated": now,
+                "cipher": cipher,
+                "value": payload,
+            }
+            if previous.get("hosts"):
+                entry["hosts"] = list(previous["hosts"])
+            secrets[key] = entry
+            self._write(data)
         self._plain[key] = text
         return {k: v for k, v in entry.items() if k != "value"}
 
     def delete(self, name: str) -> bool:
         key = normalize_name(name)
-        data = self._load()
-        secrets = data.get("secrets") or {}
-        if key not in secrets:
-            return False
-        secrets.pop(key)
-        self._write(data)
+        with _file_lock(self._path):
+            self._stamp = None
+            data = self._load()
+            secrets = data.get("secrets") or {}
+            if key not in secrets:
+                return False
+            secrets.pop(key)
+            self._write(data)
         self._plain.pop(key, None)
         return True
 
     # ------------------------------------------------------------ 出网白名单
     def host_allowed(self, name: str, host: str) -> bool:
+        # shell 永远逐次问：命令里的目的地只有跑起来才知道。
+        if not host or host == SHELL_HOST:
+            return False
         entry = self.meta(name)
-        return bool(host) and host in [str(item) for item in entry.get("hosts") or []]
+        return host in [str(item) for item in entry.get("hosts") or []]
 
     def remember_host(self, name: str, host: str) -> None:
         key = normalize_name(name)
-        if not key or not host:
+        if not key or not host or host == SHELL_HOST:
             return
-        data = self._load()
-        secrets = data.get("secrets") or {}
-        entry = secrets.get(key)
-        if not isinstance(entry, dict):
-            return
-        hosts = [str(item) for item in entry.get("hosts") or []]
-        if host not in hosts:
-            hosts.append(host)
-        entry["hosts"] = hosts
-        secrets[key] = entry
-        self._write(data)
+        with _file_lock(self._path):
+            self._stamp = None
+            data = self._load()
+            secrets = data.get("secrets") or {}
+            entry = secrets.get(key)
+            if not isinstance(entry, dict):
+                return
+            hosts = [str(item) for item in entry.get("hosts") or []]
+            if host not in hosts:
+                hosts.append(host)
+            entry["hosts"] = hosts
+            secrets[key] = entry
+            self._write(data)
 
     # ------------------------------------------------------------ 句柄
     def resolve(self, text: str) -> tuple[str, list[str]]:
@@ -539,11 +651,27 @@ class SecretStore:
         """把已知的值替换成 ``***``。空文本原样返回。"""
         if not text:
             return text
-        out = text
-        for value in self.known_values():
-            if value and value in out:
+        return _mask(text, self.known_values())
+
+
+# --------------------------------------------------------------------- 脱敏
+def _mask(text: str, values: Iterable[str]) -> str:
+    """把已知值换成 ``***``。
+
+    长值直接全文替换；短值（< ``_MIN_SECRET_LEN``）只在整词边界上替换——
+    既不漏掉短口令，也不会因为一个 2 字符的值把整段回包涂成星号。
+    """
+    out = text
+    for value in values:
+        if not value:
+            continue
+        if len(value) >= _MIN_SECRET_LEN:
+            if value in out:
                 out = out.replace(value, MASK)
-        return out
+            continue
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])")
+        out = pattern.sub(MASK, out)
+    return out
 
 
 # --------------------------------------------------------------------- 单例
@@ -590,7 +718,12 @@ def set_use_approval(handler: UseApproval | None) -> None:
 
 
 def _host_of(tool_name: str, kwargs: dict[str, Any]) -> str:
-    """猜这次调用会出网到哪：有 url 就用主机，shell 就是本机。"""
+    """猜这次调用会出网到哪：有 url 就用主机，shell 先看命令里有没有 URL。
+
+    shell 拿不到目的地时返回 :data:`SHELL_HOST`，而这个值永远进不了白名单
+    （见 ``host_allowed`` / ``remember_host``）——否则点一次"记住"之后，
+    任何 curl 都能把值送走而不再弹卡。
+    """
     from urllib.parse import urlparse
 
     for key in ("url", "uri", "endpoint", "host"):
@@ -601,8 +734,14 @@ def _host_of(tool_name: str, kwargs: dict[str, Any]) -> str:
                 return parsed.hostname
             if key == "host":
                 return raw.strip()
-    if tool_name in {"Cmd", "Bash", "Shell"}:
-        return "local shell"
+    if tool_name in {"Cmd", "Bash", "Shell", "PowerShell"}:
+        for key in ("command", "cmd", "script"):
+            raw = kwargs.get(key)
+            if isinstance(raw, str):
+                found = _URL_RE.search(raw)
+                if found:
+                    return found.group(1).lower()
+        return SHELL_HOST
     return tool_name
 
 
@@ -658,8 +797,15 @@ class SecretToolMiddleware(ToolMiddlewareBase):
                     ok=False,
                 )
                 return
+        # 词表只算一次：一次调用可能流回上百个 chunk，每块重解一遍机密是白烧。
+        # 读不出来就整个拒绝——宁可这次调用没有输出，也不能把值放出去。
+        try:
+            values = store.known_values()
+        except SecretError as exc:
+            yield _text_chunk(f"Secret error: {exc}", ok=False)
+            return
         async for chunk in next_handler(**resolved):
-            yield _redact_chunk(chunk, store)
+            yield _redact_chunk(chunk, values)
 
 
 def _substitute_kwargs(
@@ -678,6 +824,9 @@ def _substitute_kwargs(
             return {key: _one(item) for key, item in value.items()}
         if isinstance(value, list):
             return [_one(item) for item in value]
+        if isinstance(value, tuple):
+            # 和 _walk 保持一致：tuple 里的句柄同样要替换
+            return tuple(_one(item) for item in value)
         return value
 
     return {key: _one(value) for key, value in kwargs.items()}, used
@@ -691,22 +840,28 @@ def _detail(kwargs: dict[str, Any]) -> str:
     return ""
 
 
-def _redact_chunk(chunk: ToolChunk, store: SecretStore) -> ToolChunk:
-    values = store.known_values()
+# 块里可能带文本的字段：TextBlock 用 text，其它块类型各有各的名字
+_TEXT_FIELDS = ("text", "data", "content", "source")
+
+
+def _redact_chunk(chunk: ToolChunk, values: list[str]) -> ToolChunk:
     if not values:
         return chunk
     changed = False
     blocks = []
     for block in chunk.content:
-        text = getattr(block, "text", None)
-        if isinstance(text, str):
-            masked = text
-            for value in values:
-                if value in masked:
-                    masked = masked.replace(value, MASK)
-            if masked != text:
+        for field in _TEXT_FIELDS:
+            text = getattr(block, field, None)
+            if not isinstance(text, str) or not text:
+                continue
+            masked = _mask(text, values)
+            if masked == text:
+                continue
+            try:
+                block = block.model_copy(update={field: masked})
                 changed = True
-                block = block.model_copy(update={"text": masked})
+            except Exception:  # 不认识的块类型：宁可漏一次也不能让调用炸掉
+                continue
         blocks.append(block)
     if not changed:
         return chunk

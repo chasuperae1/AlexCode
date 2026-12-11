@@ -78,6 +78,7 @@ class AlexApp(
 
     COMMANDS = [
         ("/model", "Switch model"),
+        ("/submodel", "Sub-agent's own model"),
         ("/subagent", "Sub-agent delegation policy"),
         ("/permission", "Choose permission mode"),
         ("/settings", "Open settings"),
