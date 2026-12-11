@@ -35,7 +35,7 @@ class InlineDiffCard(HeadToggleMixin, Vertical):
     InlineDiffCard .diff-head { height: 1; }
     InlineDiffCard .diff-head:hover { background: $boost; }
     InlineDiffCard .diff-title { width: 1fr; }
-    InlineDiffCard .diff-count { width: auto; }
+    InlineDiffCard .diff-count { width: auto; padding: 0 1 0 1; }
     InlineDiffCard .diff-hint { width: auto; color: $text-muted; }
     InlineDiffCard .diff-wrap { height: auto; max-height: 11; display: none; }
     InlineDiffCard.-open .diff-wrap { display: block; }

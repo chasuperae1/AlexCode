@@ -101,6 +101,16 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
             )
             line.append(content, style=theme.secondary if skipped else theme.foreground)
             widgets.append(Static(line, classes="ask-history"))
+        elif kind == "secret":
+            # 机密卡的历史行：只留名字、状态和字符数，永远不含值
+            skipped = "nothing stored" in content or "cancelled" in content
+            line = Text()
+            line.append(
+                "○ " if skipped else "● ",
+                style=f"bold {theme.secondary if skipped else theme.success}",
+            )
+            line.append(content, style=theme.secondary)
+            widgets.append(Static(line, classes="ask-history"))
         return widgets
 
     def _block_context(self) -> BlockContext:

@@ -274,7 +274,14 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
             self.notify(f"Goal failed: {exc}", severity="error", timeout=5)
 
     async def _choose_permission(self) -> None:
+        # 权限模式按工作区存：每个标签的 daemon 各有一份，问自己那条连接，
+        # 别用 TUI 进程里的 CONFIG（那是默认工作区的值）
         current = str(CONFIG.get("permission_mode", "accept"))
+        if self.link is not None:
+            try:
+                current = str(await self._rpc("permission_mode"))
+            except Exception:
+                pass
         mode = await self.push_screen_wait(PermissionScreen(current))
         if mode:
             self._set_permission_mode(mode)

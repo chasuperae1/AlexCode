@@ -32,6 +32,8 @@ from alex.config import (
     save_config,
     scope_root,
     toggle_key,
+    update_workspace_settings,
+    workspace_settings,
 )
 
 
@@ -97,8 +99,22 @@ def _is_link(path: Path) -> bool:
 
 
 def _forget_exclusion(kind: str, scope: str, name: str) -> None:
-    """删掉条目后清掉它的排除记录，免得同名文件重建时仍被隐藏。"""
+    """删掉条目后清掉它的排除记录，免得同名文件重建时仍被隐藏。
+
+    工作区作用域的排除项存在该工作区自己的设置文件里，删掉文件时也要
+    一起清：否则将来同名文件重建，会莫名其妙地处于“被排除”状态。
+    """
     key = f"excluded_{kind}"
+    if scope == "workspace":
+        own = list(workspace_settings().get(key) or [])
+        remaining = [
+            item
+            for item in own
+            if str(item) not in (toggle_key(scope, name), name)
+        ]
+        if remaining != own:
+            update_workspace_settings({key: remaining})
+        return
     keys = set(CONFIG.get(key, []) or [])
     if not keys:
         return

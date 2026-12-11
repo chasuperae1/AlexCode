@@ -18,6 +18,9 @@ from alex.ui.widgets import PromptInput
 from alex.ui.app_chrome_theme import ChromeThemeMixin
 from alex.ui.app_chrome_palette import ChromePaletteMixin
 
+# /submodel 弹窗里“不单独配”的那一档：子代理跟着主模型走
+_INHERIT_LABEL = "Same as main model"
+
 
 class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
     """界面外围：主题、任务与进度、目标卡、模型选择、命令面板。"""
@@ -427,6 +430,108 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             self.notify(f"Switched to {name}{suffix}", timeout=4)
         else:
             self.notify(f"Already using {name}{suffix}", timeout=2)
+
+    async def _open_submodel_picker(self) -> None:
+        """子代理单独的模型；第一行是“跟主模型一样”。"""
+        if self.link is None:
+            return
+        if self._busy:
+            self.notify(
+                "Busy — wait for the current reply to finish",
+                severity="warning",
+                timeout=2,
+            )
+            return
+        try:
+            catalog = await self._rpc("subagent_model_catalog")
+        except Exception as exc:
+            self.notify(
+                f"Sub-agent model list failed: {exc}",
+                title="Sub-agent model list failed",
+                severity="error",
+                timeout=6,
+            )
+            return
+        items = list(catalog.get("items") or [])
+        if not items:
+            self.notify("No model profiles configured", timeout=4)
+            return
+        self._submodel_catalog = {
+            str(item["name"]): item for item in items
+        }
+        rows: list[tuple[str, bool]] = [
+            (_INHERIT_LABEL, bool(catalog.get("inherited")))
+        ]
+        rows += [
+            (name, bool(item.get("current")))
+            for name, item in self._submodel_catalog.items()
+        ]
+        self.push_screen(
+            PickerScreen(
+                "Sub-agent model",
+                rows,
+                "↑/↓ move · Enter select · Esc cancel",
+            ),
+            self._on_submodel_picked,
+        )
+
+    def _on_submodel_picked(self, label: str | None) -> None:
+        if not label:
+            return
+        if label == _INHERIT_LABEL:
+            self.run_worker(self._switch_submodel(None))
+            return
+        item = self._submodel_catalog.get(label, {})
+        levels = [str(level) for level in item.get("levels") or []]
+        if not levels:
+            self.run_worker(self._switch_submodel(label))
+            return
+        current = item.get("level")
+        rows = [(level, level == current) for level in levels]
+        self.push_screen(
+            PickerScreen(
+                "Sub-agent reasoning effort",
+                rows,
+                "↑/↓ move · Enter apply · Esc back",
+            ),
+            lambda level: self._on_submodel_effort_picked(label, level),
+        )
+
+    def _on_submodel_effort_picked(
+        self, name: str, level: str | None
+    ) -> None:
+        if level is None:
+            self.run_worker(self._open_submodel_picker())
+            return
+        self.run_worker(self._switch_submodel(name, level))
+
+    async def _switch_submodel(
+        self, name: str | None, reasoning_level: str | None = None
+    ) -> None:
+        if self.link is None:
+            return
+        try:
+            result = await self._rpc(
+                "switch_subagent_model",
+                name=name,
+                reasoning_level=reasoning_level,
+            )
+        except Exception as exc:
+            self.notify(
+                f"Sub-agent model failed: {exc}",
+                title="Sub-agent model failed",
+                severity="error",
+                timeout=6,
+            )
+            return
+        if result.get("inherited"):
+            self.notify("Sub-agent model: same as main model", timeout=4)
+            return
+        suffix = f" · {result['reasoning']}" if result.get("reasoning") else ""
+        if result.get("changed"):
+            self.notify(f"Sub-agent model: {result['model']}{suffix}", timeout=4)
+        else:
+            self.notify(f"Sub-agent already on {result['model']}{suffix}", timeout=2)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """命令面板打开时才接管方向键、回车和 Tab。"""

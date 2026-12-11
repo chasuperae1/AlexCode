@@ -100,10 +100,78 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   每段带 `<rule scope="..." file="...">` 来源标记。另外 `<workdir>/AGENTS.md`（配置里的 `extra_rules`）
   作为 workspace 作用域的附加规则一起注入。
 - **技能同名覆盖**：只保留最内层（workspace > global > builtin），避免向 Toolkit 注册两个同名工具。
-- 可见性开关用 `scope:name` 复合键存在 `config.json` 的 `excluded_rules` / `excluded_skills`，
-  所以关掉 `global:pdf` 不会连带关掉 `workspace:pdf`；builtin 条目拒绝关闭。
+- 可见性开关用 `scope:name` 复合键。`global:` 项存在 `config.json` 的 `excluded_rules` /
+  `excluded_skills`；`workspace:` 项存在该工作区自己的 `~/.alex/sessions/<工作区键>/settings.json`，
+  关掉 `global:pdf` 不会连带关掉 `workspace:pdf`；builtin 条目拒绝关闭。
 
 记忆不参与作用域合并：只有当前工作区一份，放在 `<workdir>/.alex/Memory`。
+
+按项目区分的设置（跟着工作区走，不进共享 `config.json`，也不进仓库）：
+
+| 键 | 位置 | 语义 |
+| --- | --- | --- |
+| `permission_mode` | `~/.alex/sessions/<工作区键>/settings.json` | 权限姿态；`config.json` 里那份只是没覆盖过的工作区的默认值 |
+| `subagent_level` | 同上 | 子代理派发强度（off / balanced / always） |
+| `snapshot_exclude` | 同上 | 快照排除项，整份覆盖全局那份 |
+| `excluded_rules` / `excluded_skills` | 同上 | `workspace:name` 形式的排除项 |
+| `mcp` | 同上 | MCP 启用面：`{server: {"enabled": bool, "disable_tools": [...]}}` |
+| `dangerous_commands` / `extra_rules` | 同上 | 只做追加，全局基线不减 |
+
+`config/mcp_servers.json` 仍是全局的（有哪些 server、怎么连）；哪个项目用得上、关哪些工具由 `mcp` 决定。
+`/reload` 会重读共享配置，所以 `apply_workspace_settings()` 必须在 `reload_config()` 之后补一次。
+
+### 5.2 本机凭据库
+
+用户在自己机器上填 token / 密码 / 账号，模型只拿句柄，永远看不到值。
+
+| 项 | 说明 |
+|---|---|
+| 存放位置 | `<workdir>/.alex/secrets.json`，**一个项目一份**，换项目互不可见 |
+| 加密 | Windows 用 DPAPI（绑定当前用户），类 Unix 用 Fernet（密钥在 `~/.alex/keys/secrets.key`） |
+| 句柄语法 | `{{secret:NAME}}`，`NAME` 为 `SHORT_UPPER_SNAKE`，如 `{{secret:GITHUB_TOKEN}}` |
+| 条目字段 | `kind`、`target`、`chars`、`created`、`updated`、`cipher`、加密后的 `value`、可选的 `hosts` |
+| 一次性值 | 不进文件，只在进程内存里活 5 分钟（`store: false`），同样脱敏、同样逐次批准、永不复用 |
+
+四条硬约束（缺一条这个设计就不成立）：
+
+1. **单向注入**：值只从用户输入走到执行边界，永不进模型上下文、历史、事件日志和快照。
+2. **输出脱敏**：工具回包、命令输出、文件读取结果回模型前，所有已登记的值替换成 `***`。
+3. **落盘与复用**：值写进项目文件后，读该文件同样脱敏，否则"写进去再读出来"就绕过去了；
+   同一项目里再需要同一个名字时直接复用，不再弹卡。
+4. **出网逐次批准**：句柄出现在会发往外部的调用里时先弹卡显示目标主机，可"按主机记住"
+   （一次性值不吃这一条，它每次都问）。
+
+字段口径由 `alex/core/secrets.py` 统一归一化，工具、会话、卡片都从它取值：
+
+| 字段 | 含义 | 缺省 |
+|---|---|---|
+| `name` | `SHORT_UPPER_SNAKE` 句柄名 | 必填 |
+| `kind` | 自由文本（≤24），如 `token` / `password` / `db-host` / `ssh-passphrase` | `token` |
+| `label` | 卡片上的标签（≤40），不填就按 `kind` 生成 | 空 |
+| `mask` | 是否遮罩。显式值优先；缺省时**除明文种类外一律遮罩**（明文种类只有 username / email / url / host / region / project 等） | 遮罩 |
+| `store` | `false` = 一次性值，只进内存、不落盘、不复用 | `true` |
+| `optional` | `true` = 用户可以留空 | `false` |
+| `placeholder` | 空输入框里的提示（≤60） | 空 |
+
+一张卡最多 6 个字段；超限由 `RequestSecret` 直接报错。
+
+用法：
+
+- 工具：`ListSecrets()` 看已存的名字与字符数（永远不含值）；`RequestSecret(name, purpose, kind)`
+  弹单字段卡；多字段用 `fields=[{name, kind, label, mask, store, optional, placeholder}]`，
+  `title` 决定卡片标题（不填就按"像不像登录"猜 Login / Secret）。
+- 只问缺的：已经存过的字段不会再画出来，卡片上只留一行"Already stored"提示；全部已存则
+  静默复用、不弹卡。
+- **一次性码不走这张卡**：kind 里带 otp / totp / hotp / 2fa / mfa / captcha / 验证码 / 短信 的字段
+  会被 `RequestSecret` 拒绝并要求改调 `RequestTakeover`，由用户自己在网站或应用里输入。
+  确实需要"用完即弃"的值（比如一次性下载口令）用 `store: false`。
+- 句柄可以写进任何工具参数：`Cmd("curl -H 'Authorization: Bearer {{secret:GITHUB_TOKEN}}' ...")`、
+  配置文件内容、请求头。替换只发生在真正执行时。
+- 轮换：同名再 `RequestSecret` 一次会覆盖（`created` 保留，`updated` 刷新）；删除：删掉
+  `secrets.json` 里的条目或整个文件，下次需要时会重新问。卡片上的值一经提交立即清空。
+- 同一个句柄名对应一个值；登录的两段凭据是两个名字（如 `STAGING_USER` / `STAGING_PASS`）。
+- 不要在正文里让用户把凭据发到聊天，也不要自己去读 `secrets.json` 取值。
+
 
 ## 6. 主题
 

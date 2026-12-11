@@ -12,14 +12,21 @@ from typing import Any
 from alex.config import (
     CONFIG,
     LOCKED_SKILLS,
+    apply_workspace_model,
+    apply_workspace_settings,
     memory_root,
-    project_path,
+    model_cfg_from_profile,
+    model_snapshot,
     reload_config,
+    restore_model,
     save_config,
+    save_workspace_model,
     set_workspace_override,
     split_key,
     toggle_key,
+    update_workspace_settings,
     workspace_path,
+    workspace_settings,
 )
 from alex.core import delegation, reasoning
 from alex.core.mcp import last_failures
@@ -33,33 +40,72 @@ from alex.session.common import (
 class WorkspaceMixin:
     """工作区与模型：重载配置、切换工作区/模型/权限、读取 diff。"""
 
+    async def _assemble_agent(self):
+        """按当前内存配置装配运行时：主模型 + 子代理模型 + backend + agent。
+
+        ``switch_model`` / ``switch_subagent_model`` / ``reload`` /
+        ``change_workspace`` 共用这一条路径，任何一处失败都还没接上，
+        调用方拿到异常后回滚内存即可。
+        """
+        from alex.core.agent import build_agent
+        from alex.core.tools import TrackedLocalBackend
+
+        model, sub_model = self._build_models()
+        backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
+        agent, toolkit, _ = await build_agent(
+            model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
+            takeover=self._request_takeover,
+            secret=self._request_secret, secret_use=self._approve_secret_use,
+            on_compacting=self._notify_compacting,
+            on_compacted=self._on_compacted,
+            on_subagent_event=self._on_subagent_event,
+            on_continue=self._on_continue_requested,
+            subagent_model=sub_model,
+        )
+        return model, backend, agent, toolkit
+
+    def _model_snapshot_guard(self):
+        """拍一张主/子代理模型 + 思考档位的快照，并给一个回滚函数。
+
+        切换模型的两个入口共用：装配失败/落盘失败时把内存（连同磁盘基线）
+        整体退回，不会出现“配置指向新模型、跑的还是旧 agent”。
+        """
+        snapshot = model_snapshot()
+        had_choices = "reasoning_choices" in CONFIG
+        before_choices = json.loads(json.dumps(CONFIG.get("reasoning_choices", {})))
+
+        def rollback() -> None:
+            restore_model(snapshot)
+            if had_choices:
+                CONFIG["reasoning_choices"] = before_choices
+            else:
+                CONFIG.pop("reasoning_choices", None)
+
+        return rollback
+
     async def reload(self) -> dict[str, Any]:
         if self._busy:
             raise SessionError("busy", "a reply is still running")
-        from alex.core.agent import build_agent, build_mcps, build_model
-        from alex.core.tools import TrackedLocalBackend
+        from alex.core.agent import build_mcps
 
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         refreshed = False
         try:
             reload_config()
+            # 重新读盘会丢掉本工作区自己的模型选择，读回来再套一次
+            apply_workspace_model()
+            # 同理，权限姿态/子代理强度/快照排除项也是工作区自己的
+            apply_workspace_settings()
             for client in self.mcps:
                 if client.is_stateful and client.is_connected:
                     await client.close()
-            model = build_model(on_retry=self._on_model_retry)
-            self._model = model
-            backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
-            self._backend = backend
             self.mcps = await build_mcps()
-            self.agent, self.toolkit, _ = await build_agent(
-                model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-                takeover=self._request_takeover,
-                on_compacting=self._notify_compacting,
-                on_compacted=self._on_compacted,
-                on_subagent_event=self._on_subagent_event,
-                on_continue=self._on_continue_requested,
-            )
+            model, backend, agent, toolkit = await self._assemble_agent()
+            self._model = model
+            self._backend = backend
+            self.agent = agent
+            self.toolkit = toolkit
             await self._update_meta()
             refreshed = True
             return {
@@ -81,8 +127,7 @@ class WorkspaceMixin:
             )
         if self._busy:
             raise SessionError("busy", "a reply is still running")
-        from alex.core.agent import build_agent, build_model, save_state
-        from alex.core.tools import TrackedLocalBackend
+        from alex.core.agent import save_state
 
         target = Path(raw).expanduser()
         if not target.is_absolute():
@@ -100,23 +145,21 @@ class WorkspaceMixin:
         # 进程被钉在某个工作区时，切换要同步覆盖值，否则 workspace_path()
         # 仍然返回旧目录，快照与会话目录会算错。
         set_workspace_override(target)
+        # 模型选择跟着工作区走：切过去就用那个工作区自己的模型，没选过才回默认
+        before_model = model_snapshot()
+        apply_workspace_model()
+        # 设置同理：权限姿态/子代理强度/排除项换一套，别把上一个项目的带过来
+        apply_workspace_settings(target)
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         refreshed = False
         try:
             save_state(self.agent.state)
-            model = build_model(on_retry=self._on_model_retry)
+            model, backend, agent, toolkit = await self._assemble_agent()
             self._model = model
-            backend = TrackedLocalBackend(workdir=str(target))
             self._backend = backend
-            self.agent, self.toolkit, _ = await build_agent(
-                model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-                takeover=self._request_takeover,
-                on_compacting=self._notify_compacting,
-                on_compacted=self._on_compacted,
-                on_subagent_event=self._on_subagent_event,
-                on_continue=self._on_continue_requested,
-            )
+            self.agent = agent
+            self.toolkit = toolkit
             store = SnapshotStore(target)
             self._snapshots = store
             self._last_tree = None
@@ -148,6 +191,9 @@ class WorkspaceMixin:
             # 覆盖值也要跟着退回：它决定 workspace_path()/session_dir() 算哪个
             # 目录，只回滚配置会让内存与磁盘指向两个不同工作区
             set_workspace_override(old)
+            restore_model(before_model)
+            # 设置也按旧工作区重算一遍，别让半个新工作区的权限姿态留在内存里
+            apply_workspace_settings(old)
             save_config()
             raise SessionError("internal", f"Workspace switch failed: {exc}") from exc
         finally:
@@ -167,21 +213,31 @@ class WorkspaceMixin:
         except Exception as exc:
             raise SessionError("internal", f"Clear memory failed: {exc}") from exc
 
-    async def set_permission_mode(self, mode: str) -> None:
+    def permission_mode(self) -> str:
+        """本工作区生效的权限模式（``/permission`` 弹窗预选用）。"""
+        return str(CONFIG.get("permission_mode", "accept"))
+
+    async def set_permission_mode(self, mode: str) -> str:
+        """权限模式跟着工作区走：改的是这个项目的设置，不动共享默认值。
+
+        以前写共享 config.json，A 标签切 bypass 会让所有项目一起敞开；
+        现在只落 ``sessions/<键>/settings.json``。
+        """
         from alex.core.permissions import resolve_permission_mode
 
-        CONFIG["permission_mode"] = mode
-        save_config()
+        update_workspace_settings({"permission_mode": mode})
+        apply_workspace_settings()
         if self.agent is not None:
             self.agent.state.permission_context.mode = resolve_permission_mode(mode)
         await self._update_meta()
+        return mode
 
     def subagent_catalog(self) -> list[dict[str, Any]]:
         """给 /subagent 弹窗使用的三档派发策略。"""
         return delegation.catalog()
 
     async def set_subagent_level(self, level: str) -> dict[str, Any]:
-        """切档只写配置：策略句在本轮用户消息末尾，不需要重建 agent。"""
+        """切档只写本工作区的设置：策略句在本轮用户消息末尾，不用重建 agent。"""
         item = delegation.resolve_level(level)
         if item is None:
             available = ", ".join(row["id"] for row in delegation.LEVELS)
@@ -189,8 +245,8 @@ class WorkspaceMixin:
                 "not_ready",
                 f"Unknown sub-agent level {level}; choose one of: {available}",
             )
-        CONFIG[delegation.CONFIG_KEY] = item["id"]
-        save_config()
+        update_workspace_settings({delegation.CONFIG_KEY: item["id"]})
+        apply_workspace_settings()
         await self._update_meta()
         return {"id": item["id"], "label": item["label"]}
 
@@ -215,6 +271,144 @@ class WorkspaceMixin:
                 }
             )
         return items
+
+    async def subagent_model_catalog(self) -> dict[str, Any]:
+        """给 ``/submodel`` 弹窗：可选模型，外加“空调 = 继承主模型”那档。
+
+        子代理模型是独立的一格，当前值从 ``CONFIG["subagent_model"]`` 读；
+        它空着就表示跟着主模型走。
+        """
+        current = CONFIG.get("subagent_model")
+        current_cfg = current if isinstance(current, dict) and current else None
+        current_name = str((current_cfg or {}).get("name") or "")
+        saved = CONFIG.get("reasoning_choices", {}) or {}
+        items: list[dict[str, Any]] = []
+        for profile in CONFIG.get("model_profiles", []):
+            name = str(profile.get("name", ""))
+            if not name:
+                continue
+            is_current = bool(current_name) and name == current_name
+            cfg = current_cfg if is_current else profile
+            items.append(
+                {
+                    "name": name,
+                    "current": is_current,
+                    "levels": list(reasoning.levels_of(cfg)),
+                    "level": reasoning.resolve_level(cfg, saved.get(name)),
+                }
+            )
+        return {
+            "inherited": current_cfg is None,
+            "main": str(CONFIG["model"].get("name") or ""),
+            "items": items,
+        }
+
+    async def switch_subagent_model(
+        self, name: str | None = None, reasoning_level: str | None = None
+    ) -> dict[str, Any]:
+        """单独给子代理选模型；``name`` 为空 / ``inherit`` 表示回到继承主模型。
+
+        跟 ``switch_model`` 一样：先写内存并装配运行时，成功才落盘；失败整体
+        退回，不会出现“配置指向新模型、跑的还是旧子代理”。
+        """
+        inherit = not name or str(name).strip().lower() in {
+            "inherit",
+            "main",
+            "none",
+            "",
+        }
+        profiles = {p["name"]: p for p in CONFIG.get("model_profiles", [])}
+        target_name = "" if inherit else str(name).strip()
+        if not inherit and target_name not in profiles:
+            raise SessionError(
+                "not_ready",
+                f"Unknown model {target_name}; available: "
+                f"{', '.join(profiles) or 'none'}",
+            )
+        saved = CONFIG.get("reasoning_choices", {}) or {}
+        level: str | None = None
+        if not inherit:
+            profile = json.loads(json.dumps(profiles[target_name]))
+            profile.setdefault("vision", False)
+            levels = reasoning.levels_of(profile)
+            if reasoning_level is not None and reasoning_level not in levels:
+                raise SessionError(
+                    "not_ready",
+                    f"Unknown reasoning level {reasoning_level} for "
+                    f"{target_name}; available: {', '.join(levels) or 'none'}",
+                )
+            level = reasoning.resolve_level(
+                profile, reasoning_level or saved.get(target_name)
+            )
+        current = CONFIG.get("subagent_model")
+        current_cfg = current if isinstance(current, dict) and current else None
+        if inherit and current_cfg is None:
+            return {
+                "model": None,
+                "changed": False,
+                "reasoning": None,
+                "inherited": True,
+            }
+        if not inherit and current_cfg is not None:
+            current_level = reasoning.current_level(current_cfg)
+            if current_cfg.get("name") == target_name and reasoning_level in {
+                None,
+                current_level,
+            }:
+                return {
+                    "model": target_name,
+                    "changed": False,
+                    "reasoning": current_level,
+                    "inherited": False,
+                }
+        if self._busy:
+            raise SessionError("busy", "a reply is still running")
+
+        rollback = self._model_snapshot_guard()
+        if inherit:
+            CONFIG.pop("subagent_model", None)
+        else:
+            merged = model_cfg_from_profile(
+                target_name, level, CONFIG.get("model")
+            )
+            if merged is None:  # 校验时刚看过 profile，走到这里只可能是并发改动
+                raise SessionError("internal", f"Model {target_name} disappeared")
+            CONFIG["subagent_model"] = merged
+            if level is not None:
+                CONFIG.setdefault("reasoning_choices", {})[target_name] = level
+        await self._stop_meta_refresh()
+        refreshed = False
+        try:
+            model, backend, agent, toolkit = await self._assemble_agent()
+        except BaseException:
+            rollback()
+            raise
+        try:
+            # 只写这个工作区自己的文件；``subagent: None`` 表示清掉那一格
+            save_workspace_model(
+                {"subagent": None if inherit else {"name": target_name, "reasoning": level}}
+            )
+        except BaseException:
+            rollback()
+            raise
+        self._model = model
+        self._backend = backend
+        self.agent = agent
+        self.toolkit = toolkit
+        self._stats_epoch += 1
+        try:
+            await self._update_meta()
+            refreshed = True
+            return {
+                "model": None if inherit else target_name,
+                "changed": True,
+                "reasoning": level,
+                "inherited": inherit,
+            }
+        finally:
+            self._resume_meta_refresh()
+            if not refreshed:
+                self._refresh_meta_soon()
 
     async def switch_model(
         self, name: str, reasoning_level: str | None = None
@@ -245,22 +439,11 @@ class WorkspaceMixin:
                 return {"model": name, "changed": False, "reasoning": current}
         if self._busy:
             raise SessionError("busy", "a reply is still running")
-        from alex.core.agent import build_agent, build_model
-        from alex.core.tools import TrackedLocalBackend
 
         # 先把候选配置写进内存并组装运行时组件，成功后再统一提交（落盘）。
         # 组装失败就回滚内存：不能出现"配置文件已指向新模型、会话还是旧
         # agent"的半切换状态，用户下次启动也不该被这次失败带走
-        before_model = json.loads(json.dumps(CONFIG["model"]))
-        had_choices = "reasoning_choices" in CONFIG
-        before_choices = json.loads(json.dumps(CONFIG.get("reasoning_choices", {})))
-
-        def rollback() -> None:
-            CONFIG["model"] = before_model
-            if had_choices:
-                CONFIG["reasoning_choices"] = before_choices
-            else:
-                CONFIG.pop("reasoning_choices", None)
+        rollback = self._model_snapshot_guard()
 
         CONFIG["model"].pop("reasoning", None)
         CONFIG["model"].update(profile)
@@ -273,26 +456,21 @@ class WorkspaceMixin:
         await self._stop_meta_refresh()
         refreshed = False
         try:
-            model = build_model(on_retry=self._on_model_retry)
-            backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
-            agent, toolkit, _ = await build_agent(
-                model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-                takeover=self._request_takeover,
-                on_compacting=self._notify_compacting,
-                on_compacted=self._on_compacted,
-                on_subagent_event=self._on_subagent_event,
-                on_continue=self._on_continue_requested,
-            )
+            model, backend, agent, toolkit = await self._assemble_agent()
         except BaseException:
             rollback()
             raise
         # 组件都装配好了先落盘，再一次性接上：任何一步失败，运行中的
         # agent 和配置文件都停在旧模型上，不会出现两边指向不同版本
         try:
+            # 模型只写这个工作区自己的文件：共享 config.json 里的 model 是
+            # 默认值，别的工作区不该因为这里换模型而一起被带走
             save_config()
+            save_workspace_model({"name": name, "reasoning": level})
         except BaseException:
             rollback()
             raise
+        self._model = model
         self._backend = backend
         self.agent = agent
         self.toolkit = toolkit
@@ -307,50 +485,80 @@ class WorkspaceMixin:
                 self._refresh_meta_soon()
 
     def set_visibility(self, kind: str, item: str, visible: bool) -> None:
-        """切换条目可见性。``item`` 可以是 ``scope:name`` 复合键，也兼容裸名字。"""
+        """切换条目可见性。``item`` 可以是 ``scope:name`` 复合键，也兼容裸名字。
+
+        全局作用域写共享配置（所有工作区一起生效）；工作区作用域的规则、
+        技能、MCP 启用面写各自工作区的 ``settings.json``——同一个名字在别的
+        项目里该不该关，只有那个项目自己知道。
+        """
         scope, name = split_key(item)
         key = toggle_key(scope, name)
         if kind == "skill":
             # 内置只读技能始终启用，拒绝任何关闭请求
             if scope == "builtin" or (not scope and name in LOCKED_SKILLS):
                 return
-            excluded = set(CONFIG.get("excluded_skills", []))
-            if visible:
-                excluded.discard(key)
-            else:
-                excluded.add(key)
-            CONFIG["excluded_skills"] = sorted(excluded)
-            save_config()
+            self._toggle_excluded("excluded_skills", scope, key, visible)
         elif kind == "rule":
             if scope == "builtin":
                 return
-            excluded = set(CONFIG.get("excluded_rules", []))
-            if visible:
-                excluded.discard(key)
-            else:
-                excluded.add(key)
-            CONFIG["excluded_rules"] = sorted(excluded)
-            save_config()
+            self._toggle_excluded("excluded_rules", scope, key, visible)
         else:
-            path = project_path("mcp_config")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if kind == "server":
-                server_cfg = data.get("mcpServers", {}).get(item, {})
-                tools = self._mcp_tools_by_server.get(item, [])
-                server_cfg["disable_tools"] = [] if visible else sorted(tools)
+            self._toggle_mcp(kind, item, visible)
+
+    def _toggle_excluded(
+        self, field: str, scope: str, key: str, visible: bool
+    ) -> None:
+        """全局排除项进共享配置；工作区排除项进本工作区的设置文件。"""
+        if scope == "workspace":
+            current = set(workspace_settings().get(field) or [])
+            if visible:
+                current.discard(key)
             else:
-                server, tool = item.split("/", 1)
-                server_cfg = data.get("mcpServers", {}).get(server, {})
-                disabled = set(server_cfg.get("disable_tools", []))
-                if visible:
-                    disabled.discard(tool)
-                else:
-                    disabled.add(tool)
-                server_cfg["disable_tools"] = sorted(disabled)
-            path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+                current.add(key)
+            update_workspace_settings({field: sorted(current)})
+            return
+        excluded = set(CONFIG.get(field, []))
+        if visible:
+            excluded.discard(key)
+        else:
+            excluded.add(key)
+        CONFIG[field] = sorted(excluded)
+        save_config()
+
+    def _toggle_mcp(self, kind: str, item: str, visible: bool) -> None:
+        """MCP 启用面：``mcp_servers.json`` 是全局定义，开关只写本工作区。
+
+        ``enabled: false`` 表示整个 server 在这个项目里不连；工具级开关做
+        并集（不清掉全局已经关掉的那些）。
+        """
+        server, _, tool = item.partition("/")
+        if kind == "server":
+            server, tool = item, ""
+        raw = workspace_settings().get("mcp")
+        servers = {
+            str(name): dict(cfg)
+            for name, cfg in (raw or {}).items()
+            if isinstance(cfg, dict)
+        }
+        entry = dict(servers.get(server) or {})
+        if tool:
+            disabled = set(entry.get("disable_tools") or [])
+            if visible:
+                disabled.discard(tool)
+            else:
+                disabled.add(tool)
+            entry["disable_tools"] = sorted(disabled)
+        elif visible:
+            # 打开一个 server：撤掉“整个关掉”和“工具全关”这两层
+            entry.pop("enabled", None)
+            entry.pop("disable_tools", None)
+        else:
+            entry["enabled"] = False
+        if entry:
+            servers[server] = entry
+        else:
+            servers.pop(server, None)
+        update_workspace_settings({"mcp": servers})
 
     async def get_diff(self, exchange_id: int) -> dict[str, Any]:
         if self._snapshots is None:

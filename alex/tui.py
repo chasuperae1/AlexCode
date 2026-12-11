@@ -20,6 +20,7 @@ from termui.widgets import SPINNER_FRAMES
 from alex.config import (
     CONFIG,
     ROOT,
+    apply_workspace_settings,
     data_path,
     migrate_legacy_data,
     run_dir,
@@ -207,6 +208,9 @@ class AlexApp(
         self._snapshot_warned = False
         self._meta_base = ""
         self._workspace = str(workspace_path())  # 跟随 daemon 推送实时更新
+        # /sources 面板读的是当前工作区的排除项：先把本工作区的设置套上，
+        # 否则会把“别的项目关掉的技能”显示成启用
+        apply_workspace_settings()
         self._sources: SourceState = load_sources()
         # 会话级渲染上下文：Markdown 的宽度 / 主题 / epoch 与渲染缓存的唯一来源
         self.render_context = RenderContext(self)
@@ -238,6 +242,12 @@ class AlexApp(
         self._ask_widget = None
         self._ask_request_id = ""
         self._ask_payload: dict | None = None
+        # 机密卡：值只在卡片的输入框里，提交后立刻清空；这里只留请求号
+        self._secret_widget = None
+        self._secret_request_id = ""
+        self._secret_payload: dict | None = None
+        self._secret_use_widget = None
+        self._secret_use_request_id = ""
         self._live_tool_data: dict[str, dict] = {}
         self._compacting_line = None
         self._palette_visible = False
@@ -292,6 +302,7 @@ class AlexApp(
         # 设置页数据预取缓存
         self._settings_cache: dict | None = None
         self._model_catalog: dict[str, dict] = {}
+        self._submodel_catalog: dict[str, dict] = {}
         self._subagent_catalog: dict[str, dict] = {}
         self._settings_spinner_frame = 0
         self._settings_spinner_timer = None

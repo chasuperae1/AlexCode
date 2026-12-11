@@ -10,7 +10,7 @@ from textual.widgets import Markdown, Static
 from termui.widgets import SPINNER_FRAMES
 
 from alex.ui.markdown import MarkdownStatic
-from alex.ui.widgets import ChangesSummary, UserMessage
+from alex.ui.widgets import UserMessage
 from alex.ui.activity import SubagentNotice, SubagentRow
 from alex.ui.chat_blocks import block_css
 
@@ -182,16 +182,6 @@ class ChatLog(VerticalScroll):
     ChatLog .user-bubble:hover {
         background: $primary 32%;
         border: round $primary 32%;
-    }
-    ChatLog .changes-summary {
-        background: $background;
-        color: $text-muted;
-        padding: 0 2;
-        margin: 0 0 1 0;
-    }
-    ChatLog .changes-summary:hover {
-        color: $primary;
-        text-style: underline;
     }
     ChatLog .compaction-title {
         padding: 0 1;
@@ -462,11 +452,6 @@ class ChatLog(VerticalScroll):
             handler = getattr(self.app, "open_subagent", None)
             if handler is not None:
                 handler(event.widget.subagent_id)
-        elif isinstance(event.widget, ChangesSummary):
-            event.stop()
-            handler = getattr(self.app, "open_change_diff", None)
-            if handler is not None:
-                handler(event.widget)
 
     def add_static(self, renderable, classes: str = "") -> Static:
         widget = Static(renderable, classes=classes)

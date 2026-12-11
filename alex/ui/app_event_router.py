@@ -47,6 +47,11 @@ class EventRouterMixin:
         "confirm_end": "_on_confirm_end",
         "ask_request": "_on_ask_request",
         "ask_end": "_on_ask_end",
+        # 本机凭据：值只走卡片 -> 会话 RPC，不经这里的事件
+        "secret_request": "_on_secret_request",
+        "secret_end": "_on_secret_end",
+        "secret_use_request": "_on_secret_use_request",
+        "secret_use_end": "_on_secret_use_end",
         # 人工接管
         "takeover_request": "_on_takeover_request",
         "takeover_card": "_on_takeover_card",
@@ -194,7 +199,6 @@ class EventRouterMixin:
         # 流式回答都挂到旧窗口下面，用户根本看不见。
         self._ensure_latest_window()
         self._turn_text_streamed = False
-        self._turn_diff_cards = 0
         self._concise_card = None
         self._verifier_mode = False
         self._goal_phase = ""
@@ -324,6 +328,20 @@ class EventRouterMixin:
 
     def _on_ask_end(self, data: dict) -> None:
         self._resolve_ask(data)
+
+    # ---------------------------------------------------------------- 本机凭据
+    def _on_secret_request(self, data: dict) -> None:
+        # 同步落卡：卡必须在事件顺序里就位，用户马上就能填
+        self._show_secret(data)
+
+    def _on_secret_end(self, data: dict) -> None:
+        self._resolve_secret(data)
+
+    def _on_secret_use_request(self, data: dict) -> None:
+        self._show_secret_use(data)
+
+    def _on_secret_use_end(self, data: dict) -> None:
+        self._resolve_secret_use(data)
 
     # ---------------------------------------------------------------- 人工接管
     def _on_takeover_request(self, data: dict) -> None:

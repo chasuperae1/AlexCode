@@ -442,6 +442,7 @@ IMPORTANT: Prefer dedicated tools over shell for file work:
 
 AskCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 TakeoverCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+SecretCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 class AskUser(ToolBase):
@@ -615,6 +616,299 @@ skip, continue with the most reasonable default and state the assumption.
 
 
 _LABEL_OK = re.compile(r"^[A-Za-z0-9 ._:/+()·-]+$")
+
+
+class RequestSecret(ToolBase):
+    """Ask the user to type a credential locally; the model only gets a handle."""
+
+    name: str = "RequestSecret"
+    description: str = """Ask the user to enter a credential in a local card.
+
+Use it when a step needs a token, password, account, key or any other value that
+is not in <workdir>/.alex/secrets.json yet. The user types it on their own
+machine; you receive only a handle such as {{secret:GITHUB_TOKEN}} and never the
+value. Stored values are reused for this project without asking again.
+
+After it returns, reference the credential in any tool argument with the handle
+(for example `curl -H "Authorization: Bearer {{secret:GITHUB_TOKEN}}" ...`). The
+exchange happens at execution time; sending it off the machine asks the user
+once more. Never print a secret value: you never see it, and tool output is
+masked anyway.
+
+One-time codes (OTP, 2FA, SMS, verification codes, CAPTCHA) must NOT be
+requested here. Call RequestTakeover instead, let the user type the code on the
+site themselves, then verify the result and continue.
+
+name: SHORT_UPPER_SNAKE identifier, e.g. GITHUB_TOKEN. With `fields` it is only
+      the card label.
+title: optional card title, e.g. "Login", "SSH key", "Database". Defaults to
+       "Login" for a multi-field card, "Secret" otherwise.
+purpose: one short English sentence on the card explaining why it is needed.
+kind: free-text field type, e.g. token, password, username, private-key, api-key.
+      Anything you invent is masked by default; only clearly non-secret kinds
+      (username, email, url, host, region, project, ...) stay readable.
+target: optional file the secret will be written into, e.g. config/config.json.
+fields: fields of a multi-field card (max 6). Each field:
+        name        SHORT_UPPER_SNAKE handle name (required)
+        kind        free text; also the default label
+        label       optional label shown on the card
+        mask        true | false — override the default masking
+        store       false = one-time value: kept in memory for ~5 minutes,
+                    never written to disk, never reused
+        optional    true = the user may leave it empty
+        placeholder optional hint shown inside the empty input
+Fields already stored for this project are not asked again; the card only shows
+what is missing.
+"""
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "SHORT_UPPER_SNAKE handle name, or a card label.",
+            },
+            "title": {
+                "type": "string",
+                "description": "Optional card title, e.g. Login / SSH key / Database.",
+                "default": "",
+            },
+            "fields": {
+                "type": "array",
+                "description": "Fields of a multi-field card (max 6).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "SHORT_UPPER_SNAKE field name.",
+                        },
+                        "kind": {
+                            "type": "string",
+                            "description": "Free text, e.g. token, password, api-key.",
+                            "default": "token",
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Optional label shown on the card.",
+                            "default": "",
+                        },
+                        "mask": {
+                            "type": "boolean",
+                            "description": "Override masking; default masks anything secret-looking.",
+                        },
+                        "store": {
+                            "type": "boolean",
+                            "description": "false = one-time value, memory only, never saved.",
+                            "default": True,
+                        },
+                        "optional": {
+                            "type": "boolean",
+                            "description": "true = the user may leave it empty.",
+                            "default": False,
+                        },
+                        "placeholder": {
+                            "type": "string",
+                            "description": "Optional hint inside the empty input.",
+                            "default": "",
+                        },
+                    },
+                    "required": ["name"],
+                },
+            },
+            "purpose": {
+                "type": "string",
+                "description": "One short English sentence for the card.",
+                "default": "",
+            },
+            "kind": {
+                "type": "string",
+                "description": "Free text, e.g. token, password, username, api-key.",
+                "default": "token",
+            },
+            "target": {
+                "type": "string",
+                "description": "Optional file the value will be written into.",
+                "default": "",
+            },
+        },
+        "required": ["name"],
+    }
+    is_concurrency_safe: bool = False
+    is_read_only: bool = True
+    is_external_tool: bool = False
+    is_state_injected: bool = False
+
+    def __init__(self, secret: SecretCallback | None = None) -> None:
+        super().__init__()
+        self._secret = secret
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context,
+    ) -> PermissionDecision:
+        # 用户自己填写，值不经过模型；不需要再走一次权限确认
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="Local credential input; no permission required.",
+            decision_reason="Waiting for the user to type a credential",
+        )
+
+    async def call(
+        self,
+        name: str,
+        fields: list[Any] | None = None,
+        purpose: str = "",
+        kind: str = "token",
+        target: str = "",
+        title: str = "",
+    ) -> ToolChunk:
+        from alex.core.secrets import (
+            MAX_FIELDS,
+            is_one_time_kind,
+            normalize_fields,
+            normalize_name,
+        )
+
+        key = normalize_name(name)
+        clean_fields = normalize_fields(fields, fallback_name=key, fallback_kind=kind)
+        if not key and not clean_fields:
+            return error_chunk("`name` must be SHORT_UPPER_SNAKE, e.g. GITHUB_TOKEN.")
+        if len(clean_fields) > MAX_FIELDS:
+            return error_chunk(
+                f"A credential card holds at most {MAX_FIELDS} fields; ask for "
+                "fewer at a time."
+            )
+        one_time = [item["name"] for item in clean_fields if is_one_time_kind(item["kind"])]
+        if one_time:
+            # 一次性码不该进这张卡：它存不住、也不该由我们代填
+            return error_chunk(
+                f"One-time codes are not collected here ({', '.join(one_time)}). "
+                "Call RequestTakeover instead: hand the window to the user, let "
+                "them type the code on the site themselves, then verify the result "
+                "and continue. Do not ask them to paste the code into chat."
+            )
+        if self._secret is None:
+            return error_chunk(
+                "No interactive credential card is available. Do not ask the "
+                "user to paste the value into chat; explain what is missing and stop."
+            )
+        payload = {
+            "name": key or (clean_fields[0]["name"] if clean_fields else ""),
+            "title": str(title or "").strip()[:40],
+            "purpose": str(purpose or "").strip()[:200],
+            "kind": str(kind or "token").strip().lower()[:24],
+            "target": str(target or "").strip()[:200],
+            "fields": clean_fields,
+        }
+        result = await self._secret(payload)
+        status = str(result.get("status") or "cancelled")
+        names = [str(item) for item in result.get("names") or []]
+        saved = [str(item) for item in result.get("saved") or []]
+        oneshot = [str(item) for item in result.get("oneshot") or []]
+        if status == "saved":
+            where = str(result.get("path") or ".alex/secrets.json")
+            if result.get("reused"):
+                handles = " ".join("{{secret:" + item + "}}" for item in names)
+                text = (
+                    f"Already stored for this project; no prompt was shown. "
+                    f"Reference them as {handles}."
+                )
+            else:
+                parts: list[str] = []
+                if saved:
+                    parts.append(
+                        f"Saved locally in {where} (this project): "
+                        + " ".join("{{secret:" + item + "}}" for item in saved)
+                        + "."
+                    )
+                if oneshot:
+                    parts.append(
+                        "One-time, kept in memory for about 5 minutes and never "
+                        "written to disk: "
+                        + " ".join("{{secret:" + item + "}}" for item in oneshot)
+                        + "."
+                    )
+                parts.append(
+                    "You never see the values; sending them off the machine asks "
+                    "the user once more."
+                )
+                text = " ".join(parts)
+        elif status == "timeout":
+            text = (
+                "The user did not fill the credential card in time. Do not "
+                "continue the blocked step; say what is still missing and stop."
+            )
+        elif status == "busy":
+            text = (
+                "Another credential card is already open. Wait for it to finish, "
+                "then ask again."
+            )
+        else:
+            text = (
+                "User cancelled the credential card; nothing was stored. Stop the "
+                "blocked step and do not keep asking."
+            )
+        return ToolChunk(content=[TextBlock(text=text)], state=ToolResultState.SUCCESS)
+
+
+class ListSecrets(ToolBase):
+    """Names and sizes of the credentials stored for this project (never values)."""
+
+    name: str = "ListSecrets"
+    description: str = """List credentials already stored for this project.
+
+Returns names, kinds and character counts only — never values. Use it before
+RequestSecret to avoid asking again for something that is already stored.
+"""
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }
+    is_concurrency_safe: bool = True
+    is_read_only: bool = True
+    is_external_tool: bool = False
+    is_state_injected: bool = False
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context,
+    ) -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="Secret metadata only; no values.",
+            decision_reason="Reading secret metadata",
+        )
+
+    async def call(self) -> ToolChunk:
+        from alex.core.secrets import live_store
+
+        entries = live_store().entries()
+        if not entries:
+            return ToolChunk(
+                content=[
+                    TextBlock(
+                        text="No credentials stored for this project yet. Use "
+                        "RequestSecret when one is needed."
+                    )
+                ],
+                state=ToolResultState.SUCCESS,
+            )
+        lines = []
+        for name, entry in sorted(entries.items()):
+            kind = str(entry.get("kind") or "token")
+            chars = entry.get("chars") or 0
+            target = str(entry.get("target") or "")
+            suffix = f" → {target}" if target else ""
+            lines.append(f"- {name} ({kind}, {chars} chars){suffix}")
+        text = (
+            "Credentials stored for this project (values are not shown):\n"
+            + "\n".join(lines)
+            + "\nReference them as {{secret:NAME}}."
+        )
+        return ToolChunk(content=[TextBlock(text=text)], state=ToolResultState.SUCCESS)
 
 
 class RequestTakeover(ToolBase):

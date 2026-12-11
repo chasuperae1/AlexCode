@@ -483,7 +483,13 @@ class TabsMixin:
         if self._screen_stack_depth() > 1:
             # 设置页 / 目录选择器 / 审批弹窗盖在上面：先让用户处理完再切
             return
-        if self._permission_pending or self._ask_payload or self._goal_confirming:
+        if (
+            self._permission_pending
+            or self._ask_payload
+            or self._goal_confirming
+            or self._secret_payload
+            or self._secret_use_request_id
+        ):
             self.notify(
                 "Answer the pending prompt first",
                 severity="warning",
@@ -565,7 +571,6 @@ class TabsMixin:
         self._live_tool_data.clear()
         self._live_runs.clear()
         self._turn_text_streamed = False
-        self._turn_diff_cards = 0
         self._permission_card = None
         self._settings_cache = None
         # 屏上的接管卡只属于上一张标签：先收掉，别让 A 的卡跟到 B

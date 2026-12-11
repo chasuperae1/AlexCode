@@ -75,7 +75,10 @@ from alex.core.tools import (
     CompactTaskGet,
     CompactTaskList,
     CompactTaskUpdate,
+    ListSecrets,
+    RequestSecret,
     RequestTakeover,
+    SecretCallback,
     TakeoverCallback,
     WebSearch,
 )
@@ -256,12 +259,15 @@ async def build_agent(
     gate: PermissionGate | None = None,
     ask: AskCallback | None = None,
     takeover: TakeoverCallback | None = None,
+    secret: SecretCallback | None = None,
+    secret_use: UseApproval | None = None,
     on_compacting: Callable[[bool], Awaitable[None]] | None = None,
     on_compacted: (
         Callable[[str, int | None, int | None], Awaitable[None]] | None
     ) = None,
     on_subagent_event: Callable[[str, dict], None] | None = None,
     on_continue: Callable[[int, int, list[str]], None] | None = None,
+    subagent_model=None,
 ) -> tuple[Agent, Toolkit, bool]:
     state, restored = load_state()
     state.permission_context.mode = resolve_permission_mode(
@@ -269,10 +275,11 @@ async def build_agent(
     )
     gate = gate or PermissionGate()
     toolkit = build_toolkit(backend, mcps)
-    # 并行子代理：同一轮多次调用由框架并发执行，角色由 prompt 定义
+    # 并行子代理：同一轮多次调用由框架并发执行，角色由 prompt 定义。
+    # ``subagent_model`` 为 None 时子代理直接用主模型（没单独配就是继承）。
     await toolkit.add_tool(
         Subagent(
-            model=model,
+            model=subagent_model or model,
             backend=backend,
             gate=gate,
             toolkit=toolkit,
@@ -283,6 +290,12 @@ async def build_agent(
     await toolkit.add_tool(AskUser(ask=ask))
     # 人工接管：登录 / SSO / 验证码 / 必须真人点击的步骤，交给用户操作
     await toolkit.add_tool(RequestTakeover(takeover=takeover))
+    # 本机凭据：用户自己填，模型只拿 {{secret:NAME}} 句柄
+    from alex.core.secrets import UseApproval, set_use_approval
+
+    set_use_approval(secret_use)
+    await toolkit.add_tool(RequestSecret(secret=secret))
+    await toolkit.add_tool(ListSecrets())
     workspace = workspace_path(create=True)
     memory = memory_root()
 
@@ -299,6 +312,17 @@ async def build_agent(
         "当登录、SSO、密码、MFA、验证码或页面必须由真人点击时，调用 "
         "RequestTakeover 暂停并把窗口交给用户；不要要求用户把密码或验证码"
         "发到聊天里。用户完成接管后先校验页面，再继续原来的步骤。\n"
+        "需要 token、API key、密码或账号，而且它还没存在本项目 .alex/secrets.json "
+        "里时，调用 RequestSecret 让用户在本机填写；你只会拿到 {{secret:NAME}} 句柄，"
+        "永远看不到值。用法先用 ListSecrets 查一下，已经存过的直接用句柄，不要重复问。"
+        "卡片长什么样由你决定：几个字段、叫什么、遮不遮罩（mask）、要不要落盘（store）、"
+        "能不能留空（optional）、placeholder 和 title 都可以自己给，kind 是自由文本。"
+        "句柄可以写进任何工具参数（包括命令、配置文件和请求头）；需要发到外部主机时"
+        "会再问用户一次。绝不能要求用户把凭据贴进聊天，也不要自己读取 secrets.json "
+        "试图取值。\n"
+        "一次性码（OTP、2FA/MFA、短信验证码、图形验证码）一律不要用 RequestSecret："
+        "它存不住也不该由你代填。改调 RequestTakeover 把窗口交给用户，让用户自己在"
+        "网站或应用里输入，你再校验结果后继续。\n"
         "交付最终文件时，文件必须已经写完并真实存在。在回答正文里把每个文件单独放一行，"
         "写成 [文件名](绝对路径)，界面会把这一行换成文件卡；不要把同一路径再用纯文本重复一遍。"
         "只给最终交付物，不要给中间产物、日志或源码加这种链接。\n"
@@ -370,14 +394,16 @@ async def build_agent(
 
 def build_model(
     on_retry: Callable[[int, int, float, str], None] | None = None,
+    cfg: dict | None = None,
 ):
     """按 config/config.json 的 provider 构造模型，密钥从 .env 读取。
 
     ``on_retry`` 在每次重试等待前被调用（attempt, attempts, delay, reason），
     供会话层把 "正在重试" 显示到状态栏。重试策略见 :mod:`alex.core.retry`。
+    ``cfg`` 显式给出一份模型配置（子代理模型用），不给就取主模型那份。
     """
     load_dotenv(ROOT / ".env")
-    cfg = CONFIG["model"]
+    cfg = CONFIG["model"] if cfg is None else cfg
     provider = cfg.get("provider", "deepseek").lower()
     key_env = cfg.get("api_key_env", "API_KEY")
     api_key = os.environ.get(key_env)

@@ -435,8 +435,26 @@ def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _is_project_config(path: Path) -> bool:
+    """这份配置是不是当前项目用的那一份。
+
+    自定义路径（测试、一次性脚本）不叠加工作区开关：那些开关永远对应
+    配置里 ``mcp_config`` 指向的共享文件。
+    """
+    from alex.config import CONFIG, project_path
+
+    if "mcp_config" not in CONFIG:
+        return False
+    try:
+        return Path(path).resolve() == project_path("mcp_config").resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
 async def build_mcp_clients(path: Path) -> list[MCPClient]:
     """并发启动配置里的每个 MCP 服务器；单个失败只记录、不拖垮整轮。"""
+    from alex.config import apply_mcp_overrides
+
     _FAILURES.clear()
     if not path.is_file():
         return []
@@ -449,6 +467,10 @@ async def build_mcp_clients(path: Path) -> list[MCPClient]:
             McpFailure("<config>", _redact(f"cannot read {path}: {exc}"))
         )
         return []
+    # 全局配置里的 server 定义是这台机器的装配，哪个项目用得上、关哪些工具
+    # 由各工作区自己决定。只对项目那份配置生效：测试/自定义路径按原样用。
+    if _is_project_config(path):
+        servers = apply_mcp_overrides(servers)
 
     async def start(name: str, raw: Any) -> tuple[str, MCPClient | None, str | None]:
         try:

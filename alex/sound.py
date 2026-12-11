@@ -14,7 +14,7 @@ from pathlib import Path
 
 DEFAULT_SOUND = "assets/sounds/06_chord_soft.wav"
 DEFAULT_COOLDOWN = 2.0
-EVENTS = ("reply_end", "permission", "ask")
+EVENTS = ("reply_end", "permission", "ask", "secret")
 
 # 每个事件各自记上次响的时间：刚答完一轮又要审批，两次都得提醒
 _last_played: dict[str, float] = {}

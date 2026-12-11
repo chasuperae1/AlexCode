@@ -30,9 +30,6 @@ class ShellPermissionCard(PermissionChoiceMixin, Vertical):
 
     can_focus = True
 
-    # 完成后不会被当成 diff 卡计数（见 ChatDiffMixin._append_tool_diff）
-    finishes_as_diff = False
-
     BINDINGS = [
         Binding("enter", "confirm", "Confirm", show=False, priority=True),
         Binding("left", "focus_prev", "Previous option", show=False, priority=True),

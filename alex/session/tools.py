@@ -25,6 +25,43 @@ from alex.session.common import (
 )
 
 _TAKEOVER_TIMEOUT = 600.0  # 10 minutes; the card shows a live elapsed timer
+_SECRET_TIMEOUT = 600.0  # 填凭据比点一次按钮慢，给同样的 10 分钟
+_SECRET_USE_TIMEOUT = 300.0  # 出网确认不填任何东西，5 分钟没反应就按拒绝
+
+
+def _secret_fields(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """字段表由机密库统一归一化：遮罩、是否落盘、是否可选都在那里定死。"""
+    from alex.core import secrets as secret_lib
+
+    return secret_lib.normalize_fields(
+        payload.get("fields"),
+        fallback_name=payload.get("name") or "",
+        fallback_kind=payload.get("kind") or "token",
+    )[: secret_lib.MAX_FIELDS]
+
+
+def _secret_rel_path(store: Any) -> str:
+    """卡片上显示的存放位置：相对项目根的短路径。"""
+    try:
+        return str(Path(store.path).relative_to(workspace_path())).replace("\\", "/")
+    except (ValueError, OSError, RuntimeError):
+        return str(getattr(store, "path", ".alex/secrets.json")).replace("\\", "/")
+
+
+def _secret_summary(
+    names: list[str], status: str, chars: list[int], oneshot: list[str] | None = None
+) -> str:
+    """历史里的一行：只留名字、状态和长度，永远不含值。"""
+    label = " + ".join(names) if names else "Secret"
+    if status == "saved":
+        size = sum(chars) if chars else 0
+        text = f"{label} saved · {size} chars · .alex/secrets.json"
+        if oneshot:
+            text += f" · {', '.join(oneshot)} one-time, not saved"
+        return text
+    if status == "timeout":
+        return f"{label} · no input in time · nothing stored"
+    return f"{label} · cancelled · nothing stored"
 
 
 def skill_name_from_path(path: str) -> str:
@@ -434,6 +471,232 @@ class ToolsMixin:
                 )
             return
         raise SessionError("internal", f"unknown takeover action: {action}")
+
+    # ------------------------------------------------------------------ 本机凭据
+    async def _request_secret(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """RequestSecret 工具的会话侧：广播凭据卡，等用户在本机填写。"""
+        from alex.core import secrets as secret_lib
+
+        store = secret_lib.live_store()
+        fields = _secret_fields(payload)
+        if not fields:
+            return {"status": "cancelled"}
+        names = [item["name"] for item in fields]
+        # 只问缺的：要落盘且已经存过的字段直接给句柄；一次性字段每次都问
+        missing = [
+            item for item in fields if not (item["store"] and store.has(item["name"]))
+        ]
+        missing_names = {item["name"] for item in missing}
+        ready = [item["name"] for item in fields if item["name"] not in missing_names]
+        if not missing:
+            # 已经存过：不再打扰用户，直接给句柄
+            return {
+                "status": "saved",
+                "reused": True,
+                "path": _secret_rel_path(store),
+                "names": names,
+                "saved": names,
+                "oneshot": [],
+            }
+        if self._stopping:
+            return {"status": "cancelled"}
+        if self._pending_secret is not None:
+            return {"status": "busy"}
+        request_id = uuid.uuid4().hex
+        request = {
+            **payload,
+            "request_id": request_id,
+            "fields": missing,
+            "stored": ready,
+            "path": _secret_rel_path(store),
+            "agent": "Alex",
+            "cwd": str(workspace_path()),
+        }
+        self._pending_secret = request
+        self._secret_future = asyncio.get_running_loop().create_future()
+        self._phase = "waiting_secret"
+        self._set_activity("Waiting for your credential…")
+        self.emit("secret_request", request)
+        values: dict[str, str] = {}
+        status = "cancelled"
+        try:
+            answer = await asyncio.wait_for(
+                self._secret_future, timeout=_SECRET_TIMEOUT
+            )
+            values = {
+                str(key): str(value)
+                for key, value in (answer or {}).items()
+                if str(value).strip()
+            }
+            status = "saved" if values else "cancelled"
+        except asyncio.TimeoutError:
+            status = "timeout"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            self._pending_secret = None
+            self._secret_future = None
+            self._phase = "running" if self._busy else "idle"
+            self._set_activity("")
+
+        saved: list[str] = []
+        oneshot: list[str] = []
+        if status == "saved":
+            for item in missing:
+                value = values.get(item["name"])
+                if not value:
+                    continue
+                try:
+                    if item["store"]:
+                        store.save(
+                            item["name"],
+                            value,
+                            kind=item["kind"],
+                            target=str(payload.get("target") or ""),
+                        )
+                        saved.append(item["name"])
+                    else:
+                        # 一次性值：只进内存，永不落盘
+                        secret_lib.put_ephemeral(item["name"], value)
+                        oneshot.append(item["name"])
+                except secret_lib.SecretError:
+                    continue
+            if not saved and not oneshot:
+                status = "cancelled"
+        summary = _secret_summary(
+            [item["name"] for item in missing],
+            status,
+            [store.meta(name).get("chars") or 0 for name in saved],
+            oneshot,
+        )
+        self.history.append(("secret", summary))
+        self._save_history()
+        self.emit(
+            "secret_end",
+            {
+                "request_id": request_id,
+                "status": status,
+                "names": saved + oneshot,
+                "saved": saved,
+                "oneshot": oneshot,
+                "label": str(payload.get("name") or ""),
+                "path": _secret_rel_path(store),
+                "count": len(saved) + len(oneshot),
+                "summary": summary,
+                **record_payload("secret", summary),
+            },
+        )
+        return {
+            "status": status,
+            "path": _secret_rel_path(store),
+            "names": names,
+            "saved": saved,
+            "oneshot": oneshot,
+        }
+
+    async def secret_submit(
+        self, request_id: str, values: dict[str, str] | None = None
+    ) -> None:
+        """用户提交凭据卡：值只进本机（文件或内存），不进会话状态、不进事件。"""
+        pending = self._pending_secret
+        if pending is None or pending.get("request_id") != request_id:
+            raise SessionError("stale_secret", "no matching pending credential card")
+        allowed = {item["name"] for item in pending.get("fields") or []}
+        clean: dict[str, str] = {}
+        for key, value in (values or {}).items():
+            name = str(key)
+            text = str(value)
+            if name not in allowed:
+                raise SessionError("internal", f"unknown secret field: {name}")
+            if text:
+                clean[name] = text
+        if not clean:
+            raise SessionError("internal", "an empty secret is not saved")
+        if self._secret_future is not None and not self._secret_future.done():
+            self._secret_future.set_result(clean)
+
+    async def secret_cancel(self, request_id: str) -> None:
+        """用户按 Esc：空结果往回送，未提交的值一个也不留。"""
+        pending = self._pending_secret
+        if pending is None or pending.get("request_id") != request_id:
+            raise SessionError("stale_secret", "no matching pending credential card")
+        if self._secret_future is not None and not self._secret_future.done():
+            self._secret_future.set_result({})
+
+    async def _approve_secret_use(self, payload: dict[str, Any]) -> bool:
+        """句柄要出网：先出示去向，拿到一次性同意才替换真值。"""
+        from alex.core import secrets as secret_lib
+
+        if self._stopping:
+            return False
+        names = [str(item) for item in payload.get("names") or []]
+        host = str(payload.get("host") or "")
+        if not names:
+            return True
+        if self._pending_secret_use is not None:
+            return False
+        request_id = uuid.uuid4().hex
+        request = {
+            **payload,
+            "names": names,
+            "host": host,
+            "oneshot": [
+                name for name in names if secret_lib.ephemeral_active(name)
+            ],
+            "request_id": request_id,
+            "state": "waiting",
+            "agent": "Alex",
+            "cwd": str(workspace_path()),
+        }
+        self._pending_secret_use = request
+        self._secret_use_future = asyncio.get_running_loop().create_future()
+        self.emit("secret_use_request", request)
+        choice = "deny"
+        try:
+            choice = await asyncio.wait_for(
+                self._secret_use_future, timeout=_SECRET_USE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            choice = "deny"
+        except asyncio.CancelledError:
+            choice = "deny"
+            raise
+        finally:
+            self._pending_secret_use = None
+            self._secret_use_future = None
+        allowed = str(choice) in {"allow", "always"}
+        if allowed and str(choice) == "always":
+            for name in names:
+                if secret_lib.ephemeral_active(name):
+                    # 一次性值不记主机：它本来就不复用，下次照样问
+                    continue
+                try:
+                    secret_lib.live_store().remember_host(name, host)
+                except secret_lib.SecretError:
+                    continue
+        self.emit(
+            "secret_use_end",
+            {
+                "request_id": request_id,
+                "choice": str(choice),
+                "host": host,
+                "names": names,
+                "allowed": allowed,
+            },
+        )
+        return allowed
+
+    async def secret_use(self, request_id: str, choice: str) -> None:
+        """出网确认卡的回执：allow / always / deny。"""
+        pending = self._pending_secret_use
+        if pending is None or pending.get("request_id") != request_id:
+            raise SessionError("stale_secret_use", "no matching pending secret use")
+        value = str(choice or "").strip().lower()
+        if value not in {"allow", "always", "deny"}:
+            raise SessionError("internal", f"unknown choice: {choice}")
+        if self._secret_use_future is not None and not self._secret_use_future.done():
+            self._secret_use_future.set_result(value)
 
     def _pending_ask_path(self) -> Path:
         return session_dir() / "pending_ask.json"

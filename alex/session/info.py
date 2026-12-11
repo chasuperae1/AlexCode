@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from alex.config import (
+    apply_mcp_overrides,
     extra_rule_files,
     is_excluded,
     memory_root,
@@ -141,16 +142,20 @@ class InfoMixin:
 
     @staticmethod
     def _mcp_server_config() -> dict:
-        """读取 mcp.json 里的 mcpServers 表；读失败按空配置。"""
+        """读取 mcp.json 里的 mcpServers 表，并叠上本工作区的启用面。
+
+        共享文件里有哪些 server 属于这台机器；哪些开、哪些工具关，随项目走。
+        """
         mcp_path = project_path("mcp_config")
         if not mcp_path.is_file():
             return {}
         try:
-            return json.loads(mcp_path.read_text(encoding="utf-8")).get(
+            servers = json.loads(mcp_path.read_text(encoding="utf-8")).get(
                 "mcpServers", {}
             )
         except (OSError, ValueError):
             return {}
+        return apply_mcp_overrides(servers)
 
     async def _mcp_catalog(
         self,

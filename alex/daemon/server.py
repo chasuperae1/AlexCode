@@ -22,6 +22,8 @@ from typing import Any
 from alex.config import (
     CONFIG,
     ROOT,
+    apply_workspace_model,
+    apply_workspace_settings,
     daemon_file,
     daemon_log,
     data_path,
@@ -613,6 +615,11 @@ def main(argv: list[str] | None = None) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
     # 进程级钉死工作区，后面所有 workspace_path()/session_dir() 都跟着它
     set_workspace_override(workspace)
+    # 模型选择按工作区存：这个 daemon 只认自己工作区上次选的那个，
+    # 别的工作区换模型不该把它一起带走
+    apply_workspace_model()
+    # 权限姿态、子代理强度、快照排除项、MCP 启用面同样按工作区
+    apply_workspace_settings()
 
     log_path = daemon_log(workspace)
     log_path.parent.mkdir(parents=True, exist_ok=True)

@@ -15,10 +15,13 @@ from agentscope.message import UserMsg
 from alex.core.agent import build_agent, build_mcps, build_model, save_state
 from alex.config import (
     CONFIG,
+    apply_workspace_model,
+    apply_workspace_settings,
     memory_root,
     migrate_legacy_data,
     project_path,
     save_config,
+    update_workspace_settings,
     workspace_path,
 )
 from alex.memory import clear_memory, find_memory_middleware
@@ -224,7 +227,18 @@ async def _cmd_cd(runtime: _Runtime, arg: str) -> bool:
         return False
     CONFIG["workdir"] = str(target)
     save_config()
+    # 模型跟着工作区走：切目录就用该目录自己上次选的模型
+    apply_workspace_model(target)
+    # 设置同理，别把上一个目录的权限姿态带进新工作区
+    apply_workspace_settings(target)
     save_state(runtime.agent.state)
+    runtime.model = build_model(
+        on_retry=lambda attempt, attempts, delay, reason: print(
+            f"  retrying {attempt}/{attempts} in {delay:.0f}s · {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+    )
     runtime.backend = TrackedLocalBackend(workdir=str(target))
     await runtime.rebuild()
     print(f"Workspace: {target}\n")
@@ -240,8 +254,9 @@ async def _cmd_permission(runtime: _Runtime, arg: str) -> bool:
     if mode not in MODE_NAMES:
         print(f"Unknown mode {mode}; use {', '.join(MODE_NAMES)}\n")
         return False
-    CONFIG["permission_mode"] = mode
-    save_config()
+    # 权限模式属于当前工作区：写它自己的设置文件，不动共享默认值
+    update_workspace_settings({"permission_mode": mode})
+    apply_workspace_settings()
     runtime.agent.state.permission_context.mode = resolve_permission_mode(mode)
     print(f"Permission mode: {mode}\n")
     return False
@@ -323,6 +338,10 @@ async def _shutdown(runtime: _Runtime) -> None:
 
 async def main() -> None:
     migrate_legacy_data()
+    # 默认工作区自己存过的模型选择优先于共享配置里的那份
+    apply_workspace_model()
+    # 权限姿态/子代理强度/排除项同理：先套上本工作区的，再装配 agent
+    apply_workspace_settings()
     runtime = await _bootstrap()
     await _print_banner(runtime)
     await _repl(runtime)

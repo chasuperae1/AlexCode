@@ -58,6 +58,11 @@ class StableToolkit(Toolkit):
         tool: Any,
         group_name: str = "basic",
     ) -> None:
+        # 机密中间件在装配处统一挂上：新增工具（含 MCP 动态加入的）都自动具备
+        # 「进参数换句柄、出回包脱敏」这两步，不必每个工具各写一遍。
+        from alex.core.secrets import attach
+
+        attach(tool)
         await super().add_tool(tool, group_name)
         self._invalidate()
 

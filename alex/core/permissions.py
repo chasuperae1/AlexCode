@@ -27,7 +27,7 @@ from agentscope.permission import (
 )
 from agentscope.tool import ToolBase
 
-from alex.config import CONFIG, locked_skill_dirs
+from alex.config import CONFIG, locked_skill_dirs, workspace_settings
 
 MODE_NAMES = ("accept", "bypass", "explore")
 
@@ -118,11 +118,24 @@ def resolve_permission_mode(value: str | None) -> PermissionMode:
 
 
 def dangerous_patterns() -> list[str]:
-    """危险命令正则：配置优先，未配置时使用内置清单。"""
+    """危险命令正则：配置优先，未配置时使用内置清单。
+
+    全局配置是基线，工作区设置只往上加，不减：某个仓库里的“危险”命令
+    （它自己的部署脚本之类）不该因为它在别的项目里见过就放行；反过来，
+    项目也不该有机会把全局拦下的命令悄悄放开。
+    """
     configured = CONFIG.get("dangerous_commands")
     if isinstance(configured, list):
-        return [str(pattern) for pattern in configured]
-    return DEFAULT_DANGEROUS_PATTERNS
+        patterns = [str(pattern) for pattern in configured]
+    else:
+        patterns = list(DEFAULT_DANGEROUS_PATTERNS)
+    own = workspace_settings().get("dangerous_commands")
+    if isinstance(own, list):
+        for pattern in own:
+            text = str(pattern)
+            if text and text not in patterns:
+                patterns.append(text)
+    return patterns
 
 
 def is_dangerous_command(command: str) -> str | None:

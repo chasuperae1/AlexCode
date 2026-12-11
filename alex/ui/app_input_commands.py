@@ -13,6 +13,7 @@ class InputCommandMixin:
         "/exit": "_cmd_exit",
         "/quit": "_cmd_exit",
         "/model": "_cmd_model",
+        "/submodel": "_cmd_submodel",
         "/subagent": "_cmd_subagent",
         "/permission": "_cmd_permission",
         "/settings": "_cmd_settings",
@@ -66,6 +67,18 @@ class InputCommandMixin:
             self.run_worker(self._switch_model(arg))
         else:
             self.run_worker(self._open_model_picker())
+
+    def _cmd_submodel(self, arg: str) -> None:
+        """子代理单独的模型：``/submodel`` 选，``/submodel inherit`` 回到主模型。"""
+        if not arg:
+            self.run_worker(self._open_submodel_picker())
+            return
+        if self._reject_when_busy("change the sub-agent model"):
+            return
+        name, _, level = arg.strip().partition(" ")
+        self.run_worker(
+            self._switch_submodel(name or None, level.strip() or None)
+        )
 
     def _cmd_subagent(self, arg: str) -> None:
         if not arg:
@@ -146,6 +159,7 @@ class InputCommandMixin:
     def _cmd_help(self, arg: str) -> None:
         self.notify(
             "/model choose model & reasoning · /subagent off / balanced / always"
+            " · /submodel choose the sub-agent's own model (inherit by default)"
             " · /permission choose permission mode"
             " · /settings skills / rules / memory / tokens / MCP"
             " · Ctrl+T new workspace tab · Ctrl+W close tab · Alt+1…9 / Alt+←→ switch"

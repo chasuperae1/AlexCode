@@ -104,6 +104,13 @@ class InputQueueMixin:
         if self._ask_widget is not None:
             self._ask_widget.handle_escape()
             return
+        if self._secret_use_widget is not None:
+            # 出网确认：Esc 就是拒绝，且只生效一次
+            self._secret_use_widget.action_deny()
+            return
+        if self._secret_widget is not None:
+            self._secret_widget.handle_escape()
+            return
         if self._goal_phase in {"understanding", "clarifying"}:
             if self.link is not None:
                 self.run_worker(self._goal_rpc("goal_cancel"), exclusive=False)

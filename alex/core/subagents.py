@@ -44,6 +44,7 @@ from alex.config import (
     ROOT,
     data_path,
     iteration_limit,
+    subagent_model_cfg,
     workspace_path,
 )
 from alex.core.cached_agent import CacheFriendlyAgent
@@ -309,7 +310,8 @@ levels: main agent + one sub agent).
             (line.strip() for line in prompt.splitlines() if line.strip()), ""
         )[:160]
         started = time.monotonic()
-        model_name = str(CONFIG.get("model", {}).get("name", "") or "")
+        # 子代理可能有自己的模型（/submodel）；没配就是主模型
+        model_name = str(subagent_model_cfg().get("name", "") or "")
 
         def emit(kind: str, data: dict) -> None:
             self._on_event(kind, {"id": subagent_id, **data})
@@ -425,9 +427,10 @@ levels: main agent + one sub agent).
         state.permission_context.mode = resolve_permission_mode(
             CONFIG.get("permission_mode", "accept")
         )
-        model_cfg = CONFIG["model"]
+        model_cfg = subagent_model_cfg()
         # 子代理没有"轮末"可挂，压缩仍然留在推理前；图片裁剪照样用滞回，
-        # 它和主 agent 共用同一份 agent 子类。
+        # 它和主 agent 共用同一份 agent 子类。上下文比例跟子代理模型走：
+        # 单独配了一个上下文窗口更小的模型时，阈值不能沿用主模型的。
         agent = CacheFriendlyAgent(
             name="subagent",
             system_prompt=_system_prompt(

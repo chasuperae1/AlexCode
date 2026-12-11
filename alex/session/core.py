@@ -11,6 +11,8 @@ from typing import Any, Callable
 
 from alex.config import (
     CONFIG,
+    apply_workspace_model,
+    apply_workspace_settings,
     config_snapshot,
     project_path,
     reload_config,
@@ -126,6 +128,11 @@ class CoreMixin(BootMixin):
         # 人工接管：工具循环停在 RequestTakeover，等用户完成登录/验证码后恢复
         self._pending_takeover: dict[str, Any] | None = None
         self._takeover_future: asyncio.Future | None = None
+        # 本机凭据：卡片等用户填写；出网确认卡每次只放行一次
+        self._pending_secret: dict[str, Any] | None = None
+        self._secret_future: asyncio.Future | None = None
+        self._pending_secret_use: dict[str, Any] | None = None
+        self._secret_use_future: asyncio.Future | None = None
         self._tool_started: dict[str, float] = {}
         self._tool_args: dict[str, str] = {}
         # 参数拼完、工具还没执行时记下目标文件原内容，供 Edit / Write 出 diff
@@ -338,6 +345,9 @@ class CoreMixin(BootMixin):
             "checkpoints": [asdict(item) for item in self._checkpoints],
             "pending_confirm": self._pending_confirm,
             "pending_ask": self._pending_ask,
+            # 凭据卡只带名字、用途和存放位置：值从未进过会话状态
+            "pending_secret": self._pending_secret,
+            "pending_secret_use": self._pending_secret_use,
             "pending_takeover": self._pending_takeover,
             "tasks": self._tasks_payload(),
             "subagents": self._subagents_payload(),
@@ -737,8 +747,22 @@ class CoreMixin(BootMixin):
         except asyncio.TimeoutError:  # 等就绪超时后照常继续，后续步骤各自报错
             pass
 
+    def _build_models(self):
+        """主模型 + 子代理模型。
+
+        子代理模型没单独配（或配置跟主模型一样）时返回 ``None``，由
+        ``build_agent`` 让子代理直接复用主模型实例。
+        """
+        from alex.core.agent import build_model
+
+        model = build_model(on_retry=self._on_model_retry)
+        cfg = CONFIG.get("subagent_model")
+        if not isinstance(cfg, dict) or not cfg or cfg == CONFIG["model"]:
+            return model, None
+        return model, build_model(on_retry=self._on_model_retry, cfg=cfg)
+
     async def _rebuild_agent(self) -> None:
-        from alex.core.agent import build_agent, build_model
+        from alex.core.agent import build_agent
         from alex.core.tools import TrackedLocalBackend
 
         # 先把旧统计任务停干净再换 agent：旧采样既不能继续跑，也不能在
@@ -747,7 +771,7 @@ class CoreMixin(BootMixin):
         try:
             # 组件全部组装成功后再一次性接上：失败/取消时 _model、_backend
             # 与 agent 必须一起保持不变，不能出现模块已换、agent 还是旧的
-            model = build_model(on_retry=self._on_model_retry)
+            model, sub_model = self._build_models()
             backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
             agent, toolkit, _ = await build_agent(
                 model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
@@ -756,6 +780,7 @@ class CoreMixin(BootMixin):
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
                 on_continue=self._on_continue_requested,
+                subagent_model=sub_model,
             )
             # 都装配成功才接上：上面任何一步失败/取消，_model、_backend 与
             # agent 都保持原样，不会出现模块已换、agent 还是旧的
@@ -776,6 +801,11 @@ class CoreMixin(BootMixin):
         # 和界面看到的模型名不会和配置文件指向两个版本
         snapshot = config_snapshot()
         reload_config()
+        # 读盘会把本工作区的模型选择冲掉，重建前再套一次
+        apply_workspace_model()
+        # 工作区设置同样会被读盘冲掉：漏了这一句，``/reload`` 之后权限姿态
+        # 会悄悄退回全局默认，比“改不生效”更难查
+        apply_workspace_settings()
         try:
             await self._rebuild_agent()
             await self._update_meta()

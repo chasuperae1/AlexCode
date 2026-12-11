@@ -9,13 +9,11 @@ from rich.text import Text
 
 from alex.config import workspace_path
 from alex.core.snapshots import Checkpoint
-from alex.screens.diff import DiffScreen, diff_lines, first_changed_line, parse_diff
-from alex.screens.message_actions import REVERT
+from alex.screens.diff import diff_lines, first_changed_line, parse_diff
 from alex.ui.activity import SHELL_TOOLS
 from alex.ui.chat_blocks import diff_card
 from alex.ui.panels import ChatLog
 from alex.ui.widgets import (
-    ChangesSummary,
     InlineDiffCard,
     ShellPermissionCard,
     ToolDiffCard,
@@ -26,12 +24,16 @@ class ChatDiffMixin:
     """单轮 diff、tool diff 和历史 checkpoint 回放。"""
 
     def _append_changes(self, checkpoint: Checkpoint) -> None:
+        """每轮回复后的文件变更：固定一张可展开的整轮卡。
+
+        实时与历史回放共用同一形态，不再按“本轮有没有逐条卡”切换成单行摘要。
+        """
         try:
             chat = self.query_one("#chat", ChatLog)
         except Exception:
             return
         if self._concise:
-            # 简洁模式：改动并进汇总卡的 Changes 行，不再单独挂一行
+            # 简洁模式：改动并进汇总卡的 Changes 行，不再单独挂卡
             card = self._concise_card_widget()
             if card is not None:
                 card.set_changes(
@@ -40,12 +42,6 @@ class ChatDiffMixin:
                     checkpoint.deletions,
                 )
                 return
-            chat.add_widget(ChangesSummary(checkpoint))
-            return
-        if self._turn_diff_cards:
-            # 本轮已经逐条展示过改动，这里只留一行可点击的汇总，避免重复整块 diff
-            chat.add_widget(ChangesSummary(checkpoint))
-            return
         card = InlineDiffCard(checkpoint, self.current_theme)
         chat.add_widget(card)
         self.run_worker(
@@ -61,11 +57,9 @@ class ChatDiffMixin:
         if permission is not None and permission.tool_name.lower() == name:
             # 权限卡已经展示过这次改动的预览；完成后原地转成普通 diff 卡，
             # 不再追加第二张，否则同一次写入会出现两层相同 diff。
-            # shell 卡不产生 diff，收成一行结果即可，也不计入本轮 diff 卡。
+            # shell 卡不产生 diff，收成一行结果即可。
             permission.finish(data)
             self._permission_card = None
-            if getattr(permission, "finishes_as_diff", True):
-                self._turn_diff_cards += 1
             return
         diff_text = str(data.get("diff") or "")
         if not diff_text:
@@ -89,14 +83,12 @@ class ChatDiffMixin:
             card_concise = self._concise_card_widget()
             if card_concise is not None:
                 card_concise.add_diff(path, additions, deletions, len(files))
-            self._turn_diff_cards += len(files)
             return
         try:
             chat = self._chat()
         except Exception:
             return
         chat.add_widget(card)
-        self._turn_diff_cards += 1
 
     def _append_shell_result_card(self, data: dict) -> None:
         """开发者模式下，没有权限卡时也给 shell 留一张带输出的完成卡。"""
@@ -215,29 +207,3 @@ class ChatDiffMixin:
         return showing.startswith(recorded + "\n") or recorded.startswith(
             showing + "\n"
         )
-
-    def open_change_diff(self, widget) -> None:
-        """点击变更摘要：展示这一轮的 diff，并提供回滚。"""
-        exchange_id = getattr(widget, "exchange_id", None)
-        if exchange_id is None or self.link is None:
-            return
-        self.run_worker(self._show_changes_diff(int(exchange_id)), exclusive=True)
-
-    async def _show_changes_diff(self, exchange_id: int) -> None:
-        try:
-            data = await self._rpc("get_diff", exchange_id=exchange_id)
-        except Exception as exc:
-            self.notify(str(exc), severity="error", timeout=5)
-            return
-        action = await self.push_screen_wait(
-            DiffScreen(
-                str(data.get("prompt", "")),
-                str(data.get("text", "")),
-                summary=(
-                    f"{data.get('files', 0)} file(s) changed · "
-                    f"+{data.get('additions', 0)} -{data.get('deletions', 0)}"
-                ),
-            )
-        )
-        if action == REVERT:
-            await self._undo(int(data.get("index", 0)))

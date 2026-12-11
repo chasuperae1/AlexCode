@@ -11,6 +11,7 @@ from alex.config import reload_config
 from alex.daemon.client import DaemonClient, LinkError
 from alex.screens.ask_choice import AskChoice
 from alex.screens.confirm import DENY
+from alex.screens.secret_card import SecretCard, SecretUseCard
 from alex.sound import chime
 from alex.ui.constants import PROMPT_PLACEHOLDER
 from alex.ui.activity import SHELL_TOOLS
@@ -118,6 +119,17 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         elif self._ask_payload:
             # 另一窗口已作答或请求已取消：不要在本窗口重建时复活旧问题
             self._ask_payload = None
+        # 重连时把还开着的凭据卡补回来；值从来没进过快照，这里只有名字和用途
+        pending_secret = data.get("pending_secret")
+        if pending_secret:
+            self._show_secret(pending_secret)
+        elif self._secret_payload:
+            self._secret_payload = None
+        pending_secret_use = data.get("pending_secret_use")
+        if pending_secret_use:
+            self._show_secret_use(pending_secret_use)
+        elif self._secret_use_request_id:
+            self._secret_use_request_id = ""
         # 推送和主动回查用同一套判定：真值判断会把“读不到”当成“没有了”，
         # 把空字典当成“取消了”，都会把还在等的卡提前收掉。
         verdict, detail = self._takeover_snapshot_verdict(
@@ -193,6 +205,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             or getattr(self, "_permission_pending", False)
             or getattr(self, "_goal_confirming", False)
             or getattr(self, "_queue_confirming", False)
+            or getattr(self, "_secret_payload", None)
+            or getattr(self, "_secret_use_request_id", "")
         )
 
     # ------------------------------------------------------------ 接管：状态机
@@ -308,6 +322,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
     def _snapshot_need(self, payload: dict, current: bool = False) -> bool:
         """快照是不是还欠用户一次操作；读不全就保留原判断，别替用户清掉。"""
         if payload.get("pending_confirm") or payload.get("pending_ask"):
+            return True
+        if payload.get("pending_secret") or payload.get("pending_secret_use"):
             return True
         if self._pending_takeover_payload(payload) is not None:
             return True
@@ -902,6 +918,130 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self._seal_stream()
         self._restore_prompt_focus()
 
+    # ---------------------------------------------------------------- 本机凭据
+    def _show_secret(self, payload: dict) -> None:
+        """把凭据卡挂到对话流末尾：值由用户在本机填，界面只转交，不缓存。"""
+        request_id = str(payload.get("request_id", ""))
+        if not request_id:
+            return
+        if self._secret_request_id == request_id and self._secret_widget is not None:
+            return
+        self._ensure_latest_window()
+        if self._secret_widget is not None:
+            self._secret_widget.mark_state("cancelled", "Secret · card replaced")
+        self._secret_payload = dict(payload)
+        chime("secret")
+        widget = SecretCard(payload, self._submit_secret, self._cancel_secret)
+        self._secret_widget = widget
+        self._secret_request_id = request_id
+        chat = self._chat_ref or self.query_one("#chat", ChatLog)
+        self._chat_ref = chat
+        chat.add_widget(widget)
+        self._set_activity("Waiting for your credential…")
+
+    def _submit_secret(self, request_id: str, values: dict[str, str]) -> None:
+        self.run_worker(
+            self._submit_secret_rpc(request_id, dict(values)),
+            exclusive=False,
+        )
+
+    async def _submit_secret_rpc(
+        self, request_id: str, values: dict[str, str]
+    ) -> None:
+        try:
+            await self._rpc("secret_submit", request_id=request_id, values=values)
+        except Exception as exc:
+            self.notify(f"Credential not saved: {exc}", severity="warning", timeout=4)
+            widget = self._secret_widget
+            if widget is not None and self._secret_request_id == request_id:
+                widget.reset_submission()
+
+    def _cancel_secret(self, request_id: str) -> None:
+        self.run_worker(self._cancel_secret_rpc(request_id), exclusive=False)
+
+    async def _cancel_secret_rpc(self, request_id: str) -> None:
+        try:
+            await self._rpc("secret_cancel", request_id=request_id)
+        except Exception as exc:
+            self.notify(f"Credential cancelled: {exc}", severity="warning", timeout=4)
+            widget = self._secret_widget
+            if widget is not None and self._secret_request_id == request_id:
+                widget.reset_submission()
+
+    def _resolve_secret(self, data: dict) -> None:
+        """凭据卡收口：本窗口或另一窗口提交/取消，都收起成一行。"""
+        request_id = str(data.get("request_id", ""))
+        if (
+            self._secret_request_id
+            and request_id
+            and request_id != self._secret_request_id
+        ):
+            return
+        status = str(data.get("status", "") or "")
+        summary = str(data.get("summary", "") or "")
+        widget = self._secret_widget
+        if widget is not None:
+            widget.mark_state(status, summary)
+        elif summary:
+            self._append_block("secret", summary)
+        self._secret_widget = None
+        self._secret_request_id = ""
+        self._secret_payload = None
+        self._seal_stream()
+        self._restore_prompt_focus()
+
+    def _show_secret_use(self, payload: dict) -> None:
+        """句柄要出网：先出示去向，等一次明确同意。"""
+        request_id = str(payload.get("request_id", ""))
+        if not request_id:
+            return
+        if (
+            self._secret_use_request_id == request_id
+            and self._secret_use_widget is not None
+        ):
+            return
+        self._ensure_latest_window()
+        if self._secret_use_widget is not None:
+            self._secret_use_widget.mark_state("deny")
+        chime("secret")
+        widget = SecretUseCard(payload, self._answer_secret_use)
+        self._secret_use_widget = widget
+        self._secret_use_request_id = request_id
+        chat = self._chat_ref or self.query_one("#chat", ChatLog)
+        self._chat_ref = chat
+        chat.add_widget(widget)
+        self._set_activity("Waiting for your approval…")
+
+    def _answer_secret_use(self, request_id: str, choice: str) -> None:
+        self.run_worker(
+            self._answer_secret_use_rpc(request_id, choice), exclusive=False
+        )
+
+    async def _answer_secret_use_rpc(self, request_id: str, choice: str) -> None:
+        try:
+            await self._rpc("secret_use", request_id=request_id, choice=choice)
+        except Exception as exc:
+            self.notify(f"Approval failed: {exc}", severity="warning", timeout=4)
+            widget = self._secret_use_widget
+            if widget is not None and self._secret_use_request_id == request_id:
+                widget.reset_submission()
+
+    def _resolve_secret_use(self, data: dict) -> None:
+        request_id = str(data.get("request_id", ""))
+        if (
+            self._secret_use_request_id
+            and request_id
+            and request_id != self._secret_use_request_id
+        ):
+            return
+        widget = self._secret_use_widget
+        if widget is not None:
+            widget.mark_state(str(data.get("choice", "") or "deny"))
+        self._secret_use_widget = None
+        self._secret_use_request_id = ""
+        self._seal_stream()
+        self._restore_prompt_focus()
+
     def _seal_stream(self) -> None:
         """作答后封口正文块与思考组，后续内容另起新块排在答案之后。"""
         # 正文统一走 _close_stream_block：这段文字会同时落进 history，
@@ -944,6 +1084,16 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             self._ask_widget = None
             self._ask_request_id = ""
             self._ask_payload = None
+        if self._secret_widget is not None:
+            # 轮次已经收尾：卡片不可能再等到提交，收起并丢掉输入框里的残值
+            self._secret_widget.mark_state("cancelled", "Secret · cancelled")
+            self._secret_widget = None
+            self._secret_request_id = ""
+            self._secret_payload = None
+        if self._secret_use_widget is not None:
+            self._secret_use_widget.mark_state("deny")
+            self._secret_use_widget = None
+            self._secret_use_request_id = ""
         self._show_compacting(False)
         segment = self.view.stream_text[self._stream_offset:]
         streamed = self._turn_text_streamed

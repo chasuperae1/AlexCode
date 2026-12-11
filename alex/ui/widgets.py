@@ -13,7 +13,6 @@ from textual.widgets import Static
 from termui import PromptInput as TermPromptInput
 
 from alex.core.formatting import format_tokens as _format_tokens  # noqa: F401
-from alex.core.snapshots import Checkpoint
 from alex.ui.constants import _IMAGE_TOKEN
 
 
@@ -188,27 +187,6 @@ class UserMessage(Static):
         self.exchange_id = exchange_id
         self.message_text = message_text
 
-
-class ChangesSummary(Static):
-    """每轮回复后的文件变更摘要，点击查看 diff。"""
-
-    def __init__(self, checkpoint: Checkpoint) -> None:
-        super().__init__(
-            _changes_label(checkpoint), classes="changes-summary"
-        )
-        self.exchange_id = checkpoint.exchange_id
-
-
-def _changes_text(checkpoint: Checkpoint) -> str:
-    count = len(checkpoint.files)
-    label = f"{count} file{'s' if count != 1 else ''} changed"
-    if checkpoint.additions or checkpoint.deletions:
-        label += f" · +{checkpoint.additions} -{checkpoint.deletions}"
-    return label
-
-
-def _changes_label(checkpoint: Checkpoint) -> Text:
-    return Text(f"✎ {_changes_text(checkpoint)} · click to view diff")
 
 from alex.ui.cards import (  # noqa: E402,F401
     InlineDiffCard,
