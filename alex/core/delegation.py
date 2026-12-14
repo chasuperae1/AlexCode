@@ -44,14 +44,16 @@ LEVELS: tuple[dict[str, str], ...] = (
 _BY_ID = {item["id"]: item for item in LEVELS}
 _BY_LABEL = {item["label"].lower(): item for item in LEVELS}
 
-# 只认"标记 + 程序写过的那句档位提示"，不认标记之后的任意正文。
-# 早先写成 POLICY_MARK + r"[^\n]*"，用户正文里只要引用一次这个标记，
-# 行尾那段原话就会被当成旧提示整段替换掉。
+# 只认"标记 + 程序写过的那句档位提示 + 正好落到行尾"。
+# 两道约束缺一不可：早先写成 POLICY_MARK + r"[^\n]*"，标记之后的用户正文会被
+# 整段吞掉；后来放宽成只认三句提示，正文里引用完整提示句又会被一起改写。
+# 程序追加策略句的方式是 f"{content}\n\n{policy_hint()}"，它永远是行尾那一条，
+# 所以"行尾"是区分系统提示与正文引文的唯一可靠依据。
 _POLICY_RE = re.compile(
     re.escape(POLICY_MARK)
     + r"[ \t]*(?:"
     + "|".join(re.escape(item["hint"]) for item in LEVELS)
-    + r")"
+    + r")(?=[ \t\r]*(?:\n|$))"
 )
 
 
