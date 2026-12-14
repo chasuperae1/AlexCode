@@ -21,7 +21,6 @@ from alex.config import CONFIG
 DEFAULT_LEVEL = "balanced"
 CONFIG_KEY = "subagent_level"
 POLICY_MARK = "[subagent policy]"
-_POLICY_RE = re.compile(re.escape(POLICY_MARK) + r"[^\n]*")
 
 # 顺序即弹窗里的顺序；hint 会原样追加到本轮用户消息末尾
 LEVELS: tuple[dict[str, str], ...] = (
@@ -44,6 +43,16 @@ LEVELS: tuple[dict[str, str], ...] = (
 
 _BY_ID = {item["id"]: item for item in LEVELS}
 _BY_LABEL = {item["label"].lower(): item for item in LEVELS}
+
+# 只认"标记 + 程序写过的那句档位提示"，不认标记之后的任意正文。
+# 早先写成 POLICY_MARK + r"[^\n]*"，用户正文里只要引用一次这个标记，
+# 行尾那段原话就会被当成旧提示整段替换掉。
+_POLICY_RE = re.compile(
+    re.escape(POLICY_MARK)
+    + r"[ \t]*(?:"
+    + "|".join(re.escape(item["hint"]) for item in LEVELS)
+    + r")"
+)
 
 
 def current_level() -> str:
