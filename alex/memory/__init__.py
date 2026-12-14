@@ -35,7 +35,7 @@ class DailyMemoryMiddleware(
 - 不要记录用户偏好或行为规则，它们放在 rules/ 目录。
 - 全文不超过 {max_chars} 个字符。
 - 只输出完整的 Markdown 正文，以 "# Memory" 开头，不要代码块。"""
-    REFLECTION_PROMPT = """你是 Alex 的记忆反思器。输入包含上下文压缩摘要、最近对话和已有经验。
+    REFLECTION_PROMPT = """你是 Alex 的记忆反思器。输入包含上下文压缩摘要、压缩前的原始对话和已有经验。
 
 请从中提炼 0-3 条跨会话仍然有价值的长期经验：用户偏好、被纠正过的做法、项目约定。
 
@@ -44,6 +44,7 @@ class DailyMemoryMiddleware(
 - 不要记录密钥、密码等敏感信息。
 - 与“已有经验”重复或语义相同的不要输出。
 - content 写清楚“怎么做 + 为什么”，不超过 300 字。
+- 摘要只是索引：用户原话里的偏好、纠正和约定以原始对话为准，摘要里没写不代表用户没说过。
 - 没有值得保留的内容时返回空数组。"""
     REFLECTION_MIN_CONFIDENCE = 0.7
     MAX_LESSONS = 40

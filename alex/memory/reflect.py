@@ -15,12 +15,20 @@ from alex.memory.models import Lesson, _LessonList, logger
 class ReflectMixin:
     """反思提炼长期经验：调度与生成。"""
 
-    def _schedule_reflection(self, agent: Agent) -> None:
-        """压缩后异步提炼经验，失败不影响当前回复。"""
+    def _schedule_reflection(
+        self, agent: Agent, pre_compression: list | None = None
+    ) -> None:
+        """压缩后异步提炼经验，失败不影响当前回复。
+
+        ``pre_compression`` 是压缩前的原始上下文：反思读原文比读压缩摘要
+        准得多，而压缩一结束原文就从 ``state.context`` 里没了。
+        """
         try:
             if self._reflection_task and not self._reflection_task.done():
                 return
-            self._reflection_task = asyncio.create_task(self._reflect(agent))
+            self._reflection_task = asyncio.create_task(
+                self._reflect(agent, pre_compression)
+            )
             self._reflection_task.add_done_callback(self._on_reflection_done)
         except Exception:
             logger.warning("Memory reflection scheduling failed", exc_info=True)
@@ -34,21 +42,28 @@ class ReflectMixin:
         if error is not None:
             logger.warning("Memory reflection failed: %s", error)
 
-    async def _reflect(self, agent: Agent) -> None:
-        """从压缩摘要和最近对话中提炼长期经验，写入 LESSONS.md。"""
+    async def _reflect(
+        self, agent: Agent, pre_compression: list | None = None
+    ) -> None:
+        """从压缩摘要和压缩前的原始对话中提炼长期经验，写入 LESSONS.md。"""
         async with self._reflection_lock:
             summary = (agent.state.summary or "").strip()
             if not summary:
                 return
 
             existing = self._read_lessons()
+            recent = (
+                self._transcript(pre_compression)
+                if pre_compression
+                else self._recent_exchanges(agent)
+            )
             payload = (
                 "Existing lessons:\n"
                 f"{existing or '(empty)'}\n\n"
                 "Compression summary:\n"
                 f"{summary[: self.MAX_INPUT_CHARS]}\n\n"
-                "Recent messages:\n"
-                f"{self._recent_exchanges(agent)}"
+                "Conversation before compaction (raw):\n"
+                f"{recent}"
             )
             response = await agent.model.generate_structured_output(
                 [
@@ -101,6 +116,39 @@ class ReflectMixin:
                 overflow = self._append_lessons(lessons)
                 if overflow:
                     await self._merge_lessons(agent)
+
+    def _transcript(self, messages: list) -> str:
+        """压缩前的原始对话：只留用户消息和它们之间的助手回复。
+
+        偏好和被纠正过的做法几乎都出现在用户自己的话里；工具调用与工具输出
+        对提炼经验没有帮助，却能占掉绝大部分字符，所以整段丢掉。超预算时从
+        最旧的开始丢，保留最近的原文。
+        """
+        lines: list[str] = []
+        for message in messages:
+            if not isinstance(message, Msg):
+                continue
+            if message.role not in {"user", "assistant"}:
+                continue
+            text = (message.get_text_content() or "").strip()
+            if not text:
+                continue
+            label = "User" if message.role == "user" else "Alex"
+            lines.append(f"**{label}:** {text[: self.MAX_MESSAGE_CHARS]}")
+
+        kept: list[str] = []
+        total = 0
+        for line in reversed(lines):
+            cost = len(line) + 2
+            if total + cost > self.MAX_INPUT_CHARS:
+                break
+            kept.append(line)
+            total += cost
+        if not kept and lines:
+            # 单条就超预算：保最近一条，至少别把整段原文丢光
+            kept = [lines[-1][: self.MAX_INPUT_CHARS]]
+        kept.reverse()
+        return "\n\n".join(kept) or "(none)"
 
     def _recent_exchanges(self, agent: Agent) -> str:
         lines: list[str] = []

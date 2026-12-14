@@ -82,6 +82,10 @@ class CoreMixin:
     ) -> None:
         await self._safe_flush(agent, "before compaction")
         before = agent.state.summary
+        # 压缩会把被压掉的消息直接从 state.context 换成保留段（框架没配
+        # offloader 时原文不落盘），反思要读原文只能在压缩前先留一份引用。
+        # 这里只是指针拷贝：不解析内容、不花 token，没真压缩时随函数结束丢弃。
+        pre_compression = list(agent.state.context)
         # 真正的压缩发生在 next_handler 里；这里在它之前按同一份
         # _prepare_model_input 量一次，才能给 UI 一个可靠的“压缩前”边界。
         before_tokens: int | None = None
@@ -109,7 +113,7 @@ class CoreMixin:
                 await self._notify_compacting(False)
         # 只有真正压缩出新摘要时才反思，截断兜底不触发
         if agent.state.summary != before:
-            self._schedule_reflection(agent)
+            self._schedule_reflection(agent, pre_compression)
             if self._on_compacted is not None:
                 after_tokens = await self._measure_context_tokens(agent)
                 try:
