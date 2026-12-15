@@ -18,15 +18,8 @@ from alex.core.images import build_user_message
 from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 from alex.core.tool_output import (
-    CARD_FAMILIES,
     FILE_TOOLS,
-    PATCH_TOOLS,
-    SHELL_TOOLS,
-    display_path,
     parse_args,
-    tool_card,
-    tool_card_brief,
-    tool_family,
     tool_summary,
     tool_text,
 )
@@ -606,7 +599,6 @@ class ReplyMixin:
                     "kind": kind,
                     "label": label,
                     "target": "",
-                    "family": tool_family(event.tool_call_name),
                 },
             )
         self._set_activity(f"Calling {event.tool_call_name}")
@@ -627,39 +619,27 @@ class ReplyMixin:
             return
 
     def _announce_tool_target(self, tool_call_id: str) -> None:
-        """参数凑齐后把目标补进运行中的工具行/卡片，每次调用只补一次。"""
+        """参数凑齐后把目标补进运行中的工具行，每次调用只补一次。"""
         name = self._tool_names.get(tool_call_id, "")
-        if tool_call_id in self._tool_briefed:
+        if name not in FILE_TOOLS or tool_call_id in self._tool_briefed:
             return
-        family = tool_family(name)
         args = parse_args(self._tool_args.get(tool_call_id, ""))
         if not args:
             return
-        payload: dict[str, Any] = {
-            "id": tool_call_id,
-            "name": name,
-            "kind": "tool",
-            "label": name,
-            "target": "",
-            "family": family,
-        }
-        if name in FILE_TOOLS:
-            target, _detail = tool_summary(name, args, workspace=workspace_path())
-            if not target:
-                return
-            payload["target"] = target
-        elif family in CARD_FAMILIES:
-            brief = tool_card_brief(name, args)
-            if not any(
-                (brief["target"], brief["args"], brief["status"])
-            ):
-                return
-            payload.update(brief)
-        else:
-            # shell / 技能 / 子代理各有自己的展示，不重复补标题
+        target, _detail = tool_summary(name, args, workspace=workspace_path())
+        if not target:
             return
         self._tool_briefed.add(tool_call_id)
-        self.emit("tool_label", payload)
+        self.emit(
+            "tool_label",
+            {
+                "id": tool_call_id,
+                "name": name,
+                "kind": "tool",
+                "label": name,
+                "target": target,
+            },
+        )
 
     def _tool_text(
         self,
@@ -686,18 +666,6 @@ class ReplyMixin:
     def _on_tool_result_start(self, event: Any, run: _ReplyRun) -> None:
         name = self._tool_names.get(event.tool_call_id, "Tool")
         self._set_activity(f"{name} running…")
-        if name in SHELL_TOOLS:
-            # 权限卡在等待阶段就可见；自动放行时这里补一张运行中的卡
-            self.emit(
-                "tool_running",
-                {
-                    "id": event.tool_call_id,
-                    "name": name,
-                    "family": "shell",
-                    "command": self._tool_arg(event.tool_call_id, "command"),
-                    "cwd": str(CONFIG.get("workspace") or workspace_path()),
-                },
-            )
 
     def _on_tool_result_end(self, event: Any, run: _ReplyRun) -> None:
         # 每次工具返回都会把结果写进上下文，顶栏跟着更新
@@ -731,16 +699,13 @@ class ReplyMixin:
             if task:
                 label = f"Subagent · {task}"
         kind = "result" if ok else "error"
-        family = tool_family(name)
-        patch = name in PATCH_TOOLS
-        shell = name in SHELL_TOOLS
-        # 文件类工具数行数、卡片族要结果预览：只有技能/内部工具不读正文
+        shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
+        # 文件类工具的计数要读结果正文（行数 / 命中数），shell 之外只在这里多读一次
         result_text = (
             self._tool_result_text(event.tool_call_id)
-            if shell or name in FILE_TOOLS or family in CARD_FAMILIES or patch
+            if shell or name in FILE_TOOLS
             else ""
         )
-        args = parse_args(self._tool_args.get(event.tool_call_id, ""))
         text = self._tool_text(
             label, name, event.tool_call_id, ok, state, elapsed, result_text
         )
@@ -774,38 +739,11 @@ class ReplyMixin:
         change_path = self._tool_arg(event.tool_call_id, "file_path") or self._tool_arg(
             event.tool_call_id, "path"
         )
-        # 卡片族与文件改动走同一份结构化记录：界面、历史、子代理页都只读它
-        card_entry: dict[str, Any] | None = None
-        if family in CARD_FAMILIES or patch:
-            card_entry = tool_card(
-                name,
-                args,
-                ok=ok,
-                state=str(state),
-                elapsed=elapsed,
-                result=result_text,
-            )
-            card_entry["call_id"] = str(event.tool_call_id or "")
-            if patch:
-                card_entry["path"] = display_path(
-                    change_path, workspace_path()
-                )
-                card_entry["target"] = card_entry["path"]
-                card_entry["has_diff"] = bool(diff_text)
-        if card_entry is not None:
-            self.history.append(
-                ("tool_card", json.dumps(card_entry, ensure_ascii=False))
-            )
-        elif not card_logged:
+        if not card_logged:
             self.history.append((kind, text))
         self._save_history()
         # shell 卡的结果由 shell_card 事件承载，tool_result 只带普通结果行
-        if card_entry is not None:
-            record = record_payload("tool_card", card_entry)
-        elif card_logged:
-            record = {}
-        else:
-            record = record_payload(kind, text)
+        record = {} if card_logged else record_payload(kind, text)
         self.emit(
             "tool_result",
             {
@@ -820,14 +758,12 @@ class ReplyMixin:
                 "text": text,
                 "diff": diff_text,
                 "path": change_path,
-                "family": family,
                 "card_logged": card_logged,
                 "command": payload.get("command", "") if payload else "",
                 "stdout": stats.get("stdout", ""),
                 "line_count": stats.get("line_count", 0),
                 "exit_code": stats.get("exit_code"),
                 "output_path": stats.get("output_path", ""),
-                **({"card": card_entry} if card_entry is not None else {}),
                 **record,
             },
         )

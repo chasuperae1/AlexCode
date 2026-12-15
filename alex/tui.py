@@ -177,9 +177,6 @@ class AlexApp(
         self._thinking_static = None
         self._thinking_started = 0.0
         self._tool_rows: dict[str, Static] = {}
-        # 工具族卡片与运行中的 shell 卡：按 call_id 原地更新，不重复追加
-        self._tool_cards: dict[str, Static] = {}
-        self._shell_running: dict[str, Static] = {}
 
         # history_reset 未携带 checkpoints 时，等紧随其后的 checkpoints 事件再补渲染
         self._history_needs_checkpoints = False

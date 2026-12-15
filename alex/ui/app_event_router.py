@@ -8,8 +8,6 @@ import time
 from alex.config import reload_config
 from alex.core.snapshots import Checkpoint
 from alex.screens.confirm import ALLOW, ALWAYS, DENY
-from alex.ui.activity import SHELL_TOOLS
-from alex.ui.cards.shell import ShellPermissionCard
 from alex.ui.constants import PROMPT_PLACEHOLDER, USER
 from alex.ui.panels import QueueCard
 from alex.ui.widgets import PromptInput
@@ -36,7 +34,6 @@ class EventRouterMixin:
         "text_delta": "_on_text_delta",
         "tool_start": "_on_tool_start",
         "tool_label": "_on_tool_label",
-        "tool_running": "_on_tool_running",
         "tool_result": "_on_tool_result",
         "retry_start": "_on_retry_start",
         "reply_end": "_on_reply_end",
@@ -265,44 +262,6 @@ class EventRouterMixin:
         row = self._tool_rows.get(tool_id)
         if row is not None:
             row.update(self._tool_run_text(live if live is not None else data))
-        card = self._tool_cards.get(tool_id) if tool_id else None
-        if card is not None:
-            # 只补标题与参数：卡片标题用的是归一化后的名字（Task / server · tool）
-            card.update_payload(
-                {
-                    key: data.get(key)
-                    for key in ("target", "args", "status", "family")
-                    if data.get(key)
-                }
-            )
-
-    def _on_tool_running(self, data: dict) -> None:
-        """shell 开始执行：没有权限卡时补一张运行中的卡，长命令不再看着像卡住。"""
-        name = str(data.get("name") or "")
-        if name not in SHELL_TOOLS or self._concise:
-            return
-        tool_id = str(data.get("id") or "")
-        if tool_id and tool_id in self._shell_running:
-            return
-        permission = getattr(self, "_permission_card", None)
-        if permission is not None and permission.tool_name.lower() == name.lower():
-            # 权限卡本来就在原地更新，重复挂卡会让同一次调用出现两张
-            return
-        payload = {
-            "tool": name,
-            "command": str(data.get("command") or ""),
-            "cwd": str(data.get("cwd") or ""),
-            "allow_always": False,
-            "readonly": True,
-        }
-        card = ShellPermissionCard(payload, self.current_theme, lambda *_args: None)
-        card.set_state("allowed")
-        try:
-            self._chat().add_widget(card)
-        except Exception:
-            return
-        if tool_id:
-            self._shell_running[tool_id] = card
 
     def _on_tool_result(self, data: dict) -> None:
         tool_id = str(data.get("id", ""))

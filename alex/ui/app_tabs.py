@@ -563,8 +563,6 @@ class TabsMixin:
         self._tool_args = {}
         self._tool_names = {}
         self._tool_rows = {}
-        self._tool_cards = {}
-        self._shell_running = {}
         self._thinking_box = None
         self._thinking_static = None
         self._concise_card = None

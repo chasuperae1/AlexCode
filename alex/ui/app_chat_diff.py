@@ -90,12 +90,6 @@ class ChatDiffMixin:
 
     def _append_shell_result_card(self, data: dict) -> None:
         """开发者模式下，没有权限卡时也给 shell 留一张带输出的完成卡。"""
-        tool_id = str(data.get("id") or "")
-        running = self._shell_running.pop(tool_id, None) if tool_id else None
-        if running is not None:
-            # 执行开始时已经挂过运行中的卡：原地转完成态，不再补第二张
-            running.finish(data)
-            return
         try:
             chat = self._chat()
         except Exception:

@@ -116,13 +116,6 @@ class SubagentMixin:
                 # 文件类工具的目标与整行文案：子页据此画出「读了什么」
                 "target": str(data.get("target") or ""),
                 "text": str(data.get("text") or ""),
-                # 工具族与结构化卡片：与主区同一张卡，结束时才有内容
-                "family": str(data.get("family") or ""),
-                **(
-                    {"card": data["card"]}
-                    if isinstance(data.get("card"), dict)
-                    else {}
-                ),
             },
         )
         self._refresh_subagent_board()
