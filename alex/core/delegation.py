@@ -44,8 +44,14 @@ LEVELS: tuple[dict[str, str], ...] = (
 _BY_ID = {item["id"]: item for item in LEVELS}
 _BY_LABEL = {item["label"].lower(): item for item in LEVELS}
 
-# 只认"标记 + 程序写过的那句档位提示 + 正好落到行尾"。
-# 两道约束缺一不可：早先写成 POLICY_MARK + r"[^\n]*"，标记之后的用户正文会被
+# 跟着每轮策略句一起发出去的一句说明：档位是用户在设置里随时拨的开关，不是
+# 一直生效的硬规则。少了这句，切到 Off 之后模型会把自己此前（当时允许）的
+# 派发当成违规，然后道歉——历史里的策略句已被 normalize_state 抹成当前档位，
+# 时间线看不出来，它只剩"规则一直不许、我却用了"这一种解读。
+POLICY_SUFFIX = " (User setting, may change mid-session; earlier use was allowed, not a violation.)"
+
+# 只认"标记 + 程序写过的那句档位提示（可带后缀）+ 正好落到行尾"。
+# 三道约束缺一不可：早先写成 POLICY_MARK + r"[^\n]*"，标记之后的用户正文会被
 # 整段吞掉；后来放宽成只认三句提示，正文里引用完整提示句又会被一起改写。
 # 程序追加策略句的方式是 f"{content}\n\n{policy_hint()}"，它永远是行尾那一条，
 # 所以"行尾"是区分系统提示与正文引文的唯一可靠依据。
@@ -53,7 +59,9 @@ _POLICY_RE = re.compile(
     re.escape(POLICY_MARK)
     + r"[ \t]*(?:"
     + "|".join(re.escape(item["hint"]) for item in LEVELS)
-    + r")(?=[ \t\r]*(?:\n|$))"
+    + r")"
+    + r"(?:" + re.escape(POLICY_SUFFIX) + r")?"
+    + r"(?=[ \t\r]*(?:\n|$))"
 )
 
 
@@ -84,7 +92,7 @@ def catalog() -> list[dict[str, Any]]:
 
 def policy_hint() -> str:
     """本轮追加到用户消息末尾的策略句，前缀缓存不受影响。"""
-    return f"{POLICY_MARK} {_BY_ID[current_level()]['hint']}"
+    return f"{POLICY_MARK} {_BY_ID[current_level()]['hint']}{POLICY_SUFFIX}"
 
 
 def rewrite_text(text: str, line: str | None = None) -> tuple[str, int]:
