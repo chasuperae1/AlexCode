@@ -525,6 +525,7 @@ class HistoryMixin:
             self._resume_meta_refresh()
         # 清空后不塞任何占位消息：聊天区应该真正空白，提示只走一次性 toast
         self.history = []
+        self._history_base = 0
         self._subagents = {}
         self._progress_state = {"text": "", "tone": "primary"}
         self.stream_text = ""
@@ -644,7 +645,8 @@ class HistoryMixin:
         卡、改动卡都不在里面，重建会把它们整批抹掉（还会截到最近 40 条）。
         ``history_start`` 是提交时那条用户消息的下标，正常情况下正好是切点。
         """
-        cut = int(getattr(checkpoint, "history_start", -1) or -1)
+        # 检查点存的是全局下标，内存历史可能已经从前面裁过一段
+        cut = int(getattr(checkpoint, "history_start", -1) or -1) - self._history_base
         if 0 <= cut < len(self.history):
             kind, text = self.history[cut]
             prompt = str(getattr(checkpoint, "prompt", "") or "").strip()
@@ -654,9 +656,12 @@ class HistoryMixin:
         return self._history_from_state(self.agent.state)
 
     def _images_from_history(self, start: int) -> list[str]:
-        """从历史中某条用户消息的 ``[image] <path>`` 行取回图片路径。"""
+        """从历史中某条用户消息的 ``[image] <path>`` 行取回图片路径。
+
+        ``start`` 是检查点里的全局下标，按内存历史的起点换算。
+        """
         try:
-            kind, text = self.history[start]
+            kind, text = self.history[start - self._history_base]
         except (IndexError, TypeError, ValueError):
             return []
         if kind != USER or not isinstance(text, str):

@@ -51,6 +51,9 @@ class CoreMixin(BootMixin):
         self.emit = emit
         self._builder = builder
         self.history: list[tuple[str, str]] = []
+        # self.history[0] 在会话全局历史里的下标。落盘只留最近 400 条，
+        # 重启后靠它把检查点里的全局下标换算回内存下标。
+        self._history_base = 0
         self.stream_text = ""
         self.thinking = ""
         self.agent = None
@@ -196,8 +199,14 @@ class CoreMixin(BootMixin):
                     text = text[:20000] + "…"
                 items.append([kind, text])
             tmp = path.with_suffix(".tmp")
+            # base 记下这一段在全局历史里的起点：检查点用的是全局下标，
+            # 重启后要能继续对上，不能因为只留 400 条就整体错位。
+            base = self._history_base + max(0, len(self.history) - len(items))
             tmp.write_text(
-                json.dumps({"version": 1, "history": items}, ensure_ascii=False),
+                json.dumps(
+                    {"version": 2, "history": items, "base": base},
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             tmp.replace(path)
@@ -221,7 +230,8 @@ class CoreMixin(BootMixin):
             {**payload, **record_payload("compaction", payload)},
         )
 
-    def _load_history(self) -> list[tuple[str, str]] | None:
+    def _load_history(self) -> tuple[list[tuple[str, str]], int] | None:
+        """读落盘历史：返回（记录, 这段记录在全局历史里的起点）。"""
         try:
             path = self._history_file()
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -235,7 +245,11 @@ class CoreMixin(BootMixin):
             if not isinstance(item, (list, tuple)) or len(item) != 2:
                 continue
             history.append((str(item[0]), str(item[1])))
-        return history
+        try:
+            base = max(0, int(data.get("base") or 0)) if isinstance(data, dict) else 0
+        except (TypeError, ValueError):
+            base = 0
+        return history, base
 
     def _restore_history(
         self, fallback: list[tuple[str, str]]
@@ -246,9 +260,10 @@ class CoreMixin(BootMixin):
         的 context 通常只有最终消息；不能再按 assistant 数量逐条比对，否则
         一有中间文本就会误判为“对不上”，把卡片历史整份丢掉。
         """
-        saved = self._load_history()
-        if not saved:
+        loaded = self._load_history()
+        if not loaded:
             return fallback
+        saved, base = loaded
         state_users = [
             text.strip() for kind, text in fallback if kind == USER
         ]
@@ -258,14 +273,19 @@ class CoreMixin(BootMixin):
         if not state_users:
             # state 没有可对齐的对话，但显示历史存在（例如杀进程时刚收尾），
             # 保留已落盘的卡片与文本。
+            self._history_base = base
             return saved
         # 落盘的显示历史里有卡片/步骤行时它是权威版本：对不上只可能是交接
         # 侧的偏差，退回 state 派生的纯文本会把 step 行整批丢掉且不可恢复。
         rich = any(kind not in (USER, ASSISTANT) for kind, _ in saved)
         if len(saved_users) < len(state_users) or saved_users[-len(state_users):] != state_users:
             if rich:
+                self._history_base = base
                 return saved
+            # state 派生的历史从 0 开始编号，和落盘检查点的全局下标对不上
+            self._history_base = 0
             return fallback
+        self._history_base = base
         return saved
 
     def _clear_history_file(self) -> None:
@@ -386,7 +406,13 @@ class CoreMixin(BootMixin):
         客户端用它换算窗口下标——两者合起来让客户端不必拿到整份历史。
         """
         total = len(self.history)
-        end = total if before is None else max(0, min(int(before), total))
+        # before / start / total 对外一律用全局下标（检查点也是全局下标），
+        # 内部按 _history_base 换算回内存下标。
+        end = (
+            total
+            if before is None
+            else max(0, min(int(before) - self._history_base, total))
+        )
         limit = max(1, min(int(limit), HISTORY_PAGE_RECORDS))
         start = end
         budget = HISTORY_PAGE_BYTES
@@ -403,9 +429,9 @@ class CoreMixin(BootMixin):
                 self._history_item(*self.history[index])
                 for index in range(start, end)
             ],
-            "start": start,
-            "end": end,
-            "total": total,
+            "start": start + self._history_base,
+            "end": end + self._history_base,
+            "total": total + self._history_base,
         }
 
     def _history_view(self) -> dict[str, Any]:

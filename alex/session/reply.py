@@ -504,7 +504,7 @@ class ReplyMixin:
         # 收尾刷新也走统一调度器：关闭时会跟着 _meta_task 一起取消并等待，
         # 不再单独 create_task 留下一个脱离生命周期管理的统计协程。
         self._refresh_meta_soon()
-        if run.before and run.store is not None:
+        if run.store is not None:
             # 检查点必须在本轮边界内记完再放行。它是唯一在本轮之外追加
             # changes 记录的地方：留在后台跑，下一轮一起步就会把上一轮的
             # changes 划进新一轮（卡片挂到别人的回合下面）。
@@ -955,6 +955,16 @@ class ReplyMixin:
         """按本轮状态记录检查点：工具改过文件时才落一次快照。"""
         stats = stats or ReplyStats()
         store, before = run.store, run.before
+        if not before and store is not None and getattr(store, "available", False):
+            # 基线还没拍完就被 stop：本轮没机会跑任何工具，现场既是 before
+            # 也是 after。补拍一次，这条消息才留得下可回滚的检查点。
+            try:
+                before = await store.snapshot()
+            except Exception:
+                before = None
+            run.before = before or run.before
+        if not before:
+            return
         context_start, history_start = run.context_start, run.history_start
         exchange_id = run.exchange_id
         if stats.mutated:
@@ -983,7 +993,8 @@ class ReplyMixin:
             before=before,
             after=after,
             context_start=context_start,
-            history_start=history_start,
+            # 检查点存全局下标：落盘历史只留最近 400 条，重启后仍能对上
+            history_start=self._history_base + history_start,
             prompt=prompt,
             images=list(run.images),
             created_at=now_label(),
