@@ -116,20 +116,32 @@ class TrackedLocalBackend(LocalBackend):
 
     async def exec_shell(
         self,
-        command: list[str],
+        command: list[str] | str,
         *,
         cwd: str | None = None,
         timeout: float | None = None,
     ) -> ExecResult:
+        options = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": cwd,
+            **_subprocess_kwargs(),
+        }
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                **_subprocess_kwargs(),
-            )
+            if isinstance(command, str):
+                # 已经是完整命令行：Windows 上交给 cmd.exe /c 解析。
+                # 走 exec 的话 list2cmdline 会把引号转义成 \"，cmd.exe
+                # 不认这种转义，带空格的路径和参数都会被拆坏。
+                process = await asyncio.create_subprocess_shell(
+                    command,
+                    **options,
+                )
+            else:
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    **options,
+                )
         except (FileNotFoundError, NotADirectoryError, OSError) as exc:
             return ExecResult(
                 exit_code=127,

@@ -57,7 +57,8 @@ Do not create a task for one trivial action; just do it.
 
 Split at independently verifiable units. Batch work that shares one file or
 one pipeline into a single task; split only when each piece needs its own
-verdict."""
+verdict. When an active rule restricts task cards (for example, only /queue
+may create them), follow the rule: create nothing in a normal turn."""
 
 
 class CompactTaskList(TaskList):
@@ -462,7 +463,9 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
             if argv:
                 exec_argv, echoed = self._argv_call(argv)
             else:
-                exec_argv = ["cmd.exe", "/d", "/s", "/c", f"chcp 65001>nul & {command}"]
+                # 完整 shell 命令行交给 cmd.exe 原样解析。走 exec 的
+                # 话 list2cmdline 会把引号转义成 \"，cmd.exe 不认。
+                exec_argv = f"chcp 65001>nul & {command}"
                 echoed = f"[command] {redact_command(command)}"
             result = await self._backend.exec_shell(
                 exec_argv,
@@ -517,7 +520,7 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
             ),
         )
 
-    def _argv_call(self, argv: list[str]) -> tuple[list[str], str]:
+    def _argv_call(self, argv: list[str]) -> tuple[list[str] | str, str]:
         """把 argv 变成可直接启动的进程参数，返回 (程序, 回显)。"""
         program = argv[0]
         resolved = shutil.which(program) or (
@@ -529,11 +532,11 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
                 "Give the full path, or use command for a shell builtin."
             )
         if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
-            # npm/pnpm 这类 shim 只能经 cmd.exe 启动；参数交给
-            # list2cmdline 引用，空格与引号不会被二次拆开。
-            inner = subprocess.list2cmdline([resolved, *argv[1:]])
-            echoed = f"[argv] {redact_command(inner)}"
-            return ["cmd.exe", "/d", "/s", "/c", inner], echoed
+            # .cmd/.bat shim 只能经 cmd.exe 启动。返回完整命令行字符串，
+            # 由 cmd.exe 原样解析：exec 会把引号转义成 \"，cmd 不认，
+            # 带空格的路径或参数会被拆坏。
+            line = subprocess.list2cmdline([resolved, *argv[1:]])
+            return line, f"[argv] {_echo_argv([resolved, *argv[1:]])}"
         final = [resolved, *argv[1:]]
         return final, f"[argv] {_echo_argv(final)}"
 
@@ -553,13 +556,20 @@ class AskUser(ToolBase):
     name: str = "AskUser"
     description: str = """Asks the user to choose from a short list of options and waits.
 
+Decide by consequence, not by ambiguity: if you can give a useful, low-risk
+reply without asking, do that instead. Ask only when the missing detail would
+change the object being acted on, the cost, what leaves the machine, or the
+scope of the change.
+
 Use it when:
 - several approaches are valid and the user's preference decides;
 - a required detail is missing (budget, scope, target file);
 - guessing would be wasteful or hard to undo.
 
 Do NOT use it for permission-style yes/no checks (they have their own prompt)
-or when the answer can be found with file or command tools.
+or when the answer can be found with file or command tools. A short or vague
+message is not a reason by itself: "test" means confirm the chat works and say
+what was not tested, not a question.
 
 Keep the question to one sentence and offer 2-6 concrete options. The user may
 pick one, pick several when multi=true, type a custom answer, or skip. If they

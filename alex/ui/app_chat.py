@@ -284,16 +284,34 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
             return
         exchange_id = getattr(widget, "exchange_id", None)
         prompt = getattr(widget, "message_text", "")
+        self.run_worker(
+            self._open_message_actions(exchange_id, prompt), exclusive=True
+        )
+
+    async def _open_message_actions(
+        self, exchange_id: int | None, prompt: str
+    ) -> None:
+        """先向会话要一份恢复计划，菜单里的条数和真正执行用的是同一份。"""
         index = None
         if exchange_id is not None:
             for position, checkpoint in enumerate(self.view.checkpoints):
                 if checkpoint.exchange_id == exchange_id:
                     index = position
                     break
-        can_revert = index is not None
+        plan = None
+        if index is not None and self.link is not None:
+            try:
+                plan = await self._rpc("plan_restore", index=index)
+            except Exception:  # 拿不到计划就让会话在写入前自己校验
+                plan = None
+        can_revert = index is not None and (
+            plan is None or bool(plan.get("ok"))
+        )
         self.push_screen(
-            MessageActionsScreen(can_revert=can_revert),
-            lambda action: self._on_message_action(action, index, prompt),
+            MessageActionsScreen(can_revert=can_revert, plan=plan),
+            lambda action: self._on_message_action(
+                action, index, prompt, plan
+            ),
         )
 
     def _on_message_action(
@@ -301,9 +319,10 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
         action: str | None,
         index: int | None,
         prompt: str,
+        plan: dict | None = None,
     ) -> None:
         if action == REVERT and index is not None:
-            self.run_worker(self._undo(index), exclusive=True)
+            self.run_worker(self._undo(index, plan), exclusive=True)
         elif action == COPY:
             try:
                 self.copy_to_clipboard(prompt)
@@ -313,18 +332,26 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
                     f"Copy failed: {exc}", severity="error", timeout=3
                 )
 
-    async def _undo(self, index: int | None = None) -> None:
+    async def _undo(
+        self,
+        index: int | None = None,
+        plan: dict | None = None,
+    ) -> None:
         self._rewinding = True
         try:
-            await self._undo_inner(index)
+            await self._undo_inner(index, plan)
         finally:
             self._rewinding = False
 
-    async def _undo_inner(self, index: int | None = None) -> None:
+    async def _undo_inner(
+        self,
+        index: int | None = None,
+        plan: dict | None = None,
+    ) -> None:
         if self.link is None:
             return
         try:
-            result = await self._rpc("undo", index=index)
+            result = await self._rpc("undo", index=index, expect=plan)
         except Exception as exc:
             self.notify(str(exc), severity="warning", timeout=5)
             return

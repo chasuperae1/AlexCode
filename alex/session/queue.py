@@ -36,7 +36,9 @@ PLAN_PROMPT = (
     "logging steps rather than outcomes — merge before answering.\n"
     "- Call TaskCreate once per task, in the order they should run. Put the "
     "acceptance in the description: what gets written, where, and what "
-    "proves it. Do not start any task now.\n\n"
+    "proves it. Do not start any task now. This request came through "
+    "/queue, so TaskCreate is expected here even if a rule reserves task "
+    "cards for /queue.\n\n"
     "Request:\n{text}"
 )
 

@@ -486,6 +486,18 @@ class ReplyMixin:
             records.append([kind, run.final_text])
         if has_stats:
             records.append(["stats", stats_payload])
+        # 检查点必须赶在 reply_end 之前落地：界面收到 reply_end 就会结算本轮、
+        # 必要时重建聊天区，这时 view.checkpoints 里若还没有这一轮，重建出来的
+        # 用户气泡拿不到 exchange_id，之后点它就只能看到「没有可用检查点」。
+        # diff 卡仍然要排在回答下方，所以这里只补检查点，changes 事件延后发。
+        checkpoint = None
+        if run.store is not None:
+            try:
+                checkpoint = await self._record_checkpoint(
+                    run, content, stats, emit_changes=False
+                )
+            except Exception:  # 检查点失败只影响 diff 卡，不阻断收尾
+                checkpoint = None
         self.emit(
             "reply_end",
             {
@@ -504,14 +516,11 @@ class ReplyMixin:
         # 收尾刷新也走统一调度器：关闭时会跟着 _meta_task 一起取消并等待，
         # 不再单独 create_task 留下一个脱离生命周期管理的统计协程。
         self._refresh_meta_soon()
-        if run.store is not None:
+        if checkpoint is not None:
             # 检查点必须在本轮边界内记完再放行。它是唯一在本轮之外追加
             # changes 记录的地方：留在后台跑，下一轮一起步就会把上一轮的
             # changes 划进新一轮（卡片挂到别人的回合下面）。
-            try:
-                await self._record_checkpoint(run, content, stats)
-            except Exception:  # 检查点失败只影响 diff 卡，不阻断收尾
-                pass
+            self._emit_changes_card(checkpoint)
         if not run.interrupted:
             # 压缩挪到轮末：这时上一轮的前缀刚写进缓存，摘要请求基本全命中；
             # 留在轮首做的话，摘要 + 压缩后的新前缀都要重新预热。
@@ -951,7 +960,9 @@ class ReplyMixin:
         run: _ReplyRun,
         prompt: str,
         stats: ReplyStats | None = None,
-    ) -> None:
+        *,
+        emit_changes: bool = True,
+    ) -> Checkpoint | None:
         """按本轮状态记录检查点：工具改过文件时才落一次快照。"""
         stats = stats or ReplyStats()
         store, before = run.store, run.before
@@ -964,16 +975,16 @@ class ReplyMixin:
                 before = None
             run.before = before or run.before
         if not before:
-            return
+            return None
         context_start, history_start = run.context_start, run.history_start
         exchange_id = run.exchange_id
         if stats.mutated:
             try:
                 after = await store.snapshot()
             except Exception:
-                return
+                return None
             if not after:
-                return
+                return None
             try:
                 files = await store.changed_files(before, after)
             except Exception:
@@ -1011,23 +1022,30 @@ class ReplyMixin:
         try:
             checkpoints = await store.add_checkpoint(checkpoint)
         except Exception:
+            return None
+        if store is not self._snapshots or self._revert is not None:
+            return None
+        self._checkpoints = checkpoints
+        self.emit(
+            "checkpoints",
+            {"checkpoints": [asdict(item) for item in self._checkpoints]},
+        )
+        if emit_changes:
+            self._emit_changes_card(checkpoint)
+        return checkpoint
+
+    def _emit_changes_card(self, checkpoint: Checkpoint) -> None:
+        """本轮动过文件时补一张 diff 卡：事件带完整检查点，历史只留索引。
+
+        单独抽出来是为了让它排在 reply_end 之后：检查点本身要在 reply_end
+        之前发（界面结算时要靠它认领用户气泡），但 diff 卡必须挂在回答下方。
+        """
+        if not checkpoint.files:
             return
-        if store is self._snapshots and self._revert is None:
-            self._checkpoints = checkpoints
-            self.emit(
-                "checkpoints",
-                {"checkpoints": [asdict(item) for item in self._checkpoints]},
-            )
-            if checkpoint.files:
-                # 事件带完整 checkpoint 供实时挂卡；历史只留索引，
-                # diff 正文由 get_diff 按需取，不塞进 history。
-                payload = {"checkpoint": asdict(checkpoint)}
-                index = {"checkpoint": checkpoint_index(checkpoint)}
-                self.history.append(
-                    ("changes", json.dumps(index, ensure_ascii=False))
-                )
-                self._save_history()
-                self.emit(
-                    "changes",
-                    {**payload, **record_payload("changes", index)},
-                )
+        # 事件带完整 checkpoint 供实时挂卡；历史只留索引，
+        # diff 正文由 get_diff 按需取，不塞进 history。
+        payload = {"checkpoint": asdict(checkpoint)}
+        index = {"checkpoint": checkpoint_index(checkpoint)}
+        self.history.append(("changes", json.dumps(index, ensure_ascii=False)))
+        self._save_history()
+        self.emit("changes", {**payload, **record_payload("changes", index)})

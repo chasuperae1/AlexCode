@@ -547,7 +547,11 @@ class HistoryMixin:
         await self._update_meta()
         self._notice("Session cleared", timeout=2)
 
-    async def undo(self, index: int | None = None) -> dict[str, Any]:
+    async def undo(
+        self,
+        index: int | None = None,
+        expect: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.agent is None or self._snapshots is None:
             raise SessionError("not_ready", "snapshots are not available")
         if self._turn_open():
@@ -564,6 +568,25 @@ class HistoryMixin:
         if index >= len(self._checkpoints):
             raise SessionError("not_ready", "Invalid checkpoint")
         checkpoint = self._checkpoints[index]
+        # 写盘前先把切点定下来：对不上就整轮中止，文件和历史一个字节都不动。
+        plan = self._restore_plan(index)
+        if not plan["ok"]:
+            raise SessionError(
+                "conflict",
+                str(plan.get("reason") or "Checkpoint does not match the history"),
+            )
+        if expect:
+            # 预览与执行之间历史被改过（新消息、撤销、清空）就重算后放弃
+            if (
+                not bool(expect.get("ok"))
+                or int(expect.get("kept", -1)) != plan["kept"]
+                or int(expect.get("history_len", -1)) != plan["history_len"]
+            ):
+                raise SessionError(
+                    "conflict",
+                    "The conversation changed since the preview; restore aborted",
+                )
+        cut = plan["kept"]
         # 先取图片：下面会把 history 截断重建，之后就查不到这条用户消息了
         image_paths = list(getattr(checkpoint, "images", []) or [])
         if not image_paths:
@@ -615,7 +638,8 @@ class HistoryMixin:
 
         save_state(self.agent.state)
 
-        self.history = self._cut_history(checkpoint)
+        # 只切显示历史，保留这一轮之前的卡片与步骤行
+        self.history = self.history[:cut]
         self._save_history()
         self._subagents = {}
         self._revert["index"] = index
@@ -634,26 +658,66 @@ class HistoryMixin:
             "index": index,
             "files": len(files),
             "prompt": checkpoint.prompt,
+            "kept": plan["kept"],
+            "removed": plan["removed"],
             # 图片路径跟着检查点一起还原，否则重发时消息里只剩文字
             "images": image_paths,
         }
 
-    def _cut_history(self, checkpoint: Checkpoint) -> list[tuple[str, str]]:
-        """撤销后保留的显示历史：只裁掉这条用户消息及其之后的部分。
+    def plan_restore(self, index: int | None = None) -> dict[str, Any]:
+        """恢复预览：只算计划，不碰文件和历史。界面先看它再决定要不要撤销。"""
+        if not self._checkpoints:
+            raise SessionError("not_ready", "No checkpoints yet")
+        if index is None:
+            index = len(self._checkpoints) - 1
+        if index < 0 or index >= len(self._checkpoints):
+            raise SessionError("not_ready", "Invalid checkpoint")
+        return self._restore_plan(int(index))
+
+    def _restore_plan(self, index: int) -> dict[str, Any]:
+        """定位目标消息并算出保留 / 移除条数；对不上就明说，不猜切点。"""
+        checkpoint = self._checkpoints[index]
+        cut = self._restore_cut(checkpoint)
+        total = len(self.history)
+        if cut is None:
+            return {
+                "ok": False,
+                "index": index,
+                "prompt": checkpoint.prompt,
+                "reason": (
+                    "This checkpoint no longer lines up with the conversation "
+                    "history, so restore does not know where to cut"
+                ),
+                "kept": 0,
+                "removed": 0,
+                "history_len": total,
+            }
+        return {
+            "ok": True,
+            "index": index,
+            "prompt": checkpoint.prompt,
+            "kept": cut,
+            "removed": total - cut,
+            "history_len": total,
+        }
+
+    def _restore_cut(self, checkpoint: Checkpoint) -> int | None:
+        """这条用户消息在显示历史里的下标；对不上返回 None。
 
         不能按 agent state 重建：state 里只有最终问答，思考、工具行、shell
         卡、改动卡都不在里面，重建会把它们整批抹掉（还会截到最近 40 条）。
-        ``history_start`` 是提交时那条用户消息的下标，正常情况下正好是切点。
+        ``history_start`` 是提交时那条用户消息的全局下标。
         """
-        # 检查点存的是全局下标，内存历史可能已经从前面裁过一段
         cut = int(getattr(checkpoint, "history_start", -1) or -1) - self._history_base
-        if 0 <= cut < len(self.history):
-            kind, text = self.history[cut]
-            prompt = str(getattr(checkpoint, "prompt", "") or "").strip()
-            # 只有切点确实对得上那条用户消息才按显示历史裁，否则退回旧行为
-            if kind == USER and (not prompt or prompt in str(text)):
-                return self.history[:cut]
-        return self._history_from_state(self.agent.state)
+        if not 0 <= cut < len(self.history):
+            return None
+        kind, text = self.history[cut]
+        prompt = str(getattr(checkpoint, "prompt", "") or "").strip()
+        if kind != USER:
+            return None
+        if prompt and prompt not in str(text):
+            return None
+        return cut
 
     def _images_from_history(self, start: int) -> list[str]:
         """从历史中某条用户消息的 ``[image] <path>`` 行取回图片路径。

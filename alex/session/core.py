@@ -765,6 +765,9 @@ class CoreMixin(BootMixin):
         self._reply_task = asyncio.create_task(
             self._reply(text, history_start, exchange_id, paths)
         )
+        # 让这一轮先跑起来：否则紧接着的 stop 会取消一个还没执行的任务，
+        # 收尾（写历史、记检查点）根本没机会跑，这条消息就没有可回滚的检查点。
+        await asyncio.sleep(0)
         return exchange_id
 
     async def _wait_ready(self, timeout: float = 180.0) -> None:

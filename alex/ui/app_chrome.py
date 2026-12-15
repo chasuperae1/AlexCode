@@ -410,6 +410,28 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             return
         self.notify(f"Sub-agent policy: {result['label']}", timeout=3)
 
+    def _model_state_note(self, result: dict) -> str:
+        """把「写盘 / 进程已加载 / 联网已验证」分开讲。
+
+        没有真发过请求就只说未测试：配置能读、JSON 合法都不等于连得上。
+        """
+        written = bool(result.get("written"))
+        loaded = bool(result.get("loaded"))
+        verified = result.get("verified")
+        if verified is True:
+            network = "network verified"
+        elif verified is False:
+            network = "network check failed"
+        else:
+            network = "network not tested"
+        if loaded and written:
+            return f"saved & loaded · {network}"
+        if loaded:
+            return f"loaded · {network}"
+        if written:
+            return f"saved · not loaded · {network}"
+        return f"state unknown · {network}"
+
     async def _switch_model(
         self, name: str, reasoning_level: str | None = None
     ) -> None:
@@ -426,10 +448,11 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             return
         effort = result.get("reasoning")
         suffix = f" · {effort}" if effort else ""
+        note = self._model_state_note(result)
         if result.get("changed"):
-            self.notify(f"Switched to {name}{suffix}", timeout=4)
+            self.notify(f"Switched to {name}{suffix} · {note}", timeout=4)
         else:
-            self.notify(f"Already using {name}{suffix}", timeout=2)
+            self.notify(f"Already using {name}{suffix} · {note}", timeout=2)
 
     async def _open_submodel_picker(self) -> None:
         """子代理单独的模型；第一行是“跟主模型一样”。"""
@@ -525,13 +548,23 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             )
             return
         if result.get("inherited"):
-            self.notify("Sub-agent model: same as main model", timeout=4)
+            self.notify(
+                f"Sub-agent model: same as main model · "
+                f"{self._model_state_note(result)}",
+                timeout=4,
+            )
             return
         suffix = f" · {result['reasoning']}" if result.get("reasoning") else ""
+        note = self._model_state_note(result)
         if result.get("changed"):
-            self.notify(f"Sub-agent model: {result['model']}{suffix}", timeout=4)
+            self.notify(
+                f"Sub-agent model: {result['model']}{suffix} · {note}", timeout=4
+            )
         else:
-            self.notify(f"Sub-agent already on {result['model']}{suffix}", timeout=2)
+            self.notify(
+                f"Sub-agent already on {result['model']}{suffix} · {note}",
+                timeout=2,
+            )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """命令面板打开时才接管方向键、回车和 Tab。"""

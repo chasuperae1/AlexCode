@@ -112,6 +112,11 @@ class WorkspaceMixin:
                 "mcp_servers": len(self.mcps),
                 "mcp_failed": [item.name for item in last_failures()],
                 "model": CONFIG["model"]["name"],
+                # 三种状态分开报：这次只读了盘并装配运行时，没写配置，
+                # 也没发过联网请求去验证密钥/端点。
+                "written": False,
+                "loaded": True,
+                "verified": None,
             }
         finally:
             self._resume_meta_refresh()
@@ -348,6 +353,9 @@ class WorkspaceMixin:
                 "changed": False,
                 "reasoning": None,
                 "inherited": True,
+                "written": False,
+                "loaded": True,
+                "verified": None,
             }
         if not inherit and current_cfg is not None:
             current_level = reasoning.current_level(current_cfg)
@@ -360,6 +368,9 @@ class WorkspaceMixin:
                     "changed": False,
                     "reasoning": current_level,
                     "inherited": False,
+                    "written": False,
+                    "loaded": True,
+                    "verified": None,
                 }
         if self._busy:
             raise SessionError("busy", "a reply is still running")
@@ -404,6 +415,9 @@ class WorkspaceMixin:
                 "changed": True,
                 "reasoning": level,
                 "inherited": inherit,
+                "written": True,
+                "loaded": True,
+                "verified": None,
             }
         finally:
             self._resume_meta_refresh()
@@ -436,7 +450,14 @@ class WorkspaceMixin:
         if name == CONFIG["model"]["name"]:
             current = reasoning.current_level(CONFIG["model"])
             if reasoning_level is None or reasoning_level == current:
-                return {"model": name, "changed": False, "reasoning": current}
+                return {
+                    "model": name,
+                    "changed": False,
+                    "reasoning": current,
+                    "written": False,
+                    "loaded": True,
+                    "verified": None,
+                }
         if self._busy:
             raise SessionError("busy", "a reply is still running")
 
@@ -478,7 +499,15 @@ class WorkspaceMixin:
         try:
             await self._update_meta()
             refreshed = True
-            return {"model": name, "changed": True, "reasoning": level}
+            return {
+                "model": name,
+                "changed": True,
+                "reasoning": level,
+                # 配置已落盘、运行时已装配；联网是否可用没有观测，保持未知。
+                "written": True,
+                "loaded": True,
+                "verified": None,
+            }
         finally:
             self._resume_meta_refresh()
             if not refreshed:

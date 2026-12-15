@@ -58,23 +58,40 @@ class MessageActionsScreen(OptionListModal):
     }
     """
 
-    def __init__(self, *, can_revert: bool) -> None:
+    def __init__(
+        self,
+        *,
+        can_revert: bool,
+        plan: dict | None = None,
+    ) -> None:
         super().__init__()
         self._can_revert = can_revert
+        self._plan = plan or {}
 
     def compose(self) -> ComposeResult:
         with Vertical(id="message-actions"):
             yield Static("Restore to this message", id="message-actions-title")
             if self._can_revert:
+                kept = self._plan.get("kept")
+                removed = self._plan.get("removed")
+                counts = (
+                    f"Keeps {kept} earlier record(s), removes {removed} from "
+                    "this message on. "
+                    if isinstance(kept, int) and isinstance(removed, int)
+                    else ""
+                )
                 yield Static(
-                    "Files return to the state before this message was sent; "
-                    "this message and everything after it are removed from the "
-                    "conversation. Its text goes back into the prompt.",
+                    counts
+                    + "Files return to the state before this message was sent; "
+                    "its text goes back into the prompt.",
                     id="message-actions-note",
                 )
             else:
+                reason = str(self._plan.get("reason") or "").strip()
                 yield Static(
-                    "No checkpoint is available for this message.",
+                    f"Restore is unavailable: {reason}"
+                    if reason
+                    else "No checkpoint is available for this message.",
                     id="message-actions-note",
                 )
             yield OptionList(id="message-actions-list")

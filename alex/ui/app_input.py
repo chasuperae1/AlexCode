@@ -321,10 +321,11 @@ class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
             return
         failed = result.get("mcp_failed") or []
         suffix = f" · failed: {', '.join(failed)}" if failed else ""
+        note = self._model_state_note(result)
         self.notify(
             f"Reloaded: {result.get('mcp_servers', 0)} MCP server(s) · "
-            f"model {result.get('model', '?')}{suffix}",
-            timeout=3,
+            f"model {result.get('model', '?')} · {note}{suffix}",
+            timeout=4,
         )
 
     async def _compact_context(self) -> None:
