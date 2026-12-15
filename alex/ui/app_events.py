@@ -33,6 +33,17 @@ def permission_card_class(tool_name: str):
     return _permission_card_class(tool_name)
 
 
+def _shell_command(payload: dict) -> str:
+    """从权限请求里取命令正文：``command`` 优先，其次 ``detail`` 的 command 前缀。"""
+    command = str(payload.get("command") or "").strip()
+    if command:
+        return command
+    detail = str(payload.get("detail") or "").strip()
+    if detail.startswith("command: "):
+        return detail[len("command: ") :].strip()
+    return detail
+
+
 class EventsMixin(EventRouterMixin, HistoryMixin):
     """事件分发入口：路由、快照、确认与历史回放通过组合提供。"""
 
@@ -776,7 +787,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 summary = self._concise_card_widget()
                 if summary is not None and str(payload.get("tool") or "") in SHELL_TOOLS:
                     tool = str(payload.get("tool") or "")
-                    summary.ensure_shell(tool)
+                    # 命令正文进 Cmd 子卡的标题，elevated 卡关掉后仍能看到跑了什么
+                    summary.ensure_shell(tool, _shell_command(payload))
                     summary.wait_shell(tool)
             choice = await future
         except asyncio.CancelledError:

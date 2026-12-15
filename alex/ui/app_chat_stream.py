@@ -295,13 +295,26 @@ class ChatStreamMixin:
                         lines=int(data.get("line_count", 0) or 0),
                         exit_code=data.get("exit_code"),
                         call_id=tool_id,
+                        command=str(data.get("command") or ""),
+                        stdout=str(data.get("stdout") or ""),
                     )
                     if skill:
                         card.add_skill(skill, size, elapsed)
                 elif skill:
                     card.add_skill(skill, size, elapsed)
                 else:
-                    card.add_tool(name, ok, str(data.get("text", "")))
+                    # Edit / Write 的目标由随后的 diff 卡承载，这里不重复写路径
+                    target = (
+                        "" if name in {"Edit", "Write"} else str(data.get("path") or "")
+                    )
+                    card.add_tool(
+                        name,
+                        ok,
+                        str(data.get("text", "")),
+                        call_id=tool_id,
+                        detail=str(data.get("stdout") or ""),
+                        target=target,
+                    )
             if tool_id:
                 self._tool_rows.pop(tool_id, None)
             return

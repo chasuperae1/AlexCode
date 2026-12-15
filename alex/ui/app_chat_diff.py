@@ -78,8 +78,6 @@ class ChatDiffMixin:
             additions = sum(item.additions for item in files)
             deletions = sum(item.deletions for item in files)
             path = files[0].path or str(data.get("path") or "") or "(unknown)"
-            if len(files) > 1:
-                path = f"{path}  +{len(files) - 1} more"
             card_concise = self._concise_card_widget()
             if card_concise is not None:
                 card_concise.add_diff(path, additions, deletions, len(files))
