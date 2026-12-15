@@ -149,7 +149,7 @@ class ChatStreamMixin:
             if text:
                 card = self._concise_card_widget()
                 if card is not None:
-                    card.add_thinking(len(text), count_step=True)
+                    card.add_thinking(len(text), count_step=True, text=text)
             self._thinking_box = None
             self._thinking_static = None
             return

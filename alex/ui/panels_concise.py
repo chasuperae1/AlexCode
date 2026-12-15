@@ -37,6 +37,10 @@ _FAILED_WORDS = frozenset({"done", "failed", "error", "success"})
 
 # 单张子卡展开后的正文行数上限
 _MAX_BODY_LINES = 14
+# thinking 子卡最多留这么多行原文，够回看即可，不必塞满整段思考
+_MAX_THINK_LINES = 40
+# Changes 子卡最多记这么多条文件路径
+_MAX_CHANGES_FILES = 60
 # 只保留最近的这么多条，避免超长会话把控件数堆爆
 _MAX_STEPS = 400
 
@@ -107,7 +111,7 @@ class _Step:
 
     @property
     def expandable(self) -> bool:
-        return bool(self.detail or self.children) and self.kind != _KIND_THINK
+        return bool(self.detail or self.children)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -161,7 +165,7 @@ class ConciseStep(Vertical):
         height: auto;
         margin: 0;
         padding: 0 1 0 0;
-        background: $surface;
+        background: transparent;
         border-left: solid $secondary;
     }
     ConciseStep.kind-think { border-left: solid $secondary 45%; }
@@ -169,14 +173,12 @@ class ConciseStep(Vertical):
     ConciseStep.kind-cmd { border-left: solid $accent; }
     ConciseStep.kind-diff { border-left: solid $success; }
     ConciseStep.kind-summary { border-left: solid $success 55%; }
-    ConciseStep:focus {
-        background: $boost;
-    }
+    ConciseStep:hover { border-left: solid $primary; }
+    ConciseStep:focus { border-left: solid $primary; }
     ConciseStep .cs-head {
         height: 1;
         width: 1fr;
     }
-    ConciseStep .cs-head:hover { background: $boost; }
     ConciseStep .cs-seq {
         width: 3;
         height: 1;
@@ -207,7 +209,7 @@ class ConciseStep(Vertical):
         color: $foreground;
     }
     ConciseStep.-open .cs-body { display: block; }
-    ConciseStep.-failed { background: $error 12%; }
+    ConciseStep.-failed { border-left: solid $error; }
     """
 
     def __init__(self, step: _Step, seq: int, theme, owner, **kwargs) -> None:
@@ -348,7 +350,10 @@ class ConciseStep(Vertical):
         for index, line in enumerate(lines):
             if index:
                 text.append("\n")
-            if line.startswith("+") or line.startswith("+++"):
+            if step.kind == _KIND_THINK:
+                # 思考原文按正文色弱化显示，不套用 diff / exit 的高亮规则
+                text.append(line, style=theme.secondary)
+            elif line.startswith("+") or line.startswith("+++"):
                 text.append(line, style=theme.success)
             elif line.startswith("-") and not line.startswith("---"):
                 text.append(line, style=theme.error)
@@ -557,14 +562,19 @@ class ConciseSummary(Vertical):
         self._activity = activity
         self._refresh()
 
-    def add_thinking(self, chars: int, *, count_step: bool = False) -> None:
+    def add_thinking(
+        self, chars: int, *, count_step: bool = False, text: str = ""
+    ) -> None:
         chars = max(0, int(chars))
         if count_step:
             self._steps_count += 1
+        body = _tail_lines(text, limit=_MAX_THINK_LINES)
         last = self._records[-1] if self._records else None
         if last is not None and last.kind == _KIND_THINK:
             last.segments += 1
             last.chars += chars
+            if body:
+                last.detail = (last.detail + body)[-_MAX_THINK_LINES:]
             self._touch(last)
         else:
             self._append(
@@ -573,6 +583,7 @@ class ConciseSummary(Vertical):
                     tool="Thinking",
                     segments=1,
                     chars=chars,
+                    detail=body,
                 )
             )
         self._refresh()
@@ -652,8 +663,14 @@ class ConciseSummary(Vertical):
         self._stop_timer()
         self._refresh()
 
-    def set_changes(self, files: int, additions: int, deletions: int) -> None:
-        """整轮改动汇总：固定排在子卡列表最后一张。"""
+    def set_changes(
+        self,
+        files: int,
+        additions: int,
+        deletions: int,
+        paths: list[str] | None = None,
+    ) -> None:
+        """整轮改动汇总：固定排在子卡列表最后一张，展开能看到改了哪些文件。"""
         summary = _Step(
             kind=_KIND_SUMMARY,
             tool="Changes",
@@ -663,6 +680,10 @@ class ConciseSummary(Vertical):
             ),
             ok=True,
             state="done",
+            detail=[
+                shorten_target(str(path), 72)
+                for path in list(paths or [])[:_MAX_CHANGES_FILES]
+            ],
         )
         self._summary = summary
         if self.is_mounted:
@@ -1014,7 +1035,7 @@ class ConciseSummary(Vertical):
             title.append(f"{frame} ", style=f"bold {theme.primary}")
         title.append(
             f"{self._steps_count} step{'s' if self._steps_count != 1 else ''} ",
-            style=f"bold {theme.background} on {theme.primary}",
+            style=f"bold {theme.primary}",
         )
         has_steps = bool(self._records) or self._summary is not None
         marker = ("▾ " if not self._collapsed else "▸ ") if has_steps else ""

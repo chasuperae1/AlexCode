@@ -40,6 +40,7 @@ class ChatDiffMixin:
                     len(checkpoint.files),
                     checkpoint.additions,
                     checkpoint.deletions,
+                    checkpoint.files,
                 )
                 return
         card = InlineDiffCard(checkpoint, self.current_theme)

@@ -1598,7 +1598,9 @@ class HistoryMixin:
                 card.add_shell_record(data)
                 continue
             if record_kind == "think":
-                card.add_thinking(len(record_content), count_step=True)
+                card.add_thinking(
+                    len(record_content), count_step=True, text=record_content
+                )
                 continue
             ok = record_kind == "result"
             parsed = _parse_skill_record(record_content) if ok else None
@@ -1637,6 +1639,7 @@ class HistoryMixin:
                     len(checkpoint.files),
                     checkpoint.additions,
                     checkpoint.deletions,
+                    checkpoint.files,
                 )
         return card
 
