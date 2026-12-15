@@ -387,6 +387,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         from agentscope.message import Msg
 
         from alex.core.tool_output import (
+            CARD_FAMILIES,
             FILE_TOOLS,
             PATCH_TOOLS,
             SHELL_TOOLS,
@@ -397,6 +398,9 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             read_before,
             result_text,
             shell_summary,
+            tool_card,
+            tool_card_brief,
+            tool_family,
             tool_summary,
             tool_text,
         )
@@ -474,26 +478,34 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         def announce_target(tool_call_id: str) -> None:
             """参数拼齐后把目标补进运行中的那一行：子页也能看到读了什么。"""
             name = tool_names.get(tool_call_id, "")
-            if name not in FILE_TOOLS or tool_call_id in tool_briefed:
+            if tool_call_id in tool_briefed:
                 return
             args = parse_args(tool_args.get(tool_call_id, ""))
             if not args:
                 return
-            target, _detail = tool_summary(name, args, workspace=workspace)
-            if not target:
+            family = tool_family(name)
+            payload: dict[str, Any] = {
+                "call_id": tool_call_id,
+                "name": name,
+                "phase": "label",
+                "state": "running",
+                "elapsed": 0.0,
+                "family": family,
+            }
+            if name in FILE_TOOLS:
+                target, _detail = tool_summary(name, args, workspace=workspace)
+                if not target:
+                    return
+                payload["target"] = target
+            elif family in CARD_FAMILIES:
+                brief = tool_card_brief(name, args)
+                if not any((brief["target"], brief["args"], brief["status"])):
+                    return
+                payload.update(brief)
+            else:
                 return
             tool_briefed.add(tool_call_id)
-            emit(
-                "subagent_tool",
-                {
-                    "call_id": tool_call_id,
-                    "name": name,
-                    "phase": "label",
-                    "state": "running",
-                    "elapsed": 0.0,
-                    "target": target,
-                },
-            )
+            emit("subagent_tool", payload)
 
         def handle(event: Any) -> None:
             nonlocal steps
@@ -521,6 +533,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                         "phase": "start",
                         "state": "running",
                         "elapsed": 0.0,
+                        "family": tool_family(event.tool_call_name),
                     },
                 )
             elif isinstance(event, ToolResultEndEvent):
@@ -532,6 +545,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                 ok = str(state) == "success"
                 args = parse_args(tool_args.pop(event.tool_call_id, ""))
                 tool_briefed.discard(event.tool_call_id)
+                family = tool_family(name)
                 payload: dict[str, Any] = {
                     "call_id": event.tool_call_id,
                     "name": name,
@@ -539,8 +553,28 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                     "state": str(state),
                     "elapsed": elapsed,
                     "ok": ok,
+                    "family": family,
                 }
                 text = result_text(getattr(agent.state, "context", None), event.tool_call_id)
+                if family in CARD_FAMILIES or name in PATCH_TOOLS:
+                    # 子页与主区同一张卡片：结构化字段一次给全
+                    entry = tool_card(
+                        name,
+                        args,
+                        ok=ok,
+                        state=str(state),
+                        elapsed=elapsed,
+                        result=text,
+                    )
+                    entry["call_id"] = str(event.tool_call_id or "")
+                    if name in PATCH_TOOLS:
+                        path = str(
+                            args.get("file_path") or args.get("path") or ""
+                        ).strip()
+                        entry["path"] = path
+                        entry["target"] = path
+                        entry["has_diff"] = False
+                    payload["card"] = entry
                 if name in FILE_TOOLS:
                     # 与主区同一份文案：路径与行段、/pattern/ 与命中数写在行里
                     payload["text"] = tool_text(
@@ -566,6 +600,9 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                         payload["path"] = str(
                             args.get("file_path") or args.get("path") or ""
                         ).strip()
+                    card = payload.get("card")
+                    if isinstance(card, dict):
+                        card["has_diff"] = bool(diff)
                 if not ok and text:
                     # 失败原因单独带出：普通工具行之外还能看一行错因
                     payload["error"] = text.strip()[:400]

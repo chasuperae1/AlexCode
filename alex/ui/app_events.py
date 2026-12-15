@@ -1130,6 +1130,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self._thinking_static = None
         self._thinking_started = 0.0
         self._tool_rows.clear()
+        self._tool_cards.clear()
+        self._shell_running.clear()
         self._live_runs.clear()
         self._refresh_task_status()
         self._set_activity("")

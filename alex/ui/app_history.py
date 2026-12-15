@@ -23,7 +23,7 @@ from alex.ui.chat_window import (
 )
 from alex.ui.panels import ChatLog, ConciseSummary
 from alex.ui.panels_chat import WindowEdge
-from alex.ui.cards import ShellPermissionCard
+from alex.ui.cards import ShellPermissionCard, ToolFamilyCard
 from alex.ui.widgets import InlineDiffCard, ToolDiffCard
 
 
@@ -1225,6 +1225,8 @@ class HistoryMixin:
         self._thinking_static = None
         self._thinking_started = 0.0
         self._tool_rows = {}
+        self._tool_cards = {}
+        self._shell_running = {}
         self._reset_subagent_view()
 
     def _build_history(
@@ -1261,6 +1263,8 @@ class HistoryMixin:
                 self._history_verifier_text_entry(build, content)
             elif kind == "subagent":
                 self._history_subagent_entry(build, content)
+            elif kind == "tool_card":
+                self._history_tool_card_entry(build, kind, content)
             elif kind in DEBUG_KINDS:
                 self._history_debug_entry(build, kind, content)
             elif kind == USER:
@@ -1464,11 +1468,36 @@ class HistoryMixin:
     def _history_tool_card_entry(
         self, build: _HistoryBuild, kind: str, content: str
     ) -> None:
+        """工具卡片：开发者模式还原同一张卡；文件改动成功时换成 diff 卡。"""
+        entry: dict | None = None
+        if kind == "tool_card":
+            try:
+                data = json.loads(content)
+            except (TypeError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
+            entry = data
+        if build.concise:
+            if entry is not None:
+                build.pending.append(("tool_card", content))
+            return
+        if entry is not None:
+            family = str(entry.get("family") or "")
+            if family != "file_change":
+                build.widgets.append(ToolFamilyCard(entry, build.theme))
+                return
+            if not entry.get("ok"):
+                build.widgets.append(ToolFamilyCard(entry, build.theme))
+                return
+            if not entry.get("has_diff"):
+                return
+        # 成功的文件改动：路径与增删由本轮的 diff 卡承载，不再单独留一行
+        legacy = kind == "result" and content.startswith(("Write done", "Edit done"))
         if (
-            kind != "result"
-            or build.current_exchange is None
+            build.current_exchange is None
             or build.current_exchange in build.tool_card_done
-            or not content.startswith(("Write done", "Edit done"))
+            or (entry is None and not legacy)
         ):
             return
         checkpoint = self._checkpoint_for(build.current_exchange)
@@ -1600,6 +1629,25 @@ class HistoryMixin:
             if record_kind == "think":
                 card.add_thinking(len(record_content), count_step=True)
                 continue
+            if record_kind == "tool_card":
+                try:
+                    entry = json.loads(record_content)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "Tool")
+                ok = bool(entry.get("ok"))
+                seconds = float(entry.get("elapsed") or 0.0)
+                card.step()
+                card.add_tool(
+                    name,
+                    ok,
+                    f"{name} {'done' if ok else 'failed'} · {seconds:.1f}s",
+                    call_id=str(entry.get("call_id") or ""),
+                    target=str(entry.get("target") or ""),
+                )
+                continue
             ok = record_kind == "result"
             parsed = _parse_skill_record(record_content) if ok else None
             if parsed is not None:
@@ -1696,6 +1744,8 @@ class HistoryMixin:
         self._thinking_static = None
         self._thinking_started = 0.0
         self._tool_rows = {}
+        self._tool_cards = {}
+        self._shell_running = {}
         if not live:
             # 旧窗口里没有当前回合：思考、运行中的工具行、流式正文都不挂。
             return

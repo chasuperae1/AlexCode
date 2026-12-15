@@ -19,6 +19,27 @@ PATCH_TOOLS = {"Write", "Edit"}
 SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
 # 有明确“目标”的文件类工具：工具行要写清读了什么、搜了什么
 FILE_TOOLS = frozenset({"Read", "Grep", "Glob", "LS"})
+# 需要单独出卡片的工具族：内置工具按族归一，其余落到 generic 兜底
+TASK_TOOLS = frozenset({"TaskCreate", "TaskUpdate", "TaskGet", "TaskList"})
+SEARCH_TOOLS = frozenset({"WebSearch"})
+SECRET_TOOLS = frozenset({"ListSecrets", "RequestSecret"})
+CARD_FAMILIES = frozenset({"task", "search", "mcp", "secret", "generic"})
+# 卡片图标：与设计稿一致的占位字符
+FAMILY_ICONS = {
+    "task": "▣",
+    "search": "⌕",
+    "mcp": "◈",
+    "secret": "⚿",
+    "generic": "▸",
+    "file_change": "▤",
+}
+# 折叠态一行、展开态限量的统一预算
+CARD_TARGET_MAX = 72
+CARD_ARG_ROWS = 4
+CARD_ARG_LINES = 2
+CARD_RESULT_LINES = 8
+CARD_RESULT_CHARS = 1200
+CARD_HITS = 6
 
 
 def block_text(value: Any) -> str:
@@ -132,13 +153,52 @@ def change_diff(name: str, args: dict, before: tuple[str, str] | None) -> str:
     return text_diff(path, base, after)
 
 
+def mcp_parts(name: str) -> tuple[str, str]:
+    """``mcp__server__tool`` → (server, tool)；不是 MCP 名字就原样放回来。"""
+    parts = str(name or "").split("__", 2)
+    if len(parts) < 3:
+        return "mcp", str(name or "")
+    return parts[1] or "mcp", parts[2] or str(name)
+
+
+def tool_family(name: str) -> str:
+    """工具名 → 展示族。卡片只覆盖其中一部分，其余沿用原来的单行。"""
+    name = str(name or "")
+    if name.startswith("mcp__"):
+        return "mcp"
+    if name in TASK_TOOLS:
+        return "task"
+    if name in SEARCH_TOOLS:
+        return "search"
+    if name in SECRET_TOOLS:
+        return "secret"
+    if name in PATCH_TOOLS:
+        return "file_change"
+    if name in FILE_TOOLS:
+        return "file"
+    if name in SHELL_TOOLS:
+        return "shell"
+    if name == "Skill":
+        return "skill"
+    return "generic"
+
+
+def card_name(name: str) -> str:
+    """卡片标题里的工具名：内置任务族归一成 Task，MCP 显示 server · tool。"""
+    family = tool_family(name)
+    if family == "task":
+        return "Task"
+    if family == "mcp":
+        server, tool = mcp_parts(name)
+        return f"{server} · {tool}"
+    return str(name or "Tool")
+
+
 def tool_label(name: str) -> tuple[str, str]:
     """工具名 → (事件类型, 展示文案)。主区、子页、会话层共用一份映射。"""
     local = {"Read", "Write", "Edit", "Glob", "Grep", "PowerShell", "Bash", "Cmd"}
     if name.startswith("mcp__"):
-        parts = name.split("__", 2)
-        server = parts[1] if len(parts) > 1 else "mcp"
-        tool = parts[2] if len(parts) > 2 else name
+        server, tool = mcp_parts(name)
         return "mcp", f"MCP {server} · {tool}"
     if name == "Skill":
         return "skill", "Load skill"
@@ -344,3 +404,254 @@ def command_of(args: dict) -> str:
 
 def cwd_of(args: dict) -> str:
     return str(args.get("cwd") or "").strip()
+
+
+# ---------------------------------------------------------------- 工具族卡片
+def _one_line(value: Any, limit: int = CARD_TARGET_MAX) -> str:
+    text = " ".join(str(value if value is not None else "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _block_text(value: Any, limit: int = CARD_TARGET_MAX) -> str:
+    """参数值可能带换行：压成最多 ``CARD_ARG_LINES`` 行的短文本。"""
+    clean = str(value if value is not None else "").replace("\r\n", "\n")
+    lines = [line for line in clean.split("\n") if line.strip()]
+    text = "\n".join(lines[:CARD_ARG_LINES])
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _first_arg(args: dict) -> str:
+    """MCP 参数只挑第一个说得清的键值对当标题。"""
+    for key, value in (args or {}).items():
+        if isinstance(value, (dict, list, tuple)):
+            continue
+        text = _one_line(value, 48)
+        if not text:
+            continue
+        return f'{key} "{text}"' if " " in text else f"{key} {text}"
+    return ""
+
+
+def _compact_args(args: dict) -> str:
+    try:
+        text = json.dumps(args or {}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return ""
+    return _one_line(text, 80)
+
+
+def args_brief(name: str, args: dict) -> str:
+    """折叠态标题里的“对什么目标”：各族挑最能说明问题的那一段。"""
+    args = args if isinstance(args, dict) else {}
+    family = tool_family(name)
+    if family == "task":
+        task_id = str(args.get("task_id") or "").strip()
+        subject = _one_line(args.get("subject"), 56)
+        if task_id:
+            return f"#{task_id} {subject}".strip()
+        return subject
+    if family == "search":
+        query = _one_line(args.get("query"), 56)
+        return f'"{query}"' if query else ""
+    if family == "secret":
+        return _one_line(args.get("name"), 48)
+    if family == "mcp":
+        return _first_arg(args)
+    return _compact_args(args)
+
+
+def args_table(args: dict, limit: int = CARD_ARG_ROWS) -> dict[str, str]:
+    """展开态的参数表：键保序，值压成短文本；超出预算只留一行计数。"""
+    table: dict[str, str] = {}
+    if not isinstance(args, dict):
+        return table
+    for key, value in args.items():
+        if len(table) >= limit:
+            table["…"] = f"{len(args) - limit} more"
+            break
+        if isinstance(value, (list, tuple)):
+            text = ", ".join(_one_line(item, 40) for item in list(value)[:4])
+        elif isinstance(value, dict):
+            try:
+                text = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                text = str(value)
+        else:
+            text = str(value)
+        table[str(key)] = _block_text(text)
+    return table
+
+
+def result_preview(text: str) -> str:
+    """结果预览：≤8 行 / 1200 字符，超出补一行计数。"""
+    clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not clean:
+        return ""
+    lines = clean.split("\n")
+    hidden = max(0, len(lines) - CARD_RESULT_LINES)
+    body = "\n".join(lines[:CARD_RESULT_LINES])
+    if len(body) > CARD_RESULT_CHARS:
+        body = body[: CARD_RESULT_CHARS].rstrip() + "…"
+    if hidden:
+        body += f"\n… {hidden} more line{'s' if hidden != 1 else ''}"
+    return body
+
+
+def search_summary(result: str) -> tuple[int, list[dict[str, str]]]:
+    """WebSearch 输出 → (命中数, 前几条结果)。"""
+    lines = [line.rstrip() for line in str(result or "").splitlines()]
+    if not lines:
+        return 0, []
+    match = re.search(r"(\d+)\s+results?", lines[0])
+    count = int(match.group(1)) if match else 0
+    hits: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for line in lines[1:]:
+        text = line.strip()
+        numbered = re.match(r"^(\d+)\.\s+(.*)$", text)
+        if numbered:
+            current = {"title": numbered.group(2).strip(), "link": "", "snippet": ""}
+            hits.append(current)
+            continue
+        if current is None:
+            continue
+        if not current["link"]:
+            current["link"] = text
+        elif not current["snippet"]:
+            current["snippet"] = text
+    return (count or len(hits)), hits[:CARD_HITS]
+
+
+_SECRET_LINE = re.compile(r"^-\s+([^\s(]+)\s+\(([^,]+),\s*(\d+)\s*chars\)")
+
+
+def secret_entries(result: str) -> list[dict[str, Any]]:
+    """ListSecrets 输出 → 名称 / 类型 / 字符数；值本来就取不到。"""
+    entries: list[dict[str, Any]] = []
+    for line in str(result or "").splitlines():
+        match = _SECRET_LINE.match(line.strip())
+        if not match:
+            continue
+        entries.append(
+            {
+                "name": match.group(1),
+                "kind": match.group(2).strip(),
+                "chars": int(match.group(3)),
+            }
+        )
+    return entries
+
+
+def task_fields(result: str) -> dict[str, str]:
+    """TaskGet 的正文 → 结构化字段，供卡片展开态复用。"""
+    fields: dict[str, str] = {}
+    for line in str(result or "").splitlines():
+        head, sep, tail = line.partition(":")
+        if not sep:
+            continue
+        key = head.strip().lower()
+        value = tail.strip()
+        if not value:
+            continue
+        if key.startswith("task (id="):
+            match = re.match(r"Task \(id=([^)]+)\)", head.strip())
+            if match:
+                fields["id"] = match.group(1)
+                fields["subject"] = value
+            continue
+        if key in {"status", "owner", "description", "blocked by", "blocks"}:
+            fields[key.replace(" ", "_")] = value
+    return fields
+
+
+def tool_card(
+    name: str,
+    args: dict,
+    *,
+    ok: bool,
+    state: str = "",
+    elapsed: float = 0.0,
+    result: str = "",
+) -> dict[str, Any]:
+    """一次工具调用的卡片数据。界面、历史、子代理页共用这一份字段约定。"""
+    family = tool_family(name)
+    args = args if isinstance(args, dict) else {}
+    target = args_brief(name, args)
+    status = ""
+    hits: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
+    foot = ""
+    meta = f"{'done' if ok else _one_line(state or 'failed', 24)} · {elapsed:.1f}s"
+    if family == "task":
+        status = str(
+            args.get("status") or ("pending" if name == "TaskCreate" else "")
+        ).strip()
+        fields = task_fields(result)
+        if not status:
+            status = fields.get("status", "")
+        task_id = str(args.get("task_id") or fields.get("id") or "").strip()
+        if not target:
+            target = _one_line(fields.get("subject"), 56)
+        if task_id and not target.startswith("#"):
+            target = f"#{task_id} {target}".strip()
+        foot = "Task · built-in task list"
+    elif family == "search":
+        count, hits = search_summary(result)
+        if ok:
+            meta = f"{count} result{'s' if count != 1 else ''} · {elapsed:.1f}s"
+        extras = [
+            f"{key} {args[key]}"
+            for key in ("mode", "count", "max_chars")
+            if args.get(key) not in (None, "")
+        ]
+        foot = " · ".join(extras) or "WebSearch"
+    elif family == "secret":
+        entries = secret_entries(result)
+        if entries:
+            meta = f"{len(entries)} stored · {elapsed:.1f}s"
+        foot = "values are never shown"
+    elif family == "mcp":
+        server, tool = mcp_parts(name)
+        foot = f"MCP · {server} · {tool}"
+    elif family == "file_change":
+        foot = "file change"
+    else:
+        foot = "generic tool"
+    return {
+        "call_id": "",
+        "name": card_name(name),
+        "family": family,
+        "state": "done" if ok else "failed",
+        "ok": bool(ok),
+        "elapsed": round(float(elapsed or 0.0), 2),
+        "target": target,
+        "status": status,
+        "meta": meta,
+        "args": args_table(args),
+        "result": result_preview(result),
+        "hits": hits,
+        "entries": entries,
+        "error": "" if ok else failure_reason(result, state or "failed"),
+        "foot": foot,
+    }
+
+
+def tool_card_running(name: str, args: dict | None = None) -> dict[str, Any]:
+    """运行中的卡片：只回答“什么工具、对什么目标、还在跑”。"""
+    entry = tool_card(name, args or {}, ok=True, state="running")
+    entry["state"] = "running"
+    entry["meta"] = "running"
+    entry["result"] = ""
+    entry["error"] = ""
+    return entry
+
+
+def tool_card_brief(name: str, args: dict) -> dict[str, Any]:
+    """参数到位后的增量：只带标题与参数表，状态仍留在 running。"""
+    entry = tool_card(name, args, ok=True, state="running")
+    return {
+        "family": entry["family"],
+        "target": entry["target"],
+        "status": entry["status"],
+        "args": entry["args"],
+    }

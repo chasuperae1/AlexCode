@@ -10,7 +10,7 @@ from textual.containers import Vertical
 from textual.widgets import Collapsible, Static
 
 from alex.core.compaction import visible_summary
-from alex.core.tool_output import FILE_TOOLS
+from alex.core.tool_output import CARD_FAMILIES, FILE_TOOLS, tool_card_running, tool_family
 from alex.ui.chat_blocks import (
     event_line,
     skill_line,
@@ -23,6 +23,7 @@ from alex.ui.chat_blocks import (
 )
 from alex.ui.markdown import MarkdownStatic
 from alex.ui.activity import SHELL_TOOLS
+from alex.ui.cards.tool_family import ToolFamilyCard
 from alex.ui.constants import ASSISTANT
 from alex.ui.panels import ChatLog, CompactionBlock, ConciseSummary
 from alex.ui.sources import format_bytes
@@ -245,10 +246,28 @@ class ChatStreamMixin:
         if name in SHELL_TOOLS:
             # 开发者模式由 shell 卡承载命令与输出，不再追加重复的工具行
             return
+        family = str(data.get("family") or tool_family(name))
+        if family in CARD_FAMILIES:
+            # 工具族卡片默认收起成一行；参数到位后原地补标题
+            entry = tool_card_running(name, self._card_args(data))
+            if data.get("target"):
+                entry["target"] = str(data["target"])
+            if data.get("status"):
+                entry["status"] = str(data["status"])
+            card = ToolFamilyCard(entry, self.current_theme)
+            self._chat().add_widget(card)
+            if tool_id:
+                self._tool_cards[tool_id] = card
+            return
         row = tool_row(self._tool_run_text(data), classes=self._tool_row_classes())
         self._chat().add_widget(row)
         if tool_id:
             self._tool_rows[tool_id] = row
+
+    @staticmethod
+    def _card_args(data: dict) -> dict:
+        args = data.get("args")
+        return args if isinstance(args, dict) else {}
 
     def _restore_live_tool_rows(self, before=None) -> None:
         """重建聊天区后把仍在运行的工具行补回去（仅 developer 模式）。"""
@@ -261,6 +280,17 @@ class ChatStreamMixin:
         for tool_id, data in live.items():
             name = str(data.get("name") or data.get("label") or "tool")
             if name in SHELL_TOOLS:
+                continue
+            family = str(data.get("family") or tool_family(name))
+            if family in CARD_FAMILIES:
+                entry = tool_card_running(name, self._card_args(data))
+                if data.get("target"):
+                    entry["target"] = str(data["target"])
+                if data.get("status"):
+                    entry["status"] = str(data["status"])
+                card = ToolFamilyCard(entry, self.current_theme)
+                chat.mount(card, before=before)
+                self._tool_cards[tool_id] = card
                 continue
             row = Static(self._tool_run_text(data), classes=self._tool_row_classes())
             chat.mount(row, before=before)
@@ -317,6 +347,34 @@ class ChatStreamMixin:
                     )
             if tool_id:
                 self._tool_rows.pop(tool_id, None)
+            return
+        entry = data.get("card") if isinstance(data.get("card"), dict) else None
+        if entry is not None:
+            family = str(entry.get("family") or "")
+            card = self._tool_cards.pop(tool_id, None) if tool_id else None
+            row = self._tool_rows.pop(tool_id, None) if tool_id else None
+            if row is not None:
+                row.remove()
+            if family == "file_change":
+                # 改动的路径与增删由随后挂出的 diff 卡承载，成功的调用不留空行
+                permission = getattr(self, "_permission_card", None)
+                if (
+                    not entry.get("ok")
+                    and permission is not None
+                    and permission.tool_name.lower() == name.lower()
+                ):
+                    # 权限卡会就地转成失败态，不再补第二张
+                    return
+                if not (entry.get("ok") and entry.get("has_diff")):
+                    self._chat().add_widget(
+                        ToolFamilyCard(entry, self.current_theme)
+                    )
+                return
+            if card is None:
+                card = ToolFamilyCard(entry, self.current_theme)
+                self._chat().add_widget(card)
+            else:
+                card.update_payload(entry)
             return
         if name in SHELL_TOOLS:
             if tool_id:

@@ -37,6 +37,7 @@ HISTORY_KINDS: frozenset[str] = frozenset(
         "verifier",
         "verifier_text",
         "shell_card",
+        "tool_card",
         "compaction",
         "changes",
         "stats",
@@ -50,6 +51,7 @@ DEDUPE_FIELDS: dict[str, tuple[str, ...]] = {
     "compaction": ("segment_id",),
     "changes": ("checkpoint", "exchange_id"),
     "shell_card": ("request_id",),
+    "tool_card": ("call_id",),
     "stats": ("exchange_id",),
     "subagent": ("id",),
 }

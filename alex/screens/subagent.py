@@ -20,7 +20,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Static
 
 from alex.core.formatting import format_duration
-from alex.core.tool_output import SHELL_TOOLS, merge_tool_item
+from alex.core.tool_output import (
+    CARD_FAMILIES,
+    SHELL_TOOLS,
+    merge_tool_item,
+    tool_card_running,
+)
+from alex.ui.cards.tool_family import ToolFamilyCard
 from alex.ui.chat_blocks import (
     block_css,
     diff_card,
@@ -319,6 +325,8 @@ class SubagentScreen(ModalScreen[None]):
                 "error",
                 "target",
                 "text",
+                "family",
+                "card",
             )
             return json.dumps(
                 [str(item.get(key) or "") for key in keys], ensure_ascii=False
@@ -332,6 +340,17 @@ class SubagentScreen(ModalScreen[None]):
         item = spec["item"]
         name = str(item.get("name") or "Tool")
         theme = self._theme
+        family = str(item.get("family") or "")
+        if spec["done"] and isinstance(item.get("card"), dict):
+            # 与主区同一张工具卡：折叠一行，展开看参数与结果
+            return ToolFamilyCard(dict(item["card"]), theme)
+        if not spec["done"] and family in CARD_FAMILIES:
+            entry = tool_card_running(name)
+            if item.get("target"):
+                entry["target"] = str(item["target"])
+            if item.get("status"):
+                entry["status"] = str(item["status"])
+            return ToolFamilyCard(entry, theme)
         if spec["done"] and name in SHELL_TOOLS and "stdout" in item:
             # shell 与主区同形：命令 + 输出 + 退出码都在一张完成卡里。
             # 旧快照没有 stdout 字段（键都不在），那时降级成普通工具行。

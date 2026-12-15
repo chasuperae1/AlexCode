@@ -194,4 +194,5 @@ from alex.ui.cards import (  # noqa: E402,F401
     ShellPermissionCard,
     TakeoverCard,
     ToolDiffCard,
+    ToolFamilyCard,
 )
