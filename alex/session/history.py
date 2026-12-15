@@ -16,7 +16,7 @@ from alex.config import (
     workspace_path,
 )
 from alex.core import delegation, reasoning
-from alex.core.snapshots import SnapshotError
+from alex.core.snapshots import Checkpoint, SnapshotError
 
 from alex.session.common import (
     ASSISTANT,
@@ -586,6 +586,8 @@ class HistoryMixin:
                 "prompt": checkpoint.prompt,
                 "current": current,
                 "context": list(self.agent.state.context),
+                # 撤销前的显示历史：redo 要原样还回来，重建纯文本会把卡片丢掉
+                "history": list(self.history),
             }
 
         try:
@@ -612,7 +614,8 @@ class HistoryMixin:
 
         save_state(self.agent.state)
 
-        self.history = self._history_from_state(self.agent.state)
+        self.history = self._cut_history(checkpoint)
+        self._save_history()
         self._subagents = {}
         self._revert["index"] = index
         self._revert["prompt"] = checkpoint.prompt
@@ -633,6 +636,22 @@ class HistoryMixin:
             # 图片路径跟着检查点一起还原，否则重发时消息里只剩文字
             "images": image_paths,
         }
+
+    def _cut_history(self, checkpoint: Checkpoint) -> list[tuple[str, str]]:
+        """撤销后保留的显示历史：只裁掉这条用户消息及其之后的部分。
+
+        不能按 agent state 重建：state 里只有最终问答，思考、工具行、shell
+        卡、改动卡都不在里面，重建会把它们整批抹掉（还会截到最近 40 条）。
+        ``history_start`` 是提交时那条用户消息的下标，正常情况下正好是切点。
+        """
+        cut = int(getattr(checkpoint, "history_start", -1) or -1)
+        if 0 <= cut < len(self.history):
+            kind, text = self.history[cut]
+            prompt = str(getattr(checkpoint, "prompt", "") or "").strip()
+            # 只有切点确实对得上那条用户消息才按显示历史裁，否则退回旧行为
+            if kind == USER and (not prompt or prompt in str(text)):
+                return self.history[:cut]
+        return self._history_from_state(self.agent.state)
 
     def _images_from_history(self, start: int) -> list[str]:
         """从历史中某条用户消息的 ``[image] <path>`` 行取回图片路径。"""
@@ -665,7 +684,11 @@ class HistoryMixin:
         from alex.core.agent import save_state
 
         save_state(self.agent.state)
-        self.history = self._history_from_state(self.agent.state)
+        # 撤销时把整份显示历史（含卡片/step 行）存进了 _revert，这里原样还回去
+        self.history = list(revert.get("history") or [])
+        if not self.history:
+            self.history = self._history_from_state(self.agent.state)
+        self._save_history()
         self._subagents = {}
         self._revert = None
         await self._rebuild_agent()
