@@ -349,22 +349,22 @@ class SettingsLayoutMixin:
     def _compose_mcp_server(
         self, group_index: int, server: str, tool_indices: list[int]
     ) -> ComposeResult:
-        enabled_count = sum(self._mcp_tools[i][3] for i in tool_indices)
         kind = next(
             (
                 server_type
-                for name, server_type, _connected in self._mcp_servers
+                for name, server_type, _connected, _enabled in self._mcp_servers
                 if name == server
             ),
             "stdio",
         )
+        active = self._server_card_active(server, tool_indices)
         with Vertical(classes="settings-card"):
             with Horizontal(
                 id=f"server-head-{group_index}",
                 classes="settings-card-head",
             ):
                 yield StatusDot(
-                    enabled_count > 0,
+                    active,
                     id=f"server-dot-{group_index}",
                 )
                 yield Static(
@@ -376,13 +376,13 @@ class SettingsLayoutMixin:
                     yield Static(server, classes="settings-server-name")
                     yield Static(kind.upper(), classes="settings-pill")
                 yield Static(
-                    f"{enabled_count} / {len(tool_indices)} enabled",
+                    self._server_count_label(server, tool_indices),
                     id=f"mcp-count-{group_index}",
                     classes="settings-server-count",
                 )
                 yield Select(
                     MODE_OPTIONS,
-                    value=_mode_value(enabled_count > 0),
+                    value=_mode_value(active),
                     allow_blank=False,
                     compact=True,
                     id=f"server-mode-{group_index}",

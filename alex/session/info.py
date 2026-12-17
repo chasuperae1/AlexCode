@@ -159,7 +159,7 @@ class InfoMixin:
 
     async def _mcp_catalog(
         self,
-    ) -> tuple[list[tuple[str, str, bool]], list[tuple[str, str, str, bool]]]:
+    ) -> tuple[list[tuple[str, str, bool, bool]], list[tuple[str, str, str, bool]]]:
         """服务器连接状态 + 每个服务器暴露的工具清单。"""
         server_config = self._mcp_server_config()
         connected = {
@@ -168,7 +168,12 @@ class InfoMixin:
             if client.is_connected
         }
         servers = [
-            (name, str(cfg.get("type", "stdio")), name in connected)
+            (
+                name,
+                str(cfg.get("type", "stdio")),
+                name in connected,
+                cfg.get("enabled", True) is not False,
+            )
             for name, cfg in server_config.items()
         ]
         tools: list[tuple[str, str, str, bool]] = []

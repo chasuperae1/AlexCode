@@ -38,7 +38,7 @@ class SettingsData:
     rule_targets: list[str] = field(default_factory=list)
     skill_details: dict[str, str] = field(default_factory=dict)
     rule_details: dict[str, str] = field(default_factory=dict)
-    mcp_servers: list[tuple[str, str, bool]] = field(default_factory=list)
+    mcp_servers: list[tuple[str, str, bool, bool]] = field(default_factory=list)
     mcp_tools: list[tuple[str, str, str, bool]] = field(default_factory=list)
     tokens: dict[str, Any] = field(default_factory=dict)
     memory: dict[str, Any] = field(default_factory=dict)

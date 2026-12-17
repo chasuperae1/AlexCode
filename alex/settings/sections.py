@@ -71,7 +71,9 @@ class SectionsMixin:
             secondary.update(f"{int(long_term.get('count') or 0)} entries")
             badges.display = True
         elif section_id == "mcp":
-            connected = sum(1 for _name, _kind, on in self._mcp_servers if on)
+            connected = sum(
+                1 for _name, _kind, on, _enabled in self._mcp_servers if on
+            )
             enabled = sum(1 for _s, _n, _d, on in self._mcp_tools if on)
             primary.update(
                 Text.assemble(
@@ -176,11 +178,47 @@ class SectionsMixin:
 
     def _set_server(self, group_index: int, enabled: bool) -> None:
         server, tool_indices = self._mcp_groups[group_index]
+        if not tool_indices:
+            if self._server_enabled(server) != enabled:
+                self._set_server_enabled(server, enabled)
+                self._notify_change("server", server, enabled)
+            self._update_server_card(group_index)
+            self._update_badges(self._current_section())
+            return
         for index in tool_indices:
             self._set_tool(index, enabled, notify=False)
-        if tool_indices:
-            self._update_group(tool_indices[0])
+        self._update_server_card(group_index)
         self._notify_change("server", server, enabled)
+
+    def _server_enabled(self, server: str) -> bool:
+        for entry in self._mcp_servers:
+            if entry and entry[0] == server:
+                return bool(entry[3])
+        return True
+
+    def _set_server_enabled(self, server: str, enabled: bool) -> None:
+        for index, entry in enumerate(self._mcp_servers):
+            if entry and entry[0] == server:
+                self._mcp_servers[index] = (
+                    entry[0],
+                    entry[1],
+                    entry[2],
+                    enabled,
+                )
+                return
+
+    def _server_card_active(self, server: str, tool_indices: list[int]) -> bool:
+        if tool_indices:
+            return any(self._mcp_tools[i][3] for i in tool_indices)
+        return self._server_enabled(server)
+
+    def _server_count_label(self, server: str, tool_indices: list[int]) -> str:
+        if tool_indices:
+            enabled = sum(1 for i in tool_indices if self._mcp_tools[i][3])
+            return f"{enabled} / {len(tool_indices)} enabled"
+        if self._server_enabled(server):
+            return "no tools discovered"
+        return "excluded · no tools"
 
     def _sync_select(self, selector: str, enabled: bool) -> None:
         select = self.query_one(selector, Select)
@@ -189,16 +227,18 @@ class SectionsMixin:
             select.value = value
         self._select_values[select.id or ""] = value
 
+    def _update_server_card(self, group_index: int) -> None:
+        server, tool_indices = self._mcp_groups[group_index]
+        active = self._server_card_active(server, tool_indices)
+        self.query_one(f"#mcp-count-{group_index}", Static).update(
+            self._server_count_label(server, tool_indices)
+        )
+        self.query_one(f"#server-dot-{group_index}", StatusDot).set_value(active)
+        self._sync_select(f"#server-mode-{group_index}", active)
+
     def _update_group(self, tool_index: int) -> None:
         group_index = self._tool_to_group[tool_index]
-        _server, tool_indices = self._mcp_groups[group_index]
-        enabled = sum(self._mcp_tools[i][3] for i in tool_indices)
-        self.query_one(f"#mcp-count-{group_index}", Static).update(
-            f"{enabled} / {len(tool_indices)} enabled"
-        )
-        any_enabled = enabled > 0
-        self.query_one(f"#server-dot-{group_index}", StatusDot).set_value(any_enabled)
-        self._sync_select(f"#server-mode-{group_index}", any_enabled)
+        self._update_server_card(group_index)
 
     def _notify_change(self, kind: str, item: str, visible: bool) -> None:
         self._dirty = True
@@ -212,9 +252,9 @@ class SectionsMixin:
         return set(self._changed_kinds)
 
     def _toggle_server(self, group_index: int) -> None:
-        _server, tool_indices = self._mcp_groups[group_index]
-        any_enabled = any(self._mcp_tools[i][3] for i in tool_indices)
-        self._set_server(group_index, not any_enabled)
+        server, tool_indices = self._mcp_groups[group_index]
+        active = self._server_card_active(server, tool_indices)
+        self._set_server(group_index, not active)
 
     def _toggle_tool_list(self, group_index: int) -> None:
         tools = self.query_one(f"#mcp-tools-{group_index}")
