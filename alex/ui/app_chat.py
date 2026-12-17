@@ -299,18 +299,31 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
                     index = position
                     break
         plan = None
-        if index is not None and self.link is not None:
+        if exchange_id is None:
+            # 没有消息编号就认不出点的是哪条：按位置预览会把别的消息送回来
+            plan = {
+                "ok": False,
+                "reason": "This message has no checkpoint to restore",
+            }
+        elif self.link is not None:
             try:
-                plan = await self._rpc("plan_restore", index=index)
-            except Exception:  # 拿不到计划就让会话在写入前自己校验
-                plan = None
+                # 按消息编号要预览：同一位置可能已经换成了另一条消息
+                plan = await self._rpc("plan_restore", exchange_id=exchange_id)
+            except Exception as exc:
+                plan = {"ok": False, "reason": str(exc)}
+        if index is None and plan is not None and plan.get("index") is not None:
+            index = plan.get("index")
         can_revert = index is not None and (
             plan is None or bool(plan.get("ok"))
         )
+        # 执行用服务端给的下标：本地列表可能已经过期
+        target = index
+        if plan and plan.get("index") is not None:
+            target = plan.get("index")
         self.push_screen(
             MessageActionsScreen(can_revert=can_revert, plan=plan),
             lambda action: self._on_message_action(
-                action, index, prompt, plan
+                action, target, prompt, plan
             ),
         )
 

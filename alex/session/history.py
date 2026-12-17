@@ -680,15 +680,48 @@ class HistoryMixin:
             "images": image_paths,
         }
 
-    def plan_restore(self, index: int | None = None) -> dict[str, Any]:
-        """恢复预览：只算计划，不碰文件和历史。界面先看它再决定要不要撤销。"""
+    def plan_restore(
+        self,
+        index: int | None = None,
+        exchange_id: int | None = None,
+    ) -> dict[str, Any]:
+        """恢复预览：只算计划，不碰文件和历史。
+
+        优先按消息编号定位：用户点的是哪条消息，预览就必须是哪条。只按位置
+        定位时，同一位置的检查点被换掉后会把别的消息的预览送回去。
+        """
         if not self._checkpoints:
             raise SessionError("not_ready", "No checkpoints yet")
+        if exchange_id is not None:
+            found = self._index_of_exchange(exchange_id)
+            if found is None:
+                raise SessionError(
+                    "conflict",
+                    "This message no longer has a checkpoint; restore aborted",
+                )
+            index = found
         if index is None:
             index = len(self._checkpoints) - 1
         if index < 0 or index >= len(self._checkpoints):
             raise SessionError("not_ready", "Invalid checkpoint")
         return self._restore_plan(int(index))
+
+    def _index_of_exchange(self, exchange_id: Any) -> int | None:
+        """消息编号对应的检查点位置；找不到返回 None，不拿同位置顶替。"""
+        try:
+            wanted = int(exchange_id)
+        except (TypeError, ValueError):
+            return None
+        for position, checkpoint in enumerate(self._checkpoints):
+            current = getattr(checkpoint, "exchange_id", None)
+            if current is None:
+                continue
+            try:
+                if int(current) == wanted:
+                    return position
+            except (TypeError, ValueError):
+                continue
+        return None
 
     def _restore_plan(self, index: int) -> dict[str, Any]:
         """定位目标消息并算出保留 / 移除条数；对不上就明说，不猜切点。
