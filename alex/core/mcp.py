@@ -52,6 +52,11 @@ def _mcp_logger() -> logging.Logger:
     return logger
 
 
+def mcp_logger() -> logging.Logger:
+    """给会话层用的同一份日志：关闭超时之类的启停问题写这里。"""
+    return _mcp_logger()
+
+
 def _node_entry(package: str) -> Path | None:
     """已全局安装的 npm 包入口文件；未安装返回 None。"""
     appdata = os.environ.get("APPDATA")
@@ -480,8 +485,16 @@ async def build_mcp_clients(path: Path) -> list[MCPClient]:
         if client is None:
             return name, None, None  # enabled: false
         if client.is_stateful:
+            # agentscope 的 connect() 只等 stdio 握手完成，没有超时：服务端
+            # 起不来又不断开时这里会一直挂，整次 reload 都回不去。配置里的
+            # timeout 本来就声明为连接/调用的上限，这里按它兜底。
+            limit = _timeout_seconds(
+                raw.get("timeout") if isinstance(raw, dict) else None
+            )
             try:
-                await client.connect()
+                await asyncio.wait_for(client.connect(), limit)
+            except asyncio.TimeoutError:
+                return name, None, f"connect timed out after {limit:.0f}s"
             except Exception as exc:
                 return name, None, _redact(_describe(exc))
         return name, client, None

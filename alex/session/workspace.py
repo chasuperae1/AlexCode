@@ -97,9 +97,7 @@ class WorkspaceMixin:
             apply_workspace_model()
             # 同理，权限姿态/子代理强度/快照排除项也是工作区自己的
             apply_workspace_settings()
-            for client in self.mcps:
-                if client.is_stateful and client.is_connected:
-                    await client.close()
+            await self._close_mcps()
             self.mcps = await build_mcps()
             model, backend, agent, toolkit = await self._assemble_agent()
             self._model = model
@@ -124,6 +122,37 @@ class WorkspaceMixin:
                 # 失败/取消后旧任务已停，允许新代际重新采样；成功则由上面的
                 # _update_meta 发布一次即可。
                 self._refresh_meta_soon()
+
+    # 关闭一个 MCP 客户端最多等这么久。agentscope 的 close() 只是等生命周期
+    # 任务结束；stdio 服务端卡住时永远等不到管道 EOF，daemon 的事件循环会被
+    # 它拖停，界面上看就是改完 MCP 设置整页卡住。
+    _MCP_CLOSE_TIMEOUT = 5.0
+
+    async def _close_mcps(self) -> list[str]:
+        """关掉旧的 MCP 连接；关不掉的记日志后放弃，不阻塞重载。"""
+        from alex.core.mcp import mcp_logger
+
+        stuck: list[str] = []
+        for client in self.mcps:
+            if not (client.is_stateful and client.is_connected):
+                continue
+            try:
+                await asyncio.wait_for(
+                    client.close(), self._MCP_CLOSE_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                stuck.append(client.name)
+                mcp_logger().warning(
+                    "MCP %s: close() timed out after %.0fs; dropping it",
+                    client.name,
+                    self._MCP_CLOSE_TIMEOUT,
+                )
+            except Exception as exc:
+                stuck.append(client.name)
+                mcp_logger().warning(
+                    "MCP %s: close failed (%s)", client.name, exc
+                )
+        return stuck
 
     async def change_workspace(self, raw: str) -> dict[str, Any]:
         if self._revert is not None:
