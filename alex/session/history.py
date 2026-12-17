@@ -576,11 +576,27 @@ class HistoryMixin:
                 str(plan.get("reason") or "Checkpoint does not match the history"),
             )
         if expect:
-            # 预览与执行之间历史被改过（新消息、撤销、清空）就重算后放弃
+            # 预览与执行之间历史被改过（新消息、撤销、清空）就重算后放弃。
+            if not bool(expect.get("ok")):
+                raise SessionError(
+                    "conflict",
+                    "The conversation changed since the preview; restore aborted",
+                )
+            # 条数只能证明切点位置没变，证明不了目标还是同一条消息：同一位置
+            # 的检查点被换成另一条（条数刚好相同）时，只有身份字段能看出来。
+            # 对不上就停在这，别按新目标的快照回滚文件。
+            moved = any(
+                key in expect and expect.get(key) != plan.get(key)
+                for key in ("index", "history_start", "exchange_id", "prompt", "before")
+            )
+            if moved:
+                raise SessionError(
+                    "conflict",
+                    "The checkpoint behind this preview changed; restore aborted",
+                )
             if (
-                not bool(expect.get("ok"))
-                or int(expect.get("kept", -1)) != plan["kept"]
-                or int(expect.get("history_len", -1)) != plan["history_len"]
+                expect.get("kept", -1) != plan["kept"]
+                or expect.get("history_len", -1) != plan["history_len"]
             ):
                 raise SessionError(
                     "conflict",
@@ -675,15 +691,25 @@ class HistoryMixin:
         return self._restore_plan(int(index))
 
     def _restore_plan(self, index: int) -> dict[str, Any]:
-        """定位目标消息并算出保留 / 移除条数；对不上就明说，不猜切点。"""
+        """定位目标消息并算出保留 / 移除条数；对不上就明说，不猜切点。
+
+        预览里带上目标的身份（消息编号、提示词、起始下标、快照树）：条数
+        相同只说明位置没变，执行时要靠这些字段确认还是同一条消息。
+        """
         checkpoint = self._checkpoints[index]
         cut = self._restore_cut(checkpoint)
         total = len(self.history)
+        identity = {
+            "index": index,
+            "exchange_id": getattr(checkpoint, "exchange_id", None),
+            "prompt": checkpoint.prompt,
+            "history_start": getattr(checkpoint, "history_start", None),
+            "before": getattr(checkpoint, "before", ""),
+        }
         if cut is None:
             return {
+                **identity,
                 "ok": False,
-                "index": index,
-                "prompt": checkpoint.prompt,
                 "reason": (
                     "This checkpoint no longer lines up with the conversation "
                     "history, so restore does not know where to cut"
@@ -693,9 +719,8 @@ class HistoryMixin:
                 "history_len": total,
             }
         return {
+            **identity,
             "ok": True,
-            "index": index,
-            "prompt": checkpoint.prompt,
             "kept": cut,
             "removed": total - cut,
             "history_len": total,
@@ -708,7 +733,13 @@ class HistoryMixin:
         卡、改动卡都不在里面，重建会把它们整批抹掉（还会截到最近 40 条）。
         ``history_start`` 是提交时那条用户消息的全局下标。
         """
-        cut = int(getattr(checkpoint, "history_start", -1) or -1) - self._history_base
+        # 0 是合法下标（第一条消息）：不能用 ``or`` 兜底，否则 0 会被当成
+        # “没有位置”，把本来能恢复到空历史的操作拒掉。
+        try:
+            start = int(getattr(checkpoint, "history_start", None))
+        except (TypeError, ValueError):
+            return None
+        cut = start - self._history_base
         if not 0 <= cut < len(self.history):
             return None
         kind, text = self.history[cut]
