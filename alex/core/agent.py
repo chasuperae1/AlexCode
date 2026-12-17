@@ -290,14 +290,15 @@ async def build_agent(
     )
     # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
     await toolkit.add_tool(AskUser(ask=ask))
-    # 人工接管：登录 / SSO / 验证码 / 必须真人点击的步骤，交给用户操作
-    await toolkit.add_tool(RequestTakeover(takeover=takeover))
-    # 本机凭据：用户自己填，模型只拿 {{secret:NAME}} 句柄
+    # 本机凭据：用户自己填，模型只拿 {{secret:NAME}} 句柄。放在接管之前注册，
+    # 顺序上也表达“凭据优先、接管兜底”的默认倾向。
     from alex.core.secrets import UseApproval, set_use_approval
 
     set_use_approval(secret_use)
     await toolkit.add_tool(RequestSecret(secret=secret))
     await toolkit.add_tool(ListSecrets())
+    # 人工接管：验证码 / 一次性码 / 支付确认 / 必须真人点击的那一步
+    await toolkit.add_tool(RequestTakeover(takeover=takeover))
     workspace = workspace_path(create=True)
     memory = memory_root()
 
@@ -316,24 +317,24 @@ async def build_agent(
         "范围或覆盖范围时，才用 AskUser 给简短选项，也不要在正文里反复追问。"
         "用户只说“测试”时，直接确认对话可用，并说明没有测试模型联网；不要为此"
         "调用工具或发请求。\n"
-        "当登录、SSO、密码、MFA、验证码或页面必须由真人点击时，调用 "
-        "RequestTakeover 暂停并把窗口交给用户；它只管这类人工步骤，不要用它"
-        "代替普通的权限确认。不要要求用户把密码或验证码"
-        "发到聊天里。调用前必须先等几秒、重新观察页面，确认真的人工步骤已经"
-        "出现在屏幕上（登录框、验证码、扫码、支付确认），并在 evidence 里写清"
-        "看到了什么、怎么确认页面已稳定；页面只是加载慢、任务可能自己跑完时"
-        "继续等，不要弹接管卡。用户完成接管后先校验页面，再继续原来的步骤。\n"
-        "需要 token、API key、密码或账号，而且它还没存在本项目 .alex/secrets.json "
-        "里时，调用 RequestSecret 让用户在本机填写；你只会拿到 {{secret:NAME}} 句柄，"
-        "永远看不到值。用法先用 ListSecrets 查一下，已经存过的直接用句柄，不要重复问。"
+        "要账号、密码、token 或密钥时先走凭据：先用 ListSecrets 查本项目已存的，"
+        "缺了再用 RequestSecret 让用户在本机填一次并落盘复用（同一个登录页的用户名"
+        "和密码用 fields 一次问完）；你只会拿到 {{secret:NAME}} 句柄，永远看不到值。"
         "卡片长什么样由你决定：几个字段、叫什么、遮不遮罩（mask）、要不要落盘（store）、"
         "能不能留空（optional）、placeholder 和 title 都可以自己给，kind 是自由文本。"
-        "句柄可以写进任何工具参数（包括命令、配置文件和请求头）；需要发到外部主机时"
-        "会再问用户一次。绝不能要求用户把凭据贴进聊天，也不要自己读取 secrets.json "
-        "试图取值。\n"
-        "一次性码（OTP、2FA/MFA、短信验证码、图形验证码）一律不要用 RequestSecret："
-        "它存不住也不该由你代填。改调 RequestTakeover 把窗口交给用户，让用户自己在"
-        "网站或应用里输入，你再校验结果后继续。\n"
+        "句柄可以写进任何工具参数（包括命令、配置文件、请求头和浏览器表单），需要发到"
+        "外部主机时会再问用户一次。绝不能要求用户把凭据贴进聊天，也不要自己读取 "
+        "secrets.json 试图取值。\n"
+        "登录页先自己填：能自动填的登录一律用句柄填表，不要整段交给用户。只有工具确实"
+        "做不到的那一步才调用 RequestTakeover 把窗口交给用户：验证码/图形码、扫码、"
+        "MFA/OTP 一次性码、支付确认、必须真人点击的授权或 SSO 交互；它只管这类人工"
+        "步骤，不要用它代替普通的权限确认。调用前必须先等几秒、重新观察页面，确认屏幕上"
+        "真的出现了这些元素（验证码、扫码、支付确认），并在 evidence 里写清看到了什么、"
+        "怎么确认页面已稳定；页面只是加载慢、任务可能自己跑完时继续等，不要弹接管卡。"
+        "用户完成接管后先校验页面，再继续原来的步骤。\n"
+        "一次性码（OTP、2FA/MFA、短信验证码、图形验证码）不要用 RequestSecret：它存不住"
+        "也不该由你代填。只把这一步交给 RequestTakeover，账号密码仍用句柄自动填，不要让"
+        "用户把整段登录重做一遍。\n"
         "交付最终文件时，文件必须已经写完并真实存在。在回答正文里把每个文件单独放一行，"
         "写成 [文件名](绝对路径)，界面会把这一行换成文件卡；不要把同一路径再用纯文本重复一遍。"
         "只给最终交付物，不要给中间产物、日志或源码加这种链接。\n"

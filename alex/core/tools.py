@@ -732,13 +732,22 @@ class RequestSecret(ToolBase):
     name: str = "RequestSecret"
     description: str = """Ask the user to enter a credential in a local card.
 
-The user types it on their own machine; you receive only a handle such as
-{{secret:GITHUB_TOKEN}} and never the value. Reference the handle in any tool
-argument — the substitution happens at execution time. Values already stored
-for this project are reused without asking again.
+Prefer this over RequestTakeover whenever the missing piece is a value the user
+can type: username, password, token, key, account number. The user types it on
+their own machine; you receive only a handle such as {{secret:GITHUB_TOKEN}} and
+never the value. Reference the handle in any tool argument — the substitution
+happens at execution time, including browser form fills and request headers.
+Values already stored for this project are reused without asking again, so ask
+once and keep using the handle.
+
+For a login, ask for the username and password in one card via `fields` (each
+with store=true) so the site works next time without a human. Only steps a
+person must perform on the page — CAPTCHA, OTP/2FA code, QR scan, payment
+confirmation, passkey/SSO handoff — go to RequestTakeover; the rest of the
+login stays with you.
 
 One-time codes (OTP, 2FA, SMS, CAPTCHA) are not collected here: call
-RequestTakeover and let the user type the code on the site.
+RequestTakeover for that single step and let the user type the code on the site.
 
 name: SHORT_UPPER_SNAKE handle, e.g. GITHUB_TOKEN (with `fields`, a card label).
 title / purpose / kind: optional card title, one-line reason, free-text kind.
@@ -866,12 +875,15 @@ fields: multi-field card (max 6); each item takes name, kind, label, mask,
             )
         one_time = [item["name"] for item in clean_fields if is_one_time_kind(item["kind"])]
         if one_time:
-            # 一次性码不该进这张卡：它存不住、也不该由我们代填
+            # 一次性码不该进这张卡：它存不住、也不该由我们代填。
+            # 但账号密码仍走凭据卡，只把这一步交给用户。
             return error_chunk(
                 f"One-time codes are not collected here ({', '.join(one_time)}). "
-                "Call RequestTakeover instead: hand the window to the user, let "
-                "them type the code on the site themselves, then verify the result "
-                "and continue. Do not ask them to paste the code into chat."
+                "Call RequestTakeover for that single step: hand the window to the "
+                "user, let them type the code on the site, then verify the result "
+                "and continue. Keep the username/password part on a RequestSecret "
+                "card so the rest stays automatic, and never ask them to paste the "
+                "code into chat."
             )
         if self._secret is None:
             return error_chunk(
@@ -943,8 +955,9 @@ class ListSecrets(ToolBase):
     name: str = "ListSecrets"
     description: str = """List credentials already stored for this project.
 
-Returns names, kinds and character counts only — never values. Use it before
-RequestSecret to avoid asking again for something that is already stored.
+Returns names, kinds and character counts only — never values. Run it before
+any credential-using step, logins first: reuse a stored handle instead of
+asking again, and call RequestSecret only for what is actually missing.
 """
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -1017,8 +1030,11 @@ class RequestTakeover(ToolBase):
     name: str = "RequestTakeover"
     description: str = """Pause and ask the user to finish a manual-only step.
 
-Use only when tools truly cannot finish the step: login, SSO, password, MFA,
-CAPTCHA, a payment confirmation, or a click only a person can make. Not for
+Use only for steps tools truly cannot finish: a CAPTCHA, an OTP/2FA/SMS code, a
+QR scan, a payment confirmation, a passkey or SSO interaction, or a click only a
+person can make. A login page you can fill yourself is not a takeover: request
+the username and password with RequestSecret and type the handles into the form.
+A missing value the user can type always belongs to RequestSecret. Not for
 normal permission approval. Never ask the user to paste a password, code or
 token into chat.
 
