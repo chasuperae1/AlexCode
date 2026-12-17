@@ -6,13 +6,14 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 # AlexCode 功能说明书
 
 本技能是 AlexCode（本项目）的完整功能手册，同时说明如何通过文件扩展它自己。
-路径分三类：**项目根目录**（包含 `alex/`、`config/` 的那一层）、**用户级目录** `~/.alex/`、
+路径分三类：**项目根目录**（包含 `alex/` 的那一层，只放代码和 `config/config.example.json` 模板）、
+**用户级目录** `~/.alex/`（聊天记录、日志、技能、规则，以及 `config.json`、`mcp_servers.json`）、
 **工作区目录** `<workdir>/.alex/`（默认 `agent_workspace/.alex/`）。
+`ALEX_HOME` 可改用户级目录的位置；旧版放在代码目录的配置在启动时已搬进 `~/.alex/`。
 不要写死用户名、盘符或安装位置；需要绝对路径时先用 `Read`/`Glob` 确认再拼。
 
-> **本技能只读**：`alex/builtin/skills/alexcode/` 是内置技能，始终启用、不可在设置里关闭，
-> 源文件被标记为只读，`Write`/`Edit`/删除与 shell 写入都会被拒绝。
-> 不要尝试修改它；确实需要更新时，告知用户由用户手动解除只读后再改。
+> **本技能是内置技能**：始终启用、不可在设置里关闭，`Write`/`Edit`/删除与 shell 写入都会被拒绝。
+> 不要尝试修改它；确实需要更新时，告知用户由用户手动编辑。
 
 ## 0. 使用约定
 
@@ -61,14 +62,14 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   - custom：默认 `low` / `medium` / `high`，可在 profile 的 `reasoning.levels` 里覆盖
 - 网关实际是 OpenAI 协议时，在 profile 里加 `"canonical": "openai"`，档位与参数就按 OpenAI 走。
 - 顶栏模型名后直接显示当前档位（如 `deepseek-flash · high`）；`/model` 里选过的档位按模型名记忆。
-- 模型配置写在 `config/config.json` 的 `model` 段，可选项在 `model_profiles` 中预置。
+- 模型配置写在 `~/.alex/config.json` 的 `model` 段，可选项在 `model_profiles` 中预置。
 
 ## 4. 权限模式
 
 - `accept`：文件修改与危险命令需要确认，其余自动放行。
 - `bypass`：全部自动放行。
 - `explore`：只读，任何修改都被拒绝。
-- 危险命令由 `config/config.json` 的 `dangerous_commands` 正则判断；确认框可选
+- 危险命令由 `~/.alex/config.json` 的 `dangerous_commands` 正则判断；确认框可选
   允许一次 / 总是允许 / 拒绝。
 
 ## 5. 设置页
@@ -91,7 +92,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 | 作用域 | 路径 | 说明 |
 |---|---|---|
 | builtin | `alex/builtin/rules`、`alex/builtin/skills` | 随包发布、只读、始终启用，设置页不可关闭 |
-| global | `~/.alex/rules`、`~/.alex/skills` | 用户级，跨工作区复用；`config.json` 的 `global_dir` 可改 |
+| global | `~/.alex/rules`、`~/.alex/skills` | 用户级，跨工作区复用；`~/.alex/config.json` 的 `global_dir` 可改 |
 | workspace | `<workdir>/.alex/rules`、`<workdir>/.alex/skills` | 当前工作区，优先级最高 |
 
 合并语义：
@@ -100,24 +101,24 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   每段带 `<rule scope="..." file="...">` 来源标记。另外 `<workdir>/AGENTS.md`（配置里的 `extra_rules`）
   作为 workspace 作用域的附加规则一起注入。
 - **技能同名覆盖**：只保留最内层（workspace > global > builtin），避免向 Toolkit 注册两个同名工具。
-- 可见性开关用 `scope:name` 复合键。`global:` 项存在 `config.json` 的 `excluded_rules` /
+- 可见性开关用 `scope:name` 复合键。`global:` 项存在 `~/.alex/config.json` 的 `excluded_rules` /
   `excluded_skills`；`workspace:` 项存在该工作区自己的 `~/.alex/sessions/<工作区键>/settings.json`，
   关掉 `global:pdf` 不会连带关掉 `workspace:pdf`；builtin 条目拒绝关闭。
 
 记忆不参与作用域合并：只有当前工作区一份，放在 `<workdir>/.alex/Memory`。
 
-按项目区分的设置（跟着工作区走，不进共享 `config.json`，也不进仓库）：
+按项目区分的设置（跟着工作区走，不进共享 `~/.alex/config.json`，也不进仓库）：
 
 | 键 | 位置 | 语义 |
 | --- | --- | --- |
-| `permission_mode` | `~/.alex/sessions/<工作区键>/settings.json` | 权限姿态；`config.json` 里那份只是没覆盖过的工作区的默认值 |
+| `permission_mode` | `~/.alex/sessions/<工作区键>/settings.json` | 权限姿态；`~/.alex/config.json` 里那份只是没覆盖过的工作区的默认值 |
 | `subagent_level` | 同上 | 子代理派发强度（off / balanced / always） |
 | `snapshot_exclude` | 同上 | 快照排除项，整份覆盖全局那份 |
 | `excluded_rules` / `excluded_skills` | 同上 | `workspace:name` 形式的排除项 |
 | `mcp` | 同上 | MCP 启用面：`{server: {"enabled": bool, "disable_tools": [...]}}` |
 | `dangerous_commands` / `extra_rules` | 同上 | 只做追加，全局基线不减 |
 
-`config/mcp_servers.json` 仍是全局的（有哪些 server、怎么连）；哪个项目用得上、关哪些工具由 `mcp` 决定。
+`~/.alex/mcp_servers.json` 仍是全局的（有哪些 server、怎么连）；哪个项目用得上、关哪些工具由 `mcp` 决定。
 `/reload` 会重读共享配置，所以 `apply_workspace_settings()` 必须在 `reload_config()` 之后补一次。
 
 ### 5.2 本机凭据库
@@ -168,11 +169,15 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 - 卡片键盘：Enter 在非末项是"下一项"、末项才提交（右下角提示跟着焦点走）；缺必填项时在框旁
   显示"⚠ Required"而不是静默移焦点；单字段卡 Enter 直接提交；Esc 取消。窄屏或中文标签太长时
   标签自动堆到输入框上方，按真实显示宽度（中文两列）对齐，不再截断。
+- **登录先要凭据**：先用 `ListSecrets` 查本项目已存的，缺了就用一张 `fields` 卡问用户名和密码
+  （都 `store: true`），拿到句柄后自己填表或发请求；不要把整段登录交给接管，也不要让用户把
+  密码发到聊天里。
 - **一次性码不走这张卡**：kind 里带 otp / totp / hotp / 2fa / mfa / captcha / 验证码 / 短信 的字段
-  会被 `RequestSecret` 拒绝并要求改调 `RequestTakeover`，由用户自己在网站或应用里输入。
-  调 `RequestTakeover` 前先等几秒、复查页面，确认真的人工步骤（登录框 / 验证码 / 扫码 / 支付确认）
-  已在屏幕上，并填 `evidence` 说明看到了什么；页面只是慢就继续等，缺 evidence 或"还在加载"会被拒绝。
-  确实需要"用完即弃"的值（比如一次性下载口令）用 `store: false`。
+  会被 `RequestSecret` 拒绝，改由用户在自己浏览器里完成那一步；账号密码仍走凭据卡自动填。
+  `RequestTakeover` 只用于工具确实做不到的步骤：验证码 / 扫码 / MFA / 支付确认 / 必须真人点击的
+  SSO 交互。调用前先等几秒、复查页面，确认这些元素已在屏幕上，并填 `evidence` 说明看到了什么；
+  页面只是慢就继续等，缺 evidence 或"还在加载"会被拒绝。
+- 确实需要"用完即弃"的值（比如一次性下载口令）用 `store: false`。
 - 句柄可以写进任何工具参数：`Cmd("curl -H 'Authorization: Bearer {{secret:GITHUB_TOKEN}}' ...")`、
   配置文件内容、请求头。替换只发生在真正执行时。
 - 轮换：同名再 `RequestSecret` 一次会覆盖（`created` 保留，`updated` 刷新）；删除：删掉
@@ -216,7 +221,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 
 ### 8.2 新增 MCP
 
-文件：`config/mcp_servers.json`
+文件：`~/.alex/mcp_servers.json`
 
 ```json
 {
@@ -265,8 +270,8 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
   - 内置：`alex/builtin/rules/<topic>.md`
 - 规则是纯 Markdown、无 frontmatter，每次请求都会拼进 system prompt；三层**叠加**，
   同名文件也全部生效，workspace 后注入、优先级更高。只写长期有效的约束，越短越好；一条规则一个文件。
-- 模型：改 `config/config.json` 的 `model` 段（`provider`、`name`、`base_url`、`api_key_env`），
-  密钥只写进 `.env`（应在 `.gitignore` 中），不要写进 `config.json`，也不要打印在对话里。
+- 模型：改 `~/.alex/config.json` 的 `model` 段（`provider`、`name`、`base_url`、`api_key_env`），
+  密钥只写进 `.env`（应在 `.gitignore` 中），不要写进配置，也不要打印在对话里。
 - 需要新增 provider 分支时，先在 `alex/core/agent.py` 的 `build_model()` 里用框架自带模型类接入，
   禁止复制框架源码；此类代码改动前必须先征得用户同意。
 
@@ -315,11 +320,11 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 
 | 改动 | 生效方式 |
 |---|---|
-| `config/mcp_servers.json` | `/reload` |
+| `~/.alex/mcp_servers.json` | `/reload` |
 | `<scope>/skills/<name>/SKILL.md` | `/reload` |
 | `<scope>/rules/*.md`、`<workdir>/AGENTS.md` | `/reload` |
-| `config/config.json` 的 model / workdir | `/reload` |
-| `config/config.json` 新增字段、`alex/` 代码 | 重启应用 |
+| `~/.alex/config.json` 的 model / workdir | `/reload` |
+| `~/.alex/config.json` 新增字段、`alex/` 代码 | 重启应用 |
 
 **提醒 reload 的硬性要求**：以上任何改动都只写了磁盘，运行中的进程不会自动感知。
 收尾时必须单独一段写出“请在对话框输入 `/reload`”（结构性改动写“重启应用”），
