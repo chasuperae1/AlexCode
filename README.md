@@ -27,7 +27,7 @@ Built on [AgentScope](https://github.com/agentscope-ai/agentscope) and
 | **Sub-agents** | The main agent can dispatch self-contained sub-agents; multiple calls in one reply run concurrently with isolated context. The list opens in the chat area (click the `◐ N subagents` chip), `↑↓` picks one, `Enter` opens its read-only session, `Ctrl+X` stops just that one |
 | **Model retries** | Transient failures (429 / 5xx / dropped streams) are retried up to 10 times with exponential backoff and `retry-after` support; the status bar shows `Retrying n/10 in Ns · reason`, and a stream that already printed text is never replayed |
 | **Finishing the job** | Same rule as opencode: when a compaction happens mid-turn, the model is nudged with `Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.` — once per compaction, no task-list enforcement. `model.continue_mode: "tasks"` switches to the stricter variant (keep going while the list has `pending` / `in_progress`, up to `max_auto_continues`) |
-| **MCP** | Connects to local/remote servers from `config/mcp_servers.json` concurrently with a per-server timeout; a failing server is reported, not fatal, and a dropped pipe is reconnected once |
+| **MCP** | Connects to local/remote servers from `~/.alex/mcp_servers.json` concurrently with a per-server timeout; a failing server is reported, not fatal, and a dropped pipe is reconnected once |
 | **Skills / rules** | `skills/*/SKILL.md` is loaded on demand, `rules/*.md` is injected into the system prompt; both can be toggled and deleted in Settings, next to memory entries |
 | **Snapshots** | A workspace snapshot per turn; click a past message to restore files and conversation to that moment |
 | **Five themes** | Crimson / Dark / Light / Mono / Ember — pick one on the Settings → Preference card, or cycle with `Ctrl+T`; the choice is persisted |
@@ -111,14 +111,16 @@ API_KEY=sk-xxx          # provider key — never commit this
 MODEL_NAME=deepseek-flash
 ```
 
-Secrets live only in `.env` (already git-ignored). `config/config.json` stores just the
+Secrets live only in `.env` (already git-ignored). `~/.alex/config.json` stores just the
 **variable name** in `api_key_env`.
 
-### `config/config.json`
+### `~/.alex/config.json`
 
-The repo tracks only the template, `config/config.example.json`. On first run the app copies
-it to `config/config.json`; that real file is git-ignored because it holds the machine's own
-`workdir`, permission mode and theme. Delete it to fall back to the defaults again.
+Model and machine settings live with the rest of your data, not in the code tree. The repo
+tracks only the template, `config/config.example.json`; on first run the app copies it to
+`~/.alex/config.json` (`ALEX_HOME` overrides the directory). An older `config/config.json`
+inside the code tree is moved there once on startup. Delete the file to fall back to the
+defaults again.
 
 | Field | Purpose |
 |---|---|
@@ -160,13 +162,13 @@ stopped the reply yourself, and on non-Windows platforms. If the configured file
 the chime is skipped without any error — check the path first when a fresh clone is silent.
 
 The **Reply chime** switch on the Preference tab is the same as `notify.enabled`: flipping it
-writes the field back to `config/config.json` immediately, so the next reply in the running
+writes the field back to `~/.alex/config.json` immediately, so the next reply in the running
 session is already silent (or audible) without a restart.
 
 ### MCP
 
-The repository ships no MCP server configuration. Create `config/mcp_servers.json` yourself —
-that file is git-ignored, so absolute paths and tokens stay out of commits:
+The repository ships no MCP server configuration. Create `~/.alex/mcp_servers.json` yourself —
+it lives outside the code tree, so absolute paths and tokens stay out of commits:
 
 ```json
 {
@@ -248,7 +250,7 @@ a modal, `Ctrl+X` (inside the sub-agent list) stops the selected sub-agent.
 ```
 alex/            session core, tools, memory, permissions, TUI assembly
 termui/          terminal widget library (panels, progress, status bar, spinner)
-config/          config.json (create your own MCP config; it stays local)
+config/          config.example.json template and the legacy MCP config location
 rules/           local long-term rules, empty by default (.gitkeep placeholder)
 skills/alexcode/ read-only manual, the only bundled skill
 start.bat        one-click launcher for Windows
@@ -272,8 +274,8 @@ a public issue.
 - **Skills**: create `skills/<name>/SKILL.md` with `name` and `description` in the
   frontmatter, then `/reload`.
 - **Rules**: add `rules/<topic>.md` as plain Markdown; keep it short, one rule per file.
-- **MCP**: edit `config/mcp_servers.json` and `/reload`; status appears in Settings.
-- **Models**: change the `model` section of `config/config.json`; keys still live only in `.env`.
+- **MCP**: edit `~/.alex/mcp_servers.json` and `/reload`; status appears in Settings.
+- **Models**: change the `model` section of `~/.alex/config.json`; keys still live only in `.env`.
 
 ## Local development
 
@@ -285,7 +287,7 @@ Copy-Item .env.example .env
 python -m alex.tui
 ```
 
-- Code changes or new `config/config.json` fields require a restart; skills, rules and MCP
+- Code changes or new `~/.alex/config.json` fields require a restart; skills, rules and MCP
   only need `/reload`.
 - Commit messages use `feat:` / `fix:` / `refactor:` / `chore:` prefixes, see
   [CONTRIBUTING.md](CONTRIBUTING.md).

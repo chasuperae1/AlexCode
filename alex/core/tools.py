@@ -751,7 +751,7 @@ RequestTakeover for that single step and let the user type the code on the site.
 
 name: SHORT_UPPER_SNAKE handle, e.g. GITHUB_TOKEN (with `fields`, a card label).
 title / purpose / kind: optional card title, one-line reason, free-text kind.
-target: optional file the value belongs to, e.g. config/config.json.
+target: optional file the value belongs to, e.g. ~/.alex/config.json.
 fields: multi-field card (max 6); each item takes name, kind, label, mask,
         store (false = memory-only ~5 min, reusable until expiry), optional, placeholder."""
     input_schema: dict[str, Any] = {

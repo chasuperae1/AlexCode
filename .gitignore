@@ -38,11 +38,13 @@ agent_workspace/
 
 # ---------------------------------------------------------------
 # Local config: models, workdir and permissions differ per machine.
-# Only config/config.example.json belongs in the repo; the real file
-# is created from it on first run.
+# Only config/config.example.json belongs in the repo. The real files
+# live in ~/.alex; the copies below are legacy leftovers, renamed to
+# *.migrated after the one-time move, and must never be committed.
 # ---------------------------------------------------------------
 config/config.json
 config/mcp_servers.json
+config/*.migrated
 # config 保存用的跨进程锁与临时文件：崩溃残留也不该进仓库
 config/*.lock
 config/.*.tmp

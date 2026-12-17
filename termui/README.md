@@ -58,7 +58,7 @@ the chat UI.
 - **Meta line** — current model plus context tokens (used / total, percentage, distance to the
   compaction threshold), measured through `Model.count_tokens`.
 - **Commands** — `/model [name]` switches models (reads `model_profiles` from
-  `config/config.json` and persists the choice), `/reload`, `/clear`, `/theme`, `/tasks`, `/exit`.
+  `~/.alex/config.json` and persists the choice), `/reload`, `/clear`, `/theme`, `/tasks`, `/exit`.
 - **Event stream** — consumes AgentScope's native events directly: `ThinkingBlock*` shows
   reasoning, `ToolCallStart/ToolResultEnd` shows tools and timings, `mcp__server__tool` is
   recognized as an MCP call, the `Skill` tool shows the skill being read; loaded rules and

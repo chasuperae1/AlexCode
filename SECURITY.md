@@ -47,7 +47,7 @@ Out of scope for this project (still welcome to discuss):
 ## Notes for users
 
 - `bypass` skips every confirmation; use it only when you fully trust the task.
-- Keep `.env` and `config/mcp_servers.json` out of commits, chats and screenshots.
+- Keep `.env` and `~/.alex/mcp_servers.json` out of commits, chats and screenshots.
 - Run in `explore` mode for a first pass in an unfamiliar repository.
 - Memory and snapshots live under `data/` and contain your conversations; clean them before
   sharing the project directory.

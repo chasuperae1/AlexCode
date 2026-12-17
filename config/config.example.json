@@ -111,6 +111,5 @@
   "extra_rules": [
     "AGENTS.md"
   ],
-  "excluded_skills": [],
-  "mcp_config": "config/mcp_servers.json"
+  "excluded_skills": []
 }

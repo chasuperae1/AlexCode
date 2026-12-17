@@ -7,7 +7,8 @@ quickly, but the conventions below are stable.
 
 - Python 3.10+ (3.11–3.13 recommended).
 - Node.js is only needed for the `playwright` MCP server; the core runs without it.
-- Never commit real credentials. `.env` is ignored, and so is `config/mcp_servers.json`.
+- Never commit real credentials. `.env` is ignored, and model/MCP config lives outside the
+  repo in `~/.alex/`.
 
 ```powershell
 git clone https://github.com/chasuperae1/AlexCode.git
@@ -66,7 +67,7 @@ One commit does one thing. Formatting-only or rename-only noise belongs in its o
    data directories, command behaviour).
 3. Launch the app on Windows at least once and manually check the affected feature before merging.
 4. Update `README.md` and `skills/alexcode/SKILL.md` when user-visible behaviour changes.
-5. When changing `config/config.json` fields, keep old config files working without those fields.
+5. When changing `~/.alex/config.json` fields, keep old config files working without those fields.
 
 ## Adding skills or rules
 
@@ -83,7 +84,7 @@ stay local and are excluded by `.gitignore`, so they never end up in a commit:
 ## Do not commit
 
 `__pycache__`, `.pytest_cache`, `.venv`, `data/`, `agent_workspace/`, `design/`, `tests/`,
-personal skills and rules, `config/mcp_servers.json`, or any `.env`.
+personal skills and rules, `~/.alex/mcp_servers.json`, or any `.env`.
 `.gitignore` covers all of these; if something shows up in `git status`, find out why first.
 
 ## Code of conduct

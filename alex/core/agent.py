@@ -5,8 +5,8 @@
 - DeepSeekChatModel         : 模型接入
 - Toolkit + 内置工具        : 文件读写、搜索、命令执行
 - LocalSkillLoader          : 技能（skills/<name>/SKILL.md）
-- MCPClient                 : MCP 工具（config/mcp_servers.json）
-- PermissionEngine          : 工具权限（config/config.json）
+- MCPClient                 : MCP 工具（~/.alex/mcp_servers.json）
+- PermissionEngine          : 工具权限（~/.alex/config.json）
 - Subagent (tool)          : 并发派发子代理（alex/subagents.py）
 """
 
@@ -225,7 +225,7 @@ def build_verifier(model, backend, on_result=None) -> Agent:
 
 
 async def build_mcps() -> list[MCPClient]:
-    """按 config/mcp_servers.json 创建并并发连接 MCP 客户端。
+    """按 ~/.alex/mcp_servers.json 创建并并发连接 MCP 客户端。
 
     配置口径与 opencode 一致：``type`` 支持 local/remote（旧写法的 stdio/http
     仍然有效），``command`` 可以写成数组，另有 ``enabled`` / ``timeout``（毫秒）/
@@ -409,7 +409,7 @@ def build_model(
     on_retry: Callable[[int, int, float, str], None] | None = None,
     cfg: dict | None = None,
 ):
-    """按 config/config.json 的 provider 构造模型，密钥从 .env 读取。
+    """按 ~/.alex/config.json 的 provider 构造模型，密钥从 .env 读取。
 
     ``on_retry`` 在每次重试等待前被调用（attempt, attempts, delay, reason），
     供会话层把 "正在重试" 显示到状态栏。重试策略见 :mod:`alex.core.retry`。

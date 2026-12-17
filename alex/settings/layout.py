@@ -466,7 +466,7 @@ class SettingsLayoutMixin:
                     )
             yield Static(
                 "Tone and per-event switches live in "
-                "config/config.json → notify. Windows only.",
+                "~/.alex/config.json → notify. Windows only.",
                 id="settings-notify-note",
                 classes="settings-pref-note",
             )

@@ -28,10 +28,32 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "config" / "config.json"
+
+# 用户级数据根：聊天记录、日志、粘贴图、快照以及模型/MCP 配置都放这里，
+# 代码目录只保留代码和随包分发的只读资源。可用 ``ALEX_HOME`` 覆盖。
+ALEX_HOME_ENV = "ALEX_HOME"
+DEFAULT_HOME_DIR = "~/.alex"
+MIGRATION_MARKER = ".migrated"
+
+MCP_CONFIG_NAME = "mcp_servers.json"
+
+
+def config_home() -> Path:
+    """配置目录：``ALEX_HOME`` > ``~/.alex``。
+
+    这里不读 ``CONFIG``：config.json 自己就在这个目录里，读它会造成循环。
+    配置里的 ``global_dir`` 只改技能/规则的位置，不搬这份配置。
+    """
+    raw = os.environ.get(ALEX_HOME_ENV) or DEFAULT_HOME_DIR
+    return Path(raw).expanduser()
+
+
+CONFIG_PATH = config_home() / "config.json"
 # 仓库只跟踪模板：真正的 config.json 含本机 workdir、权限模式，不入库。
 # 首次运行从这里复制一份，缺文件也不会起不来。
 CONFIG_EXAMPLE_PATH = ROOT / "config" / "config.example.json"
+# 旧版把配置放在代码目录里；启动时搬迁一次，读取时也兼容旧位置。
+LEGACY_CONFIG_PATH = ROOT / "config" / "config.json"
 
 # 作用域从低到高；同名技能由靠后的作用域胜出
 SCOPE_ORDER = ("builtin", "global", "workspace")
@@ -46,13 +68,7 @@ SCOPE_LABELS = {
 LOCKED_SKILLS = frozenset({"alexcode"})
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
-DEFAULT_GLOBAL_DIR = "~/.alex"
 WORKSPACE_CONFIG_DIR = ".alex"
-
-# 用户级数据根：聊天记录、日志、粘贴图、快照等运行时数据都放这里，
-# 代码目录只保留代码和随包分发的只读资源。可用 ``ALEX_HOME`` 覆盖。
-ALEX_HOME_ENV = "ALEX_HOME"
-MIGRATION_MARKER = ".migrated"
 
 
 def home_dir() -> Path:
@@ -60,7 +76,7 @@ def home_dir() -> Path:
     raw = (
         os.environ.get(ALEX_HOME_ENV)
         or CONFIG.get("global_dir")
-        or DEFAULT_GLOBAL_DIR
+        or DEFAULT_HOME_DIR
     )
     return Path(str(raw)).expanduser()
 
@@ -389,6 +405,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
@@ -450,15 +467,29 @@ def _config_lock(timeout: float = 2.0):
             handle.close()
 
 
+def _config_source() -> Path:
+    """要读的配置文件：新位置优先，没有才用旧版代码目录里的那份。
+
+    读的时候不搬文件：测试和只读工具导入本模块时不该改磁盘。真正的搬迁
+    由 ``migrate_legacy_config`` 在应用启动时做一次。
+    """
+    if CONFIG_PATH.exists():
+        return CONFIG_PATH
+    if LEGACY_CONFIG_PATH.is_file():
+        return LEGACY_CONFIG_PATH
+    return CONFIG_PATH
+
+
 def _read_config() -> dict:
-    if not CONFIG_PATH.exists() and CONFIG_EXAMPLE_PATH.exists():
+    path = _config_source()
+    if not path.exists() and CONFIG_EXAMPLE_PATH.exists():
         _atomic_write_text(
             CONFIG_PATH,
             CONFIG_EXAMPLE_PATH.read_text(encoding="utf-8"),
         )
-    data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"{CONFIG_PATH} must contain a JSON object")
+        raise ValueError(f"{path} must contain a JSON object")
     return data
 
 
@@ -577,6 +608,19 @@ def restore_config(snapshot: tuple[dict, dict]) -> None:
     _LOADED.update(loaded)
 
 
+def mcp_config_path() -> Path:
+    """MCP server 定义的路径。
+
+    默认跟 ``config.json`` 一起放在配置目录（``~/.alex/mcp_servers.json``）；
+    配置里显式写了 ``mcp_config`` 才按它来（相对路径按代码目录解析）。
+    """
+    raw = CONFIG.get("mcp_config")
+    if not raw:
+        return CONFIG_PATH.with_name(MCP_CONFIG_NAME)
+    path = Path(str(raw)).expanduser()
+    return path if path.is_absolute() else ROOT / path
+
+
 def project_path(key: str) -> Path:
     """配置项的绝对路径。
 
@@ -586,6 +630,8 @@ def project_path(key: str) -> Path:
         return session_file()
     if key == "snapshot_dir":
         return data_path("snapshots")
+    if key == "mcp_config":
+        return mcp_config_path()
     return ROOT / CONFIG[key]
 
 
@@ -927,6 +973,63 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def migrate_legacy_config() -> None:
+    """把旧版留在代码目录的 ``config.json`` / ``mcp_servers.json`` 搬进配置目录。
+
+    只做一次：目标已存在就跳过。旧文件改名成 ``*.migrated`` 留作备份，避免
+    有人继续改代码目录里那份却毫无效果。迁移失败不阻止启动——读取时仍会
+    兼容旧位置，下次启动再试。
+    """
+    legacy_dir = LEGACY_CONFIG_PATH.parent
+    try:
+        moved_config = False
+        if not CONFIG_PATH.exists() and LEGACY_CONFIG_PATH.is_file():
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(LEGACY_CONFIG_PATH, CONFIG_PATH)
+            moved_config = True
+        target_mcp = CONFIG_PATH.with_name(MCP_CONFIG_NAME)
+        legacy_mcp = legacy_dir / MCP_CONFIG_NAME
+        moved_mcp = False
+        if not target_mcp.exists() and legacy_mcp.is_file():
+            target_mcp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_mcp, target_mcp)
+            moved_mcp = True
+        if moved_config:
+            _drop_legacy_mcp_key(CONFIG_PATH)
+            LEGACY_CONFIG_PATH.replace(
+                legacy_dir / f"{LEGACY_CONFIG_PATH.name}.migrated"
+            )
+        if moved_mcp:
+            legacy_mcp.replace(legacy_dir / f"{MCP_CONFIG_NAME}.migrated")
+    except OSError:  # 搬迁失败不阻止启动：读取路径仍兼容旧位置
+        pass
+
+
+def _drop_legacy_mcp_key(path: Path) -> None:
+    """搬过来的 config.json 里如果还指着代码目录那份 MCP 定义，把键去掉。
+
+    去掉后走 ``mcp_config_path`` 的默认值，也就是新的配置目录。
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    raw = data.get("mcp_config")
+    if not isinstance(raw, str):
+        return
+    try:
+        pointed = Path(raw).expanduser()
+        if not pointed.is_absolute():
+            pointed = ROOT / pointed
+        legacy = (LEGACY_CONFIG_PATH.parent / MCP_CONFIG_NAME).resolve()
+        if pointed.resolve() != legacy:
+            return
+    except (OSError, RuntimeError):
+        return
+    data.pop("mcp_config", None)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
 def migrate_legacy_data() -> None:
     """把旧版留在代码目录 ``data/`` 里的运行时数据搬进数据根，只搬一次。
 
@@ -934,6 +1037,7 @@ def migrate_legacy_data() -> None:
     正在用的工作区；其余目录（快照、粘贴图、shell 全文、子代理正文）整目录
     搬走。日志和 ``data/Memory`` 是可丢弃的历史残留，不迁移。
     """
+    migrate_legacy_config()
     legacy = ROOT / "data"
     marker = data_path(MIGRATION_MARKER)
     if marker.exists() or not legacy.is_dir():

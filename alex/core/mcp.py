@@ -1,6 +1,6 @@
 """MCP 装配：按 opencode 的配置口径连接 MCP 服务器。
 
-配置写在 ``config/mcp_servers.json`` 的 ``mcpServers`` 下，三种写法都认：
+配置写在 ``~/.alex/mcp_servers.json`` 的 ``mcpServers`` 下，三种写法都认：
 
 - 旧写法（stdio）: ``{"type": "stdio", "command": "npx", "args": [...]}``
 - opencode local : ``{"type": "local", "command": ["npx", "-y", "pkg"], "environment": {...}, "cwd": "."}``
@@ -441,17 +441,15 @@ def _describe(exc: BaseException) -> str:
 
 
 def _is_project_config(path: Path) -> bool:
-    """这份配置是不是当前项目用的那一份。
+    """这份配置是不是当前项目用的那一份（默认在配置目录，可被 ``mcp_config`` 覆盖）。
 
     自定义路径（测试、一次性脚本）不叠加工作区开关：那些开关永远对应
-    配置里 ``mcp_config`` 指向的共享文件。
+    ``mcp_config_path()`` 指向的共享文件。
     """
-    from alex.config import CONFIG, project_path
+    from alex.config import mcp_config_path
 
-    if "mcp_config" not in CONFIG:
-        return False
     try:
-        return Path(path).resolve() == project_path("mcp_config").resolve()
+        return Path(path).resolve() == mcp_config_path().resolve()
     except (OSError, RuntimeError):
         return False
 
