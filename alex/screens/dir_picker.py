@@ -95,6 +95,15 @@ class DirectoryPicker(ModalScreen[Path | None]):
         parent = self._path.parent
         if parent != self._path:
             entries.append((_PARENT, ".. (parent)"))
+        # 盘符固定排在顶部：任何层级都能直接切盘，不必先爬到根目录再翻到列表末尾
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                root = Path(f"{letter}:\\")
+                try:
+                    if root.exists() and root != self._path:
+                        entries.append((f"{_DRIVE}{root}", f"  {root}"))
+                except OSError:
+                    continue
         try:
             children = sorted(
                 (path for path in self._path.iterdir() if path.is_dir()),
@@ -105,14 +114,6 @@ class DirectoryPicker(ModalScreen[Path | None]):
         entries.extend(
             (f"{_DIR}{child}", f"  {child.name}/") for child in children
         )
-        if os.name == "nt" and parent == self._path:
-            for letter in string.ascii_uppercase:
-                root = Path(f"{letter}:\\")
-                try:
-                    if root.exists() and root != self._path:
-                        entries.append((f"{_DRIVE}{root}", f"  {root}"))
-                except OSError:
-                    continue
         return entries
 
     def _refresh(self) -> None:

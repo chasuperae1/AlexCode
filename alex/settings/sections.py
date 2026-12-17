@@ -164,17 +164,27 @@ class SectionsMixin:
         self._update_badges(self._current_section())
         self._notify_change("rule", toggle_key(scope, name), enabled)
 
-    def _set_tool(self, index: int, enabled: bool, *, notify: bool = True) -> None:
+    def _set_tool(self, index: int, enabled: bool) -> None:
+        server, name, _description, _current = self._mcp_tools[index]
+        if not self._apply_tool(index, enabled):
+            return
+        self._update_group(index)
+        self._update_badges(self._current_section())
+        self._notify_change("mcp", f"{server}/{name}", enabled)
+
+    def _apply_tool(self, index: int, enabled: bool) -> bool:
+        """只改单个工具的数据与行内控件，不碰服务器汇总卡。
+
+        批量切换整个服务器时逐条调用它，最后再统一刷新一次服务器卡，
+        避免每条工具变更都把服务器下拉框拨到中间状态。
+        """
         server, name, description, current = self._mcp_tools[index]
         if current == enabled:
-            return
+            return False
         self._mcp_tools[index] = (server, name, description, enabled)
         self.query_one(f"#mcp-dot-{index}", StatusDot).set_value(enabled)
         self._sync_select(f"#mcp-mode-{index}", enabled)
-        self._update_group(index)
-        self._update_badges(self._current_section())
-        if notify:
-            self._notify_change("mcp", f"{server}/{name}", enabled)
+        return True
 
     def _set_server(self, group_index: int, enabled: bool) -> None:
         server, tool_indices = self._mcp_groups[group_index]
@@ -185,9 +195,11 @@ class SectionsMixin:
             self._update_server_card(group_index)
             self._update_badges(self._current_section())
             return
+        # 先批量改完所有工具行（不逐条刷新汇总），再统一刷新一次服务器卡
         for index in tool_indices:
-            self._set_tool(index, enabled, notify=False)
+            self._apply_tool(index, enabled)
         self._update_server_card(group_index)
+        self._update_badges(self._current_section())
         self._notify_change("server", server, enabled)
 
     def _server_enabled(self, server: str) -> bool:
@@ -224,7 +236,10 @@ class SectionsMixin:
         select = self.query_one(selector, Select)
         value = _mode_value(enabled)
         if select.value != value:
-            select.value = value
+            # 程序化同步控件状态时屏蔽 Changed：否则这条消息会被
+            # on_select_changed 当成用户操作，来回改写服务器/工具状态。
+            with select.prevent(Select.Changed):
+                select.value = value
         self._select_values[select.id or ""] = value
 
     def _update_server_card(self, group_index: int) -> None:

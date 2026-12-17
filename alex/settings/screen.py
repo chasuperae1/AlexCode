@@ -130,7 +130,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._changed_kinds: set[str] = set()
         self._detail_open: tuple[str, int] | None = None
         # 记录每个下拉框最后设定的值：Select 的 Changed 消息可能滞后，
-        # 只把与记录不同的消息当成用户操作，避免程序化赋值造成回环。
+        # 只把与记录不同的消息当成用户操作。程序化赋值已在 _sync_select
+        # 里用 prevent 屏蔽，这里额外挡住挂载时的首条消息与迟到事件。
         self._select_values: dict[str, str] = {}
         # 主题套用推到下一帧做，期间在卡片头上转一个小加载指示
         self._pending_theme = ""
