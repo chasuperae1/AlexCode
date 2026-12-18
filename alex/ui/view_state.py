@@ -39,6 +39,7 @@ HISTORY_KINDS: frozenset[str] = frozenset(
         "shell_card",
         "compaction",
         "changes",
+        "tool_diff",
         "stats",
         "subagent",
     }
@@ -49,6 +50,7 @@ HISTORY_KINDS: frozenset[str] = frozenset(
 DEDUPE_FIELDS: dict[str, tuple[str, ...]] = {
     "compaction": ("segment_id",),
     "changes": ("checkpoint", "exchange_id"),
+    "tool_diff": ("id",),
     "shell_card": ("request_id",),
     "stats": ("exchange_id",),
     "subagent": ("id",),

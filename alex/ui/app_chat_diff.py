@@ -70,6 +70,7 @@ class ChatDiffMixin:
         card = diff_card(
             diff_text,
             self.current_theme,
+            clock=str(data.get("clock") or ""),
             path_hint=str(data.get("path") or data.get("file_path") or ""),
         )
         if card is None:

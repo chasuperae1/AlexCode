@@ -10,7 +10,7 @@ from textual.widgets import Static
 
 from alex.core.snapshots import Checkpoint
 from alex.daemon.client import LinkError
-from alex.ui.chat_blocks import thinking_record
+from alex.ui.chat_blocks import diff_card, thinking_record
 from alex.ui.constants import ASSISTANT, DEBUG_KINDS, USER
 from alex.ui.activity import SHELL_TOOLS, SubagentRow
 from alex.ui.chat_window import (
@@ -90,6 +90,8 @@ class _HistoryBuild:
     shell_cards: dict[str, ShellPermissionCard] = field(default_factory=dict)
     # 已有 changes 记录的回合：变更卡由记录还原，不再用 checkpoint 补第二张
     changes_exchanges: set[int] = field(default_factory=set)
+    # 已有逐条 tool_diff 记录的回合：卡片按记录逐条还原，旧兜底逻辑不再插卡
+    tool_diff_exchanges: set[int] = field(default_factory=set)
     # 上一条历史类型：连续 verifier_text 只挂一次角色行
     last_kind: str = ""
     # 这一批攒着要凝成一张摘要卡的工具/变更记录的区间：卡片要带着它报销
@@ -108,6 +110,20 @@ def _changes_exchanges(history: list[tuple[str, str]]) -> set[int]:
             data = json.loads(content)
             checkpoint = data.get("checkpoint") or {}
             exchanges.add(int(checkpoint.get("exchange_id") or 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return exchanges
+
+
+def _tool_diff_exchanges(history: list[tuple[str, str]]) -> set[int]:
+    """扫出已有逐条 tool_diff 记录的回合 id（老会话没有这类记录）。"""
+    exchanges: set[int] = set()
+    for kind, content in history:
+        if kind != "tool_diff":
+            continue
+        try:
+            data = json.loads(content)
+            exchanges.add(int(data.get("exchange_id") or 0))
         except (TypeError, ValueError, AttributeError):
             continue
     return exchanges
@@ -222,6 +238,7 @@ class HistoryMixin:
             remaining=remaining,
             skip_shell_request=skip_request,
             changes_exchanges=_changes_exchanges(self.view.history),
+            tool_diff_exchanges=_tool_diff_exchanges(self.view.history),
         )
         self._build_history(build, checkpoint_by_user, start=start, end=end)
         self._insert_window_edges(build, start, end, len(self.view.history))
@@ -495,6 +512,7 @@ class HistoryMixin:
             concise=self._concise,
             remaining=remaining,
             changes_exchanges=_changes_exchanges(history),
+            tool_diff_exchanges=_tool_diff_exchanges(history),
         )
         self._build_history(build, checkpoint_by_user, start=start, end=end)
         self._md_build_width = 0
@@ -1253,6 +1271,8 @@ class HistoryMixin:
                 continue
             if kind == "shell_card":
                 self._history_shell_card_entry(build, content)
+            elif kind == "tool_diff":
+                self._history_tool_diff_entry(build, content)
             elif kind == "compaction":
                 self._history_compaction_entry(build, content)
             elif kind == "changes":
@@ -1357,6 +1377,36 @@ class HistoryMixin:
         build.widgets.append(card)
         if request_id:
             build.shell_cards[request_id] = card
+
+    def _history_tool_diff_entry(
+        self, build: _HistoryBuild, content: str
+    ) -> None:
+        """逐条 Edit / Write diff：用和实时同一个构造函数还原卡片。
+
+        记录里带着当时那份 diff 正文、路径和时间，不再去取整轮 checkpoint
+        的 diff——那样一轮只能挤出一张，还会把最后一次改动画到第一次头上。
+        """
+        if build.concise:
+            # 简洁模式只有一张步骤汇总卡，不按逐条记录挂 diff 卡
+            return
+        try:
+            data = json.loads(content)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        diff_text = str(data.get("diff") or "")
+        if not diff_text:
+            return
+        card = diff_card(
+            diff_text,
+            build.theme,
+            clock=str(data.get("clock") or ""),
+            path_hint=str(data.get("path") or ""),
+        )
+        if card is None:
+            return
+        build.widgets.append(card)
 
     def _history_compaction_entry(
         self, build: _HistoryBuild, content: str
@@ -1464,9 +1514,12 @@ class HistoryMixin:
     def _history_tool_card_entry(
         self, build: _HistoryBuild, kind: str, content: str
     ) -> None:
+        # 新会话每条 Edit/Write 都有自己的 tool_diff 记录，不再拿整轮 checkpoint
+        # 在第一行 Edit done 上硬补一张（只有老会话才走这段兜底）。
         if (
             kind != "result"
             or build.current_exchange is None
+            or build.current_exchange in build.tool_diff_exchanges
             or build.current_exchange in build.tool_card_done
             or not content.startswith(("Write done", "Edit done"))
         ):
@@ -1534,6 +1587,7 @@ class HistoryMixin:
             and len(checkpoint.files) == 1
             and checkpoint.exchange_id not in build.tool_card_done
             and checkpoint.exchange_id not in build.changes_exchanges
+            and checkpoint.exchange_id not in build.tool_diff_exchanges
         ):
             card = self._history_tool_card(checkpoint)
             if card is not None:

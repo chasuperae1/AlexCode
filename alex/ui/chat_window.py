@@ -29,7 +29,7 @@ def record_weight(kind: str, text: str) -> int:
     普通记录 1；超长正文按 2000 字符一档加权，避免一条 30k 的回复
     在预算里只算作 1 而把窗口撑爆。
     """
-    if kind in ("compaction", "stats", "changes"):
+    if kind in ("compaction", "stats", "changes", "tool_diff"):
         return 1
     return 1 + max(len(text) - 2000, 0) // 2000
 

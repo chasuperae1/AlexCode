@@ -35,6 +35,21 @@ from alex.session.common import (
 _SHELL_PREVIEW_LINES = 30
 _SHELL_OFFLOAD_CHARS = 2000
 _SHELL_RETENTION_DAYS = 7
+# 逐条 Edit/Write diff 跟着 record 进 history（单条 20000 字上限），超长先在
+# 行边界截断；实时事件与历史记录用同一份文本，回放出的卡片才和实时一致。
+_TOOL_DIFF_RECORD_CHARS = 8000
+
+
+def _clip_tool_diff(diff_text: str, limit: int = _TOOL_DIFF_RECORD_CHARS) -> str:
+    """把逐条 diff 裁到能安全塞进一条 history 记录的长度。"""
+    if len(diff_text) <= limit:
+        return diff_text
+    head = diff_text[:limit]
+    cut = head.rfind("\n")
+    if cut > 0:
+        head = head[:cut]
+    hidden = len(diff_text) - len(head)
+    return f"{head}\n… {hidden} more char(s) hidden"
 
 
 @dataclass
@@ -744,15 +759,45 @@ class ReplyMixin:
         diff_text = self._tool_change_diff(event.tool_call_id, name)
         if not ok:
             diff_text = ""
+        diff_text = _clip_tool_diff(diff_text)
         # diff 只是渲染素材；路径单独带上，卡片标题不会被解析失败拖成空白
         change_path = self._tool_arg(event.tool_call_id, "file_path") or self._tool_arg(
             event.tool_call_id, "path"
         )
+        clock = time.strftime("%H:%M:%S")
+        # 逐条 diff 随结果一起落 history：重建时按实时同款卡片逐条还原，
+        # 不再靠整轮 checkpoint 去猜哪条 Edit 该补卡、一轮最多一张。
+        tool_diff = (
+            {
+                "id": event.tool_call_id,
+                "exchange_id": run.exchange_id,
+                "path": change_path,
+                "clock": clock,
+                "diff": diff_text,
+            }
+            if diff_text
+            else None
+        )
         if not card_logged:
             self.history.append((kind, text))
+        if tool_diff is not None:
+            self.history.append(
+                ("tool_diff", json.dumps(tool_diff, ensure_ascii=False))
+            )
         self._save_history()
-        # shell 卡的结果由 shell_card 事件承载，tool_result 只带普通结果行
-        record = {} if card_logged else record_payload(kind, text)
+        # shell 卡的结果由 shell_card 事件承载，tool_result 只带普通结果行；
+        # 逐条 diff 是同一事件里的第二条记录，界面写历史和实时挂卡共用这一份。
+        # 只有一条记录时保持原来的单条形状，普通工具的结果事件不变样。
+        records: list[list[Any]] = []
+        if not card_logged:
+            records.append([kind, text])
+        if tool_diff is not None:
+            records.append(["tool_diff", tool_diff])
+        record_field: dict[str, Any] = (
+            {}
+            if not records
+            else {"record": records[0] if len(records) == 1 else records}
+        )
         self.emit(
             "tool_result",
             {
@@ -767,13 +812,14 @@ class ReplyMixin:
                 "text": text,
                 "diff": diff_text,
                 "path": change_path,
+                "clock": clock,
                 "card_logged": card_logged,
                 "command": payload.get("command", "") if payload else "",
                 "stdout": stats.get("stdout", ""),
                 "line_count": stats.get("line_count", 0),
                 "exit_code": stats.get("exit_code"),
                 "output_path": stats.get("output_path", ""),
-                **record,
+                **record_field,
             },
         )
         self._set_activity(text)
