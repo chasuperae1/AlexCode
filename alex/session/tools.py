@@ -1007,20 +1007,9 @@ class ToolsMixin:
             if stored is None:
                 return ""
             return text_diff(path, stored[1], str(args.get("content") or ""))
-        old = str(args.get("old_string") or "")
-        new = str(args.get("new_string") or "")
-        if not old:
-            return ""
-        if stored is None or old not in stored[1]:
-            # 原文没读到（新建 / 路径漂移）：退回片段对比，至少能看到改了什么
-            return text_diff(path, old, new)
-        base = stored[1]
-        after = (
-            base.replace(old, new)
-            if args.get("replace_all")
-            else base.replace(old, new, 1)
-        )
-        return text_diff(path, base, after)
+        from alex.core.edit_ops import diff_for_edit_args
+
+        return diff_for_edit_args(path, stored[1] if stored else None, args)
 
     def _skill_arg(self, tool_call_id: str) -> str:
         raw = self._tool_args.pop(tool_call_id, "")

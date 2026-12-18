@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import difflib
 import glob
 import os
 import re
@@ -15,6 +16,7 @@ from typing import Any, Awaitable, Callable
 
 from agentscope.message import TextBlock
 from agentscope.permission import PermissionBehavior, PermissionDecision
+from agentscope.state import AgentState
 from agentscope.tool import (
     Edit,
     Glob,
@@ -28,8 +30,10 @@ from agentscope.tool import (
     ToolChunk,
     Write,
 )
+from agentscope.tool._builtin._backend import _normalize_newlines
 from agentscope.tool._response import ToolResultState
 
+from alex.core.edit_ops import EditOpError, apply_edit_ops, parse_edit_ops
 from alex.core.permissions import is_dangerous_command, is_locked_skill_path  # noqa: F401
 from alex.core.tool_chunks import error_chunk
 from alex.core.tools_web import TrackedLocalBackend, WebSearch  # re-exported
@@ -229,14 +233,197 @@ Reads from the top (up to 2000 lines) unless you pass offset / limit."""
 
 
 class CompactEdit(Edit):
-    """Edit 的精简描述：Read 前置、精确匹配、唯一性这三条留下来，删掉通用劝告。"""
+    """Edit 的精简描述：补齐多处修改，其余规则保持紧凑。"""
 
-    description: str = """Replace an exact string in a file.
+    description: str = """Edit a file with one or more exact string replacements.
 
 - Read the file first: an edit without a prior Read fails.
+- To change multiple places in the same file, pass `edits` in one call:
+  a list of {old_string, new_string, replace_all?} applied in order and
+  atomically (if any replacement fails, nothing is written).
+- For a single change, old_string and new_string may be passed directly.
 - old_string must match exactly, whitespace included; strip the line-number prefix that Read prints.
-- Fails when old_string is not unique: add surrounding context, or set replace_all.
+- Each old_string must be unique unless replace_all is true: add surrounding context, or set replace_all.
 - Prefer editing existing files over writing new ones."""
+
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "file_path": {
+                "type": "string",
+                "description": "The absolute path to the file to edit.",
+            },
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "description": (
+                    "Multiple exact replacements in the same file, applied "
+                    "in order as one atomic edit. Use this instead of several "
+                    "Edit calls when changing 2+ places."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "The nonempty string to replace. Must match "
+                                "exactly including whitespace and indentation."
+                            ),
+                        },
+                        "new_string": {
+                            "type": "string",
+                            "description": "The string to replace old_string with.",
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": (
+                                "If true, replace all occurrences of this "
+                                "old_string. If false (default), only replace "
+                                "if there is exactly one occurrence."
+                            ),
+                            "default": False,
+                        },
+                    },
+                    "required": ["old_string", "new_string"],
+                },
+            },
+            "old_string": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Single-edit form: the nonempty string to replace. Must "
+                    "match exactly including whitespace and indentation."
+                ),
+            },
+            "new_string": {
+                "type": "string",
+                "description": "Single-edit form: the string to replace old_string with.",
+            },
+            "replace_all": {
+                "type": "boolean",
+                "description": (
+                    "Single-edit form: if true, replace all occurrences. If "
+                    "false (default), only replace if there is exactly one "
+                    "occurrence."
+                ),
+                "default": False,
+            },
+        },
+        "required": ["file_path"],
+    }
+
+    async def call(  # type: ignore[override]
+        self,
+        file_path: str,
+        old_string: str | None = None,
+        new_string: str | None = None,
+        replace_all: bool = False,
+        edits: list[dict[str, Any]] | None = None,
+        _agent_state: AgentState | None = None,
+    ) -> ToolChunk:
+        """应用一组（或单个）精确字符串替换，整批成功才写盘。"""
+        args: dict[str, Any] = {"file_path": file_path}
+        if old_string is not None:
+            args["old_string"] = old_string
+        if new_string is not None:
+            args["new_string"] = new_string
+        if replace_all:
+            args["replace_all"] = replace_all
+        if edits is not None:
+            args["edits"] = edits
+        try:
+            ops = parse_edit_ops(args)
+        except EditOpError as exc:
+            return error_chunk(f"Error: {exc}")
+
+        if not self._backend.isabs(file_path):
+            return error_chunk(
+                f"Error: file_path must be an absolute path, got: {file_path}"
+            )
+        if not await self._backend.file_exists(file_path):
+            return error_chunk(f"Error: File not found: {file_path}")
+
+        if _agent_state is not None:
+            mtime = await self._backend.stat_mtime(file_path)
+            cache = await _agent_state.tool_context.get_cache(
+                file_path,
+                mtime=mtime,
+            )
+            if cache is None:
+                return error_chunk(
+                    "Error: To edit a file, you must first read it using the "
+                    "Read tool."
+                )
+            content = "".join(cache.lines)
+        else:
+            try:
+                raw = await self._backend.read_file(file_path)
+                content = _normalize_newlines(raw.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                return error_chunk(f"Error reading file: {exc}")
+
+        try:
+            updated_content, counts = apply_edit_ops(
+                content,
+                ops,
+                file_path=file_path,
+            )
+        except EditOpError as exc:
+            return error_chunk(f"Error: {exc}")
+
+        try:
+            await self._backend.write_file(
+                file_path,
+                updated_content.encode("utf-8"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return error_chunk(f"Error writing file: {exc}")
+
+        if _agent_state is not None:
+            await _agent_state.tool_context.cache_file(
+                file_path=file_path,
+                lines=_normalize_newlines(updated_content).splitlines(
+                    keepends=True
+                ),
+                mtime=await self._backend.stat_mtime(file_path),
+            )
+
+        diff_text = "".join(
+            difflib.unified_diff(
+                content.splitlines(keepends=True),
+                updated_content.splitlines(keepends=True),
+                fromfile=f"a/{file_path}",
+                tofile=f"b/{file_path}",
+                n=3,
+            )
+        )
+
+        if len(ops) == 1:
+            op = ops[0]
+            replacement_msg = (
+                f"all {counts[0]} occurrences" if op.replace_all else "1 occurrence"
+            )
+            text = f"Successfully replaced {replacement_msg} in {file_path}"
+            occurrences = counts[0] if op.replace_all else 1
+        else:
+            text = f"Successfully applied {len(ops)} edits in {file_path}"
+            occurrences = sum(counts)
+
+        metadata: dict[str, Any] = {
+            "diff": diff_text,
+            "file_path": file_path,
+            "occurrences": occurrences,
+        }
+        if len(ops) > 1:
+            metadata["edits"] = len(ops)
+        return ToolChunk(
+            content=[TextBlock(text=text)],
+            state=ToolResultState.RUNNING,
+            is_last=True,
+            metadata=metadata,
+        )
 
 
 class CompactWrite(Write):

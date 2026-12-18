@@ -117,19 +117,9 @@ def change_diff(name: str, args: dict, before: tuple[str, str] | None) -> str:
         if before is None:
             return ""
         return text_diff(path, before[1], str(args.get("content") or ""))
-    old = str(args.get("old_string") or "")
-    new = str(args.get("new_string") or "")
-    if not old:
-        return ""
-    if before is None or old not in before[1]:
-        return text_diff(path, old, new)
-    base = before[1]
-    after = (
-        base.replace(old, new)
-        if args.get("replace_all")
-        else base.replace(old, new, 1)
-    )
-    return text_diff(path, base, after)
+    from alex.core.edit_ops import diff_for_edit_args
+
+    return diff_for_edit_args(path, before[1] if before else None, args)
 
 
 def tool_label(name: str) -> tuple[str, str]:
