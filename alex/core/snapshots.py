@@ -223,6 +223,10 @@ class SnapshotStore:
         )
         return text.strip() or fallback
 
+    @staticmethod
+    def _nul_list(raw: bytes) -> list[bytes]:
+        return [item for item in raw.split(b"\0") if item]
+
     async def _snapshot_unlocked(self) -> str | None:
         self.last_error = None
         # 快速检测：如果工作区无变化，直接用 write-tree 返回缓存的 tree
@@ -239,7 +243,7 @@ class SnapshotStore:
         # snapshot_exclude 再排除会话/记忆等目录。随后只按这份清单暂存，
         # 避免把被 .gitignore 忽略的路径直接交给 git add 导致整个快照失败，
         # 也绝不使用 git add -f 绕过忽略规则。
-        code, manifest, err = await self._run(
+        code, candidate_raw, err = await self._run(
             "ls-files",
             "--cached",
             "--others",
@@ -254,6 +258,52 @@ class SnapshotStore:
                 err, "git ls-files failed while listing snapshot files"
             )
             return None
+        # --cached 会把“先进入索引、之后才被 .gitignore 忽略”的旧路径
+        # 也列出来；--exclude-standard 只过滤 --others，不会过滤已缓存项。
+        # 单独取出当前被忽略的索引路径，从待暂存清单和影子索引中一起清理，
+        # 这样历史树和已有检查点保持不动，后续快照也不会再撞上忽略规则。
+        code, cached_raw, err = await self._run(
+            "ls-files", "--cached", "-z", "--", "."
+        )
+        if code != 0:
+            self.last_error = self._error_text(
+                err, "git ls-files failed while reading the snapshot index"
+            )
+            return None
+        code, ignored_raw, err = await self._run(
+            "ls-files",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        )
+        if code != 0:
+            self.last_error = self._error_text(
+                err, "git ls-files failed while finding ignored index entries"
+            )
+            return None
+        candidate = self._nul_list(candidate_raw)
+        cached = self._nul_list(cached_raw)
+        ignored = set(self._nul_list(ignored_raw))
+        allowed = [path for path in candidate if path not in ignored]
+        allowed_set = set(allowed)
+        stale = [path for path in cached if path not in allowed_set]
+        if stale:
+            code, _out, err = await self._run(
+                "update-index",
+                "--force-remove",
+                "-z",
+                "--stdin",
+                stdin=b"".join(path + b"\0" for path in stale),
+            )
+            if code != 0:
+                self.last_error = self._error_text(
+                    err, "git update-index failed while removing stale entries"
+                )
+                return None
+        manifest = b"".join(path + b"\0" for path in allowed)
         if manifest:
             code, _out, err = await self._run(
                 "--literal-pathspecs",
