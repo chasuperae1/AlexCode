@@ -81,42 +81,14 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._rule_targets = list(data.rule_targets)
         self._skill_details = dict(data.skill_details)
         self._rule_details = dict(data.rule_details)
-        self._mcp_servers = [
-            (
-                (entry[0], entry[1], entry[2], entry[3])
-                if len(entry) >= 4
-                else (entry[0], entry[1], entry[2], entry[2])
-            )
-            for entry in data.mcp_servers
-            if entry
-        ]
-        self._mcp_tools = list(data.mcp_tools)
+        self._mcp_servers = []
+        self._mcp_tools = []
+        self._mcp_groups = []
+        self._tool_to_group = {}
+        self._load_mcp(data)
         self._tokens = dict(data.tokens)
         self._memory = dict(data.memory)
         self._bar_ratio = 0.0
-        tools_by_server: dict[str, list[int]] = {}
-        for index, (server, _name, _description, _enabled) in enumerate(
-            self._mcp_tools
-        ):
-            tools_by_server.setdefault(server, []).append(index)
-        # 卡片按已配置的服务器列表生成；未连接（如已排除）的服务器也要有卡片，
-        # 否则重载后拿不到它的工具，用户就失去了重新启用的入口。
-        groups: list[tuple[str, list[int]]] = []
-        seen: set[str] = set()
-        for name, _server_type, _connected, _enabled in self._mcp_servers:
-            if name in seen:
-                continue
-            seen.add(name)
-            groups.append((name, tools_by_server.get(name, [])))
-        for server, indices in tools_by_server.items():
-            if server not in seen:
-                groups.append((server, indices))
-        self._mcp_groups = groups
-        self._tool_to_group = {
-            tool_index: group_index
-            for group_index, (_server, indices) in enumerate(self._mcp_groups)
-            for tool_index in indices
-        }
         self._on_visibility_change = on_visibility_change
         self._on_display_mode_change = on_display_mode_change
         self._display_mode = (
@@ -140,6 +112,45 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._theme_spinner_frame = 0
         self._theme_spinner_timer = None
 
+    def _load_mcp(self, data: SettingsData) -> None:
+        """按一份 describe 数据重建 MCP 服务器/工具表与分组。
+
+        保存失败后设置页要按磁盘真实状态把开关拨回去，这份表必须整体换掉，
+        不能只改当前那一个开关：分组和索引是连着的。
+        """
+        self._mcp_servers = [
+            (
+                (entry[0], entry[1], entry[2], entry[3])
+                if len(entry) >= 4
+                else (entry[0], entry[1], entry[2], entry[2])
+            )
+            for entry in data.mcp_servers
+            if entry
+        ]
+        self._mcp_tools = list(data.mcp_tools)
+        tools_by_server: dict[str, list[int]] = {}
+        for index, (server, _name, _description, _enabled) in enumerate(
+            self._mcp_tools
+        ):
+            tools_by_server.setdefault(server, []).append(index)
+        # 卡片按已配置的服务器列表生成；未连接（如已排除）的服务器也要有卡片，
+        # 否则重载后拿不到它的工具，用户就失去了重新启用的入口。
+        groups: list[tuple[str, list[int]]] = []
+        seen: set[str] = set()
+        for name, _server_type, _connected, _enabled in self._mcp_servers:
+            if name in seen:
+                continue
+            seen.add(name)
+            groups.append((name, tools_by_server.get(name, [])))
+        for server, indices in tools_by_server.items():
+            if server not in seen:
+                groups.append((server, indices))
+        self._mcp_groups = groups
+        self._tool_to_group = {
+            tool_index: group_index
+            for group_index, (_server, indices) in enumerate(self._mcp_groups)
+            for tool_index in indices
+        }
 
     def on_mount(self) -> None:
         for select in self.query(Select):
@@ -553,7 +564,11 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         return set(self._deleted_kinds)
 
     async def apply_payload(self, payload: dict) -> None:
-        """删除后就地换掉数据与列表，避免关页重开时闪回聊天区。"""
+        """删除后就地换掉数据与列表，避免关页重开时闪回聊天区。
+
+        保存失败后的"拨回真实状态"也走这里：MCP 列表按新的 describe 整体
+        重建，开关回到磁盘上的实际值。
+        """
         data = SettingsData.from_payload(
             payload, display_mode=self._display_mode
         )
@@ -567,12 +582,14 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._skill_details = dict(data.skill_details)
         self._rule_details = dict(data.rule_details)
         self._memory = dict(data.memory)
+        self._load_mcp(data)
 
         section = self._current_section()
         target = {
             "rules": ("#settings-rule-list", self._compose_rules),
             "skills": ("#settings-skill-list", self._compose_skills),
             "memory": ("#settings-memory", self._compose_memory),
+            "mcp": ("#settings-mcp-list", self._compose_mcp),
         }.get(section)
         if target is None:
             return

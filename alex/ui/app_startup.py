@@ -151,6 +151,11 @@ class StartupMixin:
         {"delete_rule", "delete_skill", "delete_memory"}
     )
 
+    # 只有"请求没送到 / 响应丢了"才值得重连重试。服务端已经答复了错误的
+    # （save_failed、busy、stale_*…）重试只会变成重复请求：保存失败时目标
+    # 文件多半还被占着，再发一次照样失败，最后把异常抛进 worker。
+    _TRANSPORT_ERROR_CODES = frozenset({"link_error", "connection_closed"})
+
     async def _rpc(self, method: str, **params):
         """调用会话；连接失效时自动重连并重试一次。
 
@@ -170,6 +175,12 @@ class StartupMixin:
                     code="result_unknown",
                     unknown=True,
                 ) from exc
+            answered = (
+                exc.code not in self._TRANSPORT_ERROR_CODES
+                and not getattr(exc, "unknown", False)
+            )
+            if answered:
+                raise
             await self._reconnect(resume=True)
             return await self.link.rpc(method, **params)
 

@@ -90,10 +90,12 @@ class InputSettingsMixin:
             await asyncio.sleep(remain)
         self._stop_settings_spinner()
         self._settings_open = True
+        self._settings_screen = screen
         try:
             changed = await self.push_screen_wait(screen)
         finally:
             self._settings_open = False
+            self._settings_screen = None
         # 删除是就地刷新，不再关页重开；离开时只把类别汇总起来重建 agent
         pending = set(screen.deleted_kinds)
         if changed:
@@ -212,13 +214,59 @@ class InputSettingsMixin:
             self._settings_cache = None
 
     def _set_agent_visibility(self, kind: str, item: str, visible: bool) -> None:
+        """设置页开关：写入交给后台 worker，失败只提示、不让应用退出。
+
+        以前这里直接 ``run_worker(self._rpc(...))``：保存失败抛出的异常没人
+        接，Textual 的 Worker 默认 ``exit_on_error=True``，整个程序就闪退了。
+        """
         if self.link is None:
             return
         self.run_worker(
-            self._rpc(
-                "set_visibility", kind=kind, item=item, visible=visible
-            )
+            self._apply_visibility(kind, item, visible),
+            group="settings-visibility",
+            exit_on_error=False,
         )
+
+    def _visibility_lock(self) -> asyncio.Lock:
+        """开关请求的串行锁（按需创建，绑定在当前事件循环上）。"""
+        lock = getattr(self, "_settings_visibility_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._settings_visibility_lock = lock
+        return lock
+
+    async def _apply_visibility(
+        self, kind: str, item: str, visible: bool
+    ) -> None:
+        """写一次开关；失败时提示用户并把设置页拨回磁盘上的真实状态。"""
+        async with self._visibility_lock():
+            try:
+                await self._rpc(
+                    "set_visibility", kind=kind, item=item, visible=visible
+                )
+            except Exception as exc:
+                # 本地链路会原样抛 SessionError，远程链路抛 LinkError：
+                # 一律接住，不能让异常冒到 worker 里把应用带退出。
+                self.notify(
+                    f"Could not save {kind} setting: {exc}",
+                    severity="error",
+                    timeout=6,
+                )
+                await self._resync_settings_screen()
+
+    async def _resync_settings_screen(self) -> None:
+        """按磁盘真实状态刷新仍开着的设置页（开关拨回去）。"""
+        screen = getattr(self, "_settings_screen", None)
+        if screen is None:
+            return
+        payload = await self._describe_quietly()
+        if payload is None:
+            return
+        try:
+            await screen.apply_payload(payload)
+        except Exception:
+            # 界面已经关了或正在卸载：真实状态下次打开设置页自然会对上
+            pass
 
     def _set_display_mode(self, mode: str) -> None:
         """切换交互区显示模式：只存 TUI 偏好，下一轮渲染时生效。"""

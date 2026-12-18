@@ -14,10 +14,13 @@ from alex.config import (
     LOCKED_SKILLS,
     apply_workspace_model,
     apply_workspace_settings,
+    config_snapshot,
     memory_root,
     model_cfg_from_profile,
     model_snapshot,
+    mutate_workspace_settings,
     reload_config,
+    restore_config,
     restore_model,
     save_config,
     save_workspace_model,
@@ -26,7 +29,6 @@ from alex.config import (
     toggle_key,
     update_workspace_settings,
     workspace_path,
-    workspace_settings,
 )
 from alex.core import delegation, reasoning
 from alex.core.mcp import last_failures
@@ -568,20 +570,51 @@ class WorkspaceMixin:
     ) -> None:
         """全局排除项进共享配置；工作区排除项进本工作区的设置文件。"""
         if scope == "workspace":
-            current = set(workspace_settings().get(field) or [])
-            if visible:
-                current.discard(key)
-            else:
-                current.add(key)
-            update_workspace_settings({field: sorted(current)})
+
+            def mutate(state: dict) -> None:
+                current = set(state.get(field) or [])
+                if visible:
+                    current.discard(key)
+                else:
+                    current.add(key)
+                state[field] = sorted(current)
+
+            self._save_workspace_settings(mutate, f"{field} {key}")
             return
+        # 全局分支会先改内存再落盘：写失败必须整体回滚，否则内存里的开关
+        # 和磁盘上的真实状态就分家了，下一次保存还会把旧值当成新改动写回去。
+        snapshot = config_snapshot()
         excluded = set(CONFIG.get(field, []))
         if visible:
             excluded.discard(key)
         else:
             excluded.add(key)
         CONFIG[field] = sorted(excluded)
-        save_config()
+        try:
+            save_config()
+        except OSError as exc:
+            restore_config(snapshot)
+            raise SessionError(
+                "save_failed", f"Could not save {field} {key}: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _save_workspace_settings(mutator, label: str) -> None:
+        """在工作区设置文件的写锁里读-改-写，失败时把内存状态退回磁盘。
+
+        保存失败不能只往上抛：调用方（设置页）需要知道"这次切换没生效"，
+        并且内存里的缓存要跟磁盘上的真实状态一致，界面才能把开关拨回去。
+        """
+        try:
+            mutate_workspace_settings(mutator)
+        except OSError as exc:
+            try:
+                apply_workspace_settings()  # 以磁盘为准刷新缓存与内存覆盖
+            except Exception:  # 刷新失败不影响把错误报给界面
+                pass
+            raise SessionError(
+                "save_failed", f"Could not save {label}: {exc}"
+            ) from exc
 
     def _toggle_mcp(self, kind: str, item: str, visible: bool) -> None:
         """MCP 启用面：``mcp_servers.json`` 是全局定义，开关只写本工作区。
@@ -592,31 +625,35 @@ class WorkspaceMixin:
         server, _, tool = item.partition("/")
         if kind == "server":
             server, tool = item, ""
-        raw = workspace_settings().get("mcp")
-        servers = {
-            str(name): dict(cfg)
-            for name, cfg in (raw or {}).items()
-            if isinstance(cfg, dict)
-        }
-        entry = dict(servers.get(server) or {})
-        if tool:
-            disabled = set(entry.get("disable_tools") or [])
-            if visible:
-                disabled.discard(tool)
+
+        def mutate(state: dict) -> None:
+            raw = state.get("mcp")
+            servers = {
+                str(name): dict(cfg)
+                for name, cfg in (raw or {}).items()
+                if isinstance(cfg, dict)
+            }
+            entry = dict(servers.get(server) or {})
+            if tool:
+                disabled = set(entry.get("disable_tools") or [])
+                if visible:
+                    disabled.discard(tool)
+                else:
+                    disabled.add(tool)
+                entry["disable_tools"] = sorted(disabled)
+            elif visible:
+                # 打开一个 server：撤掉“整个关掉”和“工具全关”这两层
+                entry.pop("enabled", None)
+                entry.pop("disable_tools", None)
             else:
-                disabled.add(tool)
-            entry["disable_tools"] = sorted(disabled)
-        elif visible:
-            # 打开一个 server：撤掉“整个关掉”和“工具全关”这两层
-            entry.pop("enabled", None)
-            entry.pop("disable_tools", None)
-        else:
-            entry["enabled"] = False
-        if entry:
-            servers[server] = entry
-        else:
-            servers.pop(server, None)
-        update_workspace_settings({"mcp": servers})
+                entry["enabled"] = False
+            if entry:
+                servers[server] = entry
+            else:
+                servers.pop(server, None)
+            state["mcp"] = servers
+
+        self._save_workspace_settings(mutate, f"{kind} {item}")
 
     async def get_diff(self, exchange_id: int) -> dict[str, Any]:
         if self._snapshots is None:

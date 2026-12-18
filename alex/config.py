@@ -19,11 +19,14 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
+import itertools
 import json
 import os
 import shutil
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -344,26 +347,54 @@ def save_workspace_settings(
     state: dict, path: str | Path | None = None
 ) -> None:
     """整份写入该工作区的设置（原子写，跨进程互不干扰）。"""
+    with _workspace_settings_lock(path):
+        _write_workspace_settings(state, path)
+
+
+def _write_workspace_settings(
+    state: dict, path: str | Path | None = None
+) -> None:
+    """真正落盘的那一步；调用方必须已经持有 ``_workspace_settings_lock``。"""
     target = workspace_settings_file(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(
         target,
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
     )
+    # 只有写成功才刷新缓存：写失败时内存里的旧值才是磁盘上的真实状态
     _SETTINGS_CACHE[workspace_key(path)] = _copy_value(state)
 
 
 def update_workspace_settings(
     updates: dict, path: str | Path | None = None
 ) -> dict:
-    """读-改-写一份工作区设置；值为 ``None`` 表示删掉该键（回落到全局）。"""
-    state = load_workspace_settings(path)
-    for key, value in updates.items():
-        if value is None:
-            state.pop(key, None)
-        else:
-            state[key] = _copy_value(value)
-    save_workspace_settings(state, path)
+    """读-改-写一份工作区设置；值为 ``None`` 表示删掉该键（回落到全局）。
+
+    整个读-改-写在一把锁里完成：设置页连点会并发发出多条写入请求，
+    交错时后写的一方会拿陈旧副本把先写的改动抹掉。
+    """
+    with _workspace_settings_lock(path):
+        state = load_workspace_settings(path)
+        for key, value in updates.items():
+            if value is None:
+                state.pop(key, None)
+            else:
+                state[key] = _copy_value(value)
+        _write_workspace_settings(state, path)
+    return state
+
+
+def mutate_workspace_settings(mutator, path: str | Path | None = None) -> dict:
+    """在写锁里对一份工作区设置做读-改-写，返回写完的状态。
+
+    ``mutator`` 拿到的是刚从磁盘读出来的当前状态，就地修改。开关类操作
+    （排除项、MCP 启用面）必须走这里：先在锁外读一份快照、再整份写回的话，
+    两条并发请求会各自基于同一份旧状态计算，后写的那条把先写的改动抹掉。
+    """
+    with _workspace_settings_lock(path):
+        state = load_workspace_settings(path)
+        mutator(state)
+        _write_workspace_settings(state, path)
     return state
 
 
@@ -397,34 +428,75 @@ def _copy_value(value):
     return json.loads(json.dumps(value))
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+# 临时文件名要唯一：同进程内两个线程写同一个文件时，共用一个临时名会
+# 互相覆盖内容，最后 replace 上去的可能是别人的那份。
+_TMP_SEQ = itertools.count()
+
+
+def _is_transient_write_error(exc: OSError) -> bool:
+    """这次写失败是不是“等一下再试就好”的那类。
+
+    Windows 上别的进程（杀毒、编辑器、备份、同步盘）短暂占着目标文件时，
+    ``os.replace`` 会抛 ``PermissionError``（WinError 5 / 32）；这类冲突
+    通常几十毫秒后就消失，值得重试。权限真的不够、路径不存在这类错误
+    重试也没用，直接失败。
+    """
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
+        return True
+    return isinstance(exc, PermissionError) or exc.errno in {
+        errno.EACCES,
+        errno.EPERM,
+        errno.EBUSY,
+    }
+
+
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    retries: int = 3,
+    delay: float = 0.05,
+) -> None:
     """同目录临时文件 + ``os.replace``：读者只会看到旧文件或完整的新文件。
 
     直接 ``write_text`` 覆盖时，另一个进程正好读到一半就会拿到截断的 JSON，
     后面所有解析都跟着失败。
+
+    替换失败时有限重试：Windows 上目标文件被别的进程短暂占用就会抛
+    ``[WinError 5] Access is denied``，不重试的话一次手滑的占用就能把
+    “保存设置”变成一条未捕获异常。重试用完仍然失败就照旧抛出，由调用方
+    决定怎么提示用户。
     """
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp"
+    )
+    failure: OSError | None = None
+    for attempt in range(max(1, retries)):
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            failure = exc
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            if attempt + 1 >= max(1, retries) or not _is_transient_write_error(
+                exc
+            ):
+                break
+            time.sleep(delay * (attempt + 1))
+    if failure is None:  # 理论上到不了：循环只有抛错才会走到这里
+        raise OSError(f"could not write {path}")
+    raise failure
 
 
 @contextlib.contextmanager
-def _config_lock(timeout: float = 2.0):
-    """config.json 的跨进程互斥。
-
-    每个工作区各有自己的 daemon，却共用同一份 config.json；读-改-写
-    交错时后写的一方会覆盖先写的改动。拿不到锁也照常继续（原子替换仍能
-    保证文件完整），只是退化成"最后写入者胜"。
-    """
-    lock_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
+def _file_lock(lock_path: Path, timeout: float = 2.0):
+    """按锁文件做的跨进程互斥；拿不到锁也照常继续（退化成最后写入者胜）。"""
     handle = None
     locked = False
     try:
@@ -465,6 +537,35 @@ def _config_lock(timeout: float = 2.0):
                 except OSError:
                     pass
             handle.close()
+
+
+def _config_lock(timeout: float = 2.0):
+    """config.json 的跨进程互斥。
+
+    每个工作区各有自己的 daemon，却共用同一份 config.json；读-改-写
+    交错时后写的一方会覆盖先写的改动。拿不到锁也照常继续（原子替换仍能
+    保证文件完整），只是退化成"最后写入者胜"。
+    """
+    return _file_lock(
+        CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock"), timeout
+    )
+
+
+# 进程内串行：设置页一次点按可能连发多条写入，线程/协程交错时读-改-写
+# 会互相抹掉改动。跨进程那把锁管的是别的 daemon/编辑器，这里管自己。
+_SETTINGS_WRITE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _workspace_settings_lock(
+    path: str | Path | None = None, timeout: float = 2.0
+):
+    """某个工作区设置文件的读-改-写互斥（进程内 + 跨进程）。"""
+    target = workspace_settings_file(path)
+    lock_path = target.with_name(target.name + ".lock")
+    with _SETTINGS_WRITE_LOCK:
+        with _file_lock(lock_path, timeout):
+            yield
 
 
 def _config_source() -> Path:
