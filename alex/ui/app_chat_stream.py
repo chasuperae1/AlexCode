@@ -574,6 +574,8 @@ class ChatStreamMixin:
             parts.append(label)
         if output_tokens:
             parts.append(f"↓{_format_tokens(output_tokens)}")
+            if duration > 0:
+                parts.append(f"{output_tokens / duration:.1f} tok/s")
         if compacted:
             parts.append("context compacted")
         return Static(
