@@ -134,6 +134,7 @@ class SnapshotStore:
         ).hexdigest()[:16]
         self._git_dir = base / key
         self._checkpoint_file = self._git_dir / "checkpoints.json"
+        self._protected_file = self._git_dir / "protected.json"
         self._keep = keep
         self._git = shutil.which("git")
         self.available = bool(self._git)
@@ -149,6 +150,7 @@ class SnapshotStore:
         if self.available:
             self._init_repo()
         self.checkpoints = self._load()
+        self._protected = self._load_protected()
 
     # ------------------------------------------------------------ Git 基础
     def _init_repo(self) -> None:
@@ -227,6 +229,73 @@ class SnapshotStore:
     def _nul_list(raw: bytes) -> list[bytes]:
         return [item for item in raw.split(b"\0") if item]
 
+    def _load_protected(self) -> dict[str, list[str]]:
+        if not self._protected_file.is_file():
+            return {}
+        try:
+            data = json.loads(
+                self._protected_file.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        protected: dict[str, list[str]] = {}
+        for tree, paths in data.items():
+            if not isinstance(tree, str) or not isinstance(paths, list):
+                continue
+            protected[tree] = [
+                str(path) for path in paths if isinstance(path, str)
+            ]
+        return protected
+
+    def _save_protected(self) -> None:
+        try:
+            self._git_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._protected_file.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(self._protected, ensure_ascii=True),
+                encoding="utf-8",
+            )
+            tmp.replace(self._protected_file)
+        except OSError:  # 保护清单写盘失败不阻断快照/恢复
+            pass
+
+    def _remember_protected(
+        self,
+        tree: str,
+        paths: list[str] | set[str] | tuple[str, ...],
+    ) -> None:
+        """记住某个快照树里因忽略/排除规则而受保护的路径。"""
+        names = sorted({str(path) for path in paths if path})
+        if not tree or not names:
+            return
+        existing = self._protected.get(tree, [])
+        merged = sorted(set(existing) | set(names))
+        if merged == sorted(existing):
+            return
+        self._protected[tree] = merged
+        self._save_protected()
+
+    def _protected_for(self, tree: str) -> set[str]:
+        return set(self._protected.get(tree, []))
+
+    async def _currently_ignored(self, paths: list[str]) -> set[str]:
+        """按当前工作区的忽略规则判断候选路径是否应受保护。"""
+        if not paths:
+            return set()
+        stdin = b"".join(os.fsencode(path) + b"\0" for path in paths)
+        code, out, _err = await self._run(
+            "check-ignore",
+            "--no-index",
+            "-z",
+            "--stdin",
+            stdin=stdin,
+        )
+        if code not in (0, 1):
+            return set()
+        return {os.fsdecode(item) for item in self._nul_list(out)}
+
     async def _snapshot_unlocked(self) -> str | None:
         self.last_error = None
         # 快速检测：如果工作区无变化，直接用 write-tree 返回缓存的 tree
@@ -304,6 +373,7 @@ class SnapshotStore:
                 )
                 return None
         manifest = b"".join(path + b"\0" for path in allowed)
+        protected = [os.fsdecode(path) for path in stale]
         if manifest:
             code, _out, err = await self._run(
                 "--literal-pathspecs",
@@ -320,12 +390,14 @@ class SnapshotStore:
         if code == 0:
             tree = out.decode("utf-8", errors="replace").strip()
             if tree:
+                self._remember_protected(tree, protected)
                 return tree
         # 空工作区：write-tree 可能报错，用空 tree 兜底
         code, out, err = await self._run("mktree", stdin=b"")
         if code == 0:
             tree = out.decode("utf-8", errors="replace").strip()
             if tree:
+                self._remember_protected(tree, protected)
                 return tree
             self.last_error = "git mktree returned no tree id"
             return None
@@ -434,11 +506,29 @@ class SnapshotStore:
                     or "git diff failed"
                 )
             entries = self._parse_name_status(out)
+            protected = self._protected_for(current) | self._protected_for(
+                target
+            )
+            live = await self._currently_ignored(
+                [path for _status, path in entries]
+            )
+            if live:
+                protected |= live
+                # 旧检查点可能早于保护清单落盘：把本次识别出的忽略路径
+                # 记到当前树上，之后恢复这棵树时也能继续跳过它。
+                self._remember_protected(current, live)
+            active = [
+                (status, path)
+                for status, path in entries
+                if path not in protected
+            ]
             checkout = [
-                path for status, path in entries if status in {"A", "M", "T"}
+                path
+                for status, path in active
+                if status in {"A", "M", "T"}
             ]
             deletions = [
-                path for status, path in entries if status == "D"
+                path for status, path in active if status == "D"
             ]
             if checkout:
                 code, _out, err = await self._run(
@@ -451,7 +541,7 @@ class SnapshotStore:
                     )
             for path in deletions:
                 self._delete_file(path)
-            return [path for _status, path in entries]
+            return [path for _status, path in active]
 
     @staticmethod
     def _parse_name_status(raw: bytes) -> list[tuple[str, str]]:
