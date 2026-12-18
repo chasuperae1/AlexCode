@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -176,12 +177,12 @@ class SnapshotStore:
             )
             self.available = False
 
-    def _env(self) -> dict[str, str]:
+    def _env(self, work_tree: str | None = None) -> dict[str, str]:
         env = os.environ.copy()
         env.update(
             {
                 "GIT_DIR": str(self._git_dir),
-                "GIT_WORK_TREE": str(self.workspace),
+                "GIT_WORK_TREE": work_tree or str(self.workspace),
                 "GIT_TERMINAL_PROMPT": "0",
             }
         )
@@ -191,14 +192,15 @@ class SnapshotStore:
         self,
         *args: str,
         stdin: bytes | None = None,
+        work_tree: str | None = None,
     ) -> tuple[int, bytes, bytes]:
         if not self._git:
             raise SnapshotError("git is not installed")
         process = await asyncio.create_subprocess_exec(
             self._git,
             *args,
-            cwd=str(self.workspace),
-            env=self._env(),
+            cwd=work_tree or str(self.workspace),
+            env=self._env(work_tree),
             stdin=(
                 asyncio.subprocess.PIPE
                 if stdin is not None
@@ -280,8 +282,13 @@ class SnapshotStore:
     def _protected_for(self, tree: str) -> set[str]:
         return set(self._protected.get(tree, []))
 
-    async def _currently_ignored(self, paths: list[str]) -> set[str]:
-        """按当前工作区的忽略规则判断候选路径是否应受保护。"""
+    async def _currently_ignored(
+        self,
+        paths: list[str],
+        *,
+        work_tree: str | None = None,
+    ) -> set[str]:
+        """按指定工作区（默认当前工作区）的忽略规则判断候选路径。"""
         if not paths:
             return set()
         stdin = b"".join(os.fsencode(path) + b"\0" for path in paths)
@@ -291,10 +298,53 @@ class SnapshotStore:
             "-z",
             "--stdin",
             stdin=stdin,
+            work_tree=work_tree,
         )
         if code not in (0, 1):
             return set()
         return {os.fsdecode(item) for item in self._nul_list(out)}
+
+    async def _ignored_in_tree(
+        self, tree: str, paths: list[str]
+    ) -> set[str]:
+        """按目标快照自己的 .gitignore 判断候选路径。
+
+        恢复旧检查点会把 .gitignore 一并回退；之后恢复新检查点时，当前
+        工作区的规则可能已经不再忽略某个新文件。这里从目标 tree 还原
+        .gitignore 到临时目录，再交给 Git 计算，不依赖当前工作区状态。
+        """
+        if not paths:
+            return set()
+        code, out, _err = await self._run(
+            "ls-tree", "-r", "-z", "--name-only", tree
+        )
+        if code != 0:
+            return set()
+        ignore_files = [
+            os.fsdecode(item)
+            for item in self._nul_list(out)
+            if os.path.basename(os.fsdecode(item)) == ".gitignore"
+        ]
+        if not ignore_files:
+            return set()
+        with tempfile.TemporaryDirectory(prefix="alex-ignore-") as raw_tmp:
+            tmp = Path(raw_tmp)
+            root = tmp.resolve()
+            for relative in ignore_files:
+                code, blob, _err = await self._run(
+                    "show", f"{tree}:{relative}"
+                )
+                if code != 0:
+                    return set()
+                target = (tmp / relative).resolve()
+                if target != root and root not in target.parents:
+                    continue
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(blob)
+                except OSError:
+                    return set()
+            return await self._currently_ignored(paths, work_tree=raw_tmp)
 
     async def _snapshot_unlocked(self) -> str | None:
         self.last_error = None
@@ -506,17 +556,20 @@ class SnapshotStore:
                     or "git diff failed"
                 )
             entries = self._parse_name_status(out)
+            paths = [path for _status, path in entries]
             protected = self._protected_for(current) | self._protected_for(
                 target
             )
-            live = await self._currently_ignored(
-                [path for _status, path in entries]
-            )
+            live = await self._currently_ignored(paths)
+            target_ignored = await self._ignored_in_tree(target, paths)
             if live:
                 protected |= live
                 # 旧检查点可能早于保护清单落盘：把本次识别出的忽略路径
                 # 记到当前树上，之后恢复这棵树时也能继续跳过它。
                 self._remember_protected(current, live)
+            if target_ignored:
+                protected |= target_ignored
+                self._remember_protected(target, target_ignored)
             active = [
                 (status, path)
                 for status, path in entries
