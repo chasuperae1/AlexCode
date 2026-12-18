@@ -89,11 +89,16 @@ class EventRouterMixin:
             return
         record = data.get("record")
         if record:
-            if isinstance(record[0], (list, tuple)):
-                for item in record:
-                    self.view.record(item[0], item[1])
-            else:
-                self.view.record(record[0], record[1])
+            items = (
+                list(record)
+                if isinstance(record[0], (list, tuple))
+                else [record]
+            )
+            recorded = [self.view.record(item[0], item[1]) for item in items]
+            # 重连补差/重放可能再次投递同一条 changes。历史已按 exchange_id
+            # 去重，但界面挂卡也必须幂等，否则最底下会多出一张重复的 diff 卡。
+            if kind == "changes" and not any(recorded):
+                return
         handler = self._EVENT_HANDLERS.get(kind)
         if handler is not None:
             getattr(self, handler)(data)

@@ -43,6 +43,15 @@ class ChatDiffMixin:
                     checkpoint.files,
                 )
                 return
+        # 兜底幂等：旧服务端事件不带 record、或事件重放绕过 history 去重时，
+        # 聊天区里已有同回合的整轮卡就不要再挂第二张。
+        try:
+            for existing in chat.query(".inline-diff-card"):
+                other = getattr(existing, "_checkpoint", None)
+                if getattr(other, "exchange_id", None) == checkpoint.exchange_id:
+                    return
+        except Exception:
+            pass
         card = InlineDiffCard(checkpoint, self.current_theme)
         chat.add_widget(card)
         self.run_worker(

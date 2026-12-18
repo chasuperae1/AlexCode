@@ -47,7 +47,7 @@ class DailyMemoryMiddleware(
 - 摘要只是索引：用户原话里的偏好、纠正和约定以原始对话为准，摘要里没写不代表用户没说过。
 - 没有值得保留的内容时返回空数组。"""
     REFLECTION_MIN_CONFIDENCE = 0.7
-    MAX_LESSONS = 40
+    MAX_LESSONS = 20
     MAX_LESSONS_CHARS = 12000
     MAX_LESSON_CONTENT_CHARS = 2000
     MERGE_PROMPT = """你在整理 Alex 的长期经验 LESSONS.md。输入是已有的全部经验条目。

@@ -90,6 +90,8 @@ class _HistoryBuild:
     shell_cards: dict[str, ShellPermissionCard] = field(default_factory=dict)
     # 已有 changes 记录的回合：变更卡由记录还原，不再用 checkpoint 补第二张
     changes_exchanges: set[int] = field(default_factory=set)
+    # 已经画过整轮变更卡的回合：历史里若有重复 changes 记录也只显示一张
+    rendered_changes: set[int] = field(default_factory=set)
     # 已有逐条 tool_diff 记录的回合：卡片按记录逐条还原，旧兜底逻辑不再插卡
     tool_diff_exchanges: set[int] = field(default_factory=set)
     # 上一条历史类型：连续 verifier_text 只挂一次角色行
@@ -1460,6 +1462,10 @@ class HistoryMixin:
             checkpoint = self._changes_checkpoint(raw)
         except (TypeError, ValueError):
             return
+        if checkpoint.exchange_id:
+            if checkpoint.exchange_id in build.rendered_changes:
+                return
+            build.rendered_changes.add(checkpoint.exchange_id)
         card = InlineDiffCard(checkpoint, build.theme)
         build.widgets.append(card)
         build.inline_diffs.append((checkpoint.exchange_id, card))
