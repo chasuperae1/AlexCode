@@ -374,6 +374,10 @@ class ReplyMixin:
         if run.store is None or not run.store.available or run.before is not None:
             return
         run.before = await run.store.snapshot()
+        if run.before:
+            self._last_snapshot_error = None
+        else:
+            self._warn_snapshot_failure(run.store)
         self._last_tree = run.before or self._last_tree
 
     async def _check_compaction(self, run: _ReplyRun) -> None:
@@ -1017,8 +1021,15 @@ class ReplyMixin:
             # 也是 after。补拍一次，这条消息才留得下可回滚的检查点。
             try:
                 before = await store.snapshot()
-            except Exception:
+            except Exception as exc:
                 before = None
+                if getattr(store, "available", False):
+                    self._warn_snapshot_failure(store, str(exc))
+            else:
+                if before:
+                    self._last_snapshot_error = None
+                elif getattr(store, "available", False):
+                    self._warn_snapshot_failure(store)
             run.before = before or run.before
         if not before:
             return None
@@ -1027,10 +1038,15 @@ class ReplyMixin:
         if stats.mutated:
             try:
                 after = await store.snapshot()
-            except Exception:
+            except Exception as exc:
+                if getattr(store, "available", False):
+                    self._warn_snapshot_failure(store, str(exc))
                 return None
             if not after:
+                if getattr(store, "available", False):
+                    self._warn_snapshot_failure(store)
                 return None
+            self._last_snapshot_error = None
             try:
                 files = await store.changed_files(before, after)
             except Exception:

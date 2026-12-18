@@ -147,6 +147,7 @@ class CoreMixin(BootMixin):
         # 子代理运行态：id -> 记录；事件/快照据此还原可见性面板
         self._subagents: dict[str, dict[str, Any]] = {}
         self._snapshot_warned = False
+        self._last_snapshot_error: str | None = None
         self._last_tree: str | None = None
         self._delta_buffer: dict[str, str] = {}
         self._delta_handle: asyncio.TimerHandle | None = None
@@ -894,6 +895,22 @@ class CoreMixin(BootMixin):
 
     def _refresh_tasks(self) -> None:
         self.emit("tasks", self._tasks_payload())
+
+    def _warn_snapshot_failure(
+        self, store: object, reason: str | None = None
+    ) -> None:
+        """快照失败时把具体原因提示给用户，同一原因不重复刷屏。"""
+        raw = reason or getattr(store, "last_error", None)
+        reason = str(raw).strip() if raw else "could not snapshot the workspace"
+        if reason == self._last_snapshot_error:
+            return
+        self._last_snapshot_error = reason
+        self._notice(
+            f"Checkpoint failed: {reason}",
+            title="Checkpoint failed",
+            severity="warning",
+            timeout=8,
+        )
 
     def _notice(
         self,

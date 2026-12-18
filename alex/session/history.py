@@ -618,8 +618,12 @@ class HistoryMixin:
                     "internal", f"Cannot snapshot current state: {exc}"
                 ) from exc
             if not current:
+                reason = getattr(self._snapshots, "last_error", None)
                 raise SessionError(
-                    "internal", "Cannot snapshot current state; undo aborted"
+                    "internal",
+                    "Cannot snapshot current state"
+                    + (f": {reason}" if reason else "")
+                    + "; undo aborted",
                 )
             self._revert = {
                 "index": index,

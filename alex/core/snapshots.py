@@ -137,6 +137,8 @@ class SnapshotStore:
         self._keep = keep
         self._git = shutil.which("git")
         self.available = bool(self._git)
+        # 最近一次快照失败的原因；成功或开始新一轮快照时清空。
+        self.last_error: str | None = None
         self._lock = asyncio.Lock()
         patterns = list(CONFIG.get("snapshot_exclude", DEFAULT_EXCLUDES))
         patterns.extend(MANDATORY_EXCLUDES)
@@ -162,8 +164,14 @@ class SnapshotStore:
                 **_spawn_kwargs(),
             )
             if result.returncode != 0:
+                self.last_error = self._error_text(
+                    result.stderr, "git init failed"
+                )
                 self.available = False
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.last_error = (
+                str(exc) or "could not initialize snapshot repository"
+            )
             self.available = False
 
     def _env(self) -> dict[str, str]:
@@ -206,29 +214,74 @@ class SnapshotStore:
             raise
         return process.returncode or 0, out, err
 
+    @staticmethod
+    def _error_text(raw: bytes | str, fallback: str) -> str:
+        text = (
+            raw.decode("utf-8", errors="replace")
+            if isinstance(raw, bytes)
+            else str(raw)
+        )
+        return text.strip() or fallback
+
     async def _snapshot_unlocked(self) -> str | None:
+        self.last_error = None
         # 快速检测：如果工作区无变化，直接用 write-tree 返回缓存的 tree
         # 注意不能加 -uno：未跟踪文件同样需要先 add 才能进入 tree
         status_code, status_out, _ = await self._run("status", "--porcelain")
         if status_code == 0 and not status_out.strip():
-            # 索引无变化，尝试直接 write-tree（比 add -A 快得多）
+            # 索引无变化，尝试直接 write-tree（比 add 快得多）
             code, out, _err = await self._run("write-tree")
             if code == 0:
                 tree = out.decode("utf-8", errors="replace").strip()
                 if tree:
                     return tree
-        code, _out, _err = await self._run(
-            "add", "-A", "--", ".", *self._excludes
+        # 先枚举允许纳入快照的文件：--exclude-standard 让 Git 尊重 .gitignore，
+        # snapshot_exclude 再排除会话/记忆等目录。随后只按这份清单暂存，
+        # 避免把被 .gitignore 忽略的路径直接交给 git add 导致整个快照失败，
+        # 也绝不使用 git add -f 绕过忽略规则。
+        code, manifest, err = await self._run(
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+            *self._excludes,
         )
         if code != 0:
+            self.last_error = self._error_text(
+                err, "git ls-files failed while listing snapshot files"
+            )
             return None
-        code, out, _err = await self._run("write-tree")
+        if manifest:
+            code, _out, err = await self._run(
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+                stdin=manifest,
+            )
+            if code != 0:
+                self.last_error = self._error_text(err, "git add failed")
+                return None
+        code, out, err = await self._run("write-tree")
         if code == 0:
-            return out.decode("utf-8", errors="replace").strip() or None
+            tree = out.decode("utf-8", errors="replace").strip()
+            if tree:
+                return tree
         # 空工作区：write-tree 可能报错，用空 tree 兜底
-        code, out, _err = await self._run("mktree", stdin=b"")
+        code, out, err = await self._run("mktree", stdin=b"")
         if code == 0:
-            return out.decode("utf-8", errors="replace").strip() or None
+            tree = out.decode("utf-8", errors="replace").strip()
+            if tree:
+                return tree
+            self.last_error = "git mktree returned no tree id"
+            return None
+        self.last_error = self._error_text(
+            err, "git write-tree failed while saving snapshot"
+        )
         return None
 
     async def snapshot(self) -> str | None:
@@ -311,7 +364,10 @@ class SnapshotStore:
         async with self._lock:
             current = await self._snapshot_unlocked()
             if current is None:
-                raise SnapshotError("could not snapshot the current workspace")
+                reason = self.last_error or "unknown error"
+                raise SnapshotError(
+                    f"could not snapshot the current workspace: {reason}"
+                )
             if current == target:
                 return []
             code, out, err = await self._run(

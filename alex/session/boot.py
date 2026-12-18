@@ -245,8 +245,9 @@ class BootMixin:
             )
             if not self._snapshots.available and not self._snapshot_warned:
                 self._snapshot_warned = True
+                reason = getattr(self._snapshots, "last_error", None)
                 self._notice(
-                    "Checkpoints disabled: git was not found",
+                    f"Checkpoints disabled: {reason or 'git was not found'}",
                     severity="warning",
                     timeout=6,
                 )
