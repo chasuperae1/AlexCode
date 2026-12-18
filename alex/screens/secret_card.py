@@ -144,13 +144,13 @@ class SecretCard(Vertical):
     SecretCard .sc-purpose {
         width: 1fr;
         height: auto;
-        margin: 0 0 0 2;
+        margin: 0;
         color: $text-muted;
     }
     SecretCard .sc-row {
         width: 1fr;
         height: 1;
-        margin: 1 0 0 2;
+        margin: 1 0 0 0;
     }
     SecretCard .sc-label {
         width: auto;
@@ -200,19 +200,19 @@ class SecretCard(Vertical):
     SecretCard .sc-handle {
         width: 1fr;
         height: auto;
-        margin: 1 0 0 2;
+        margin: 1 0 0 0;
         color: $text-muted;
     }
     SecretCard .sc-stored {
         width: 1fr;
         height: auto;
-        margin: 1 0 0 2;
+        margin: 1 0 0 0;
         color: $text-muted;
     }
     SecretCard .sc-note {
         width: 1fr;
         height: auto;
-        margin: 0 0 0 2;
+        margin: 0;
         color: $text-muted;
     }
     SecretCard .sc-foot {
@@ -662,13 +662,13 @@ class SecretUseCard(Vertical):
     SecretUseCard .su-detail {
         width: 1fr;
         height: auto;
-        margin: 0 0 0 2;
+        margin: 0;
         color: $text-muted;
     }
     SecretUseCard .su-row {
         width: 1fr;
         height: 1;
-        margin: 0 0 0 2;
+        margin: 0;
     }
     SecretUseCard .su-name {
         width: auto;

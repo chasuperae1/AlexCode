@@ -42,7 +42,7 @@ class ShellPermissionCard(PermissionChoiceMixin, Vertical):
     DEFAULT_CSS = """
     ShellPermissionCard {
         height: auto;
-        margin: 0 0 1 2;
+        margin: 0 0 1 0;
         padding: 0 1;
         background: transparent;
         border: round $primary 35%;

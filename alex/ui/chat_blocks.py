@@ -66,6 +66,7 @@ BLOCK_CSS = """
     }}
     {scope} .debug CollapsibleTitle {{
         background: $background;
+        padding: 0;
     }}
     {scope} .debug CollapsibleTitle:hover,
     {scope} .debug CollapsibleTitle:focus {{
@@ -74,15 +75,15 @@ BLOCK_CSS = """
     }}
     {scope} .debug-body {{
         height: auto;
-        padding: 0 1;
+        padding: 0 1 0 0;
     }}
     {scope} .tool-line {{
         height: auto;
-        padding: 0 1;
+        padding: 0 1 0 0;
         margin: 0;
     }}
     {scope} .tool-line-verifier {{
-        padding: 0 1 0 3;
+        padding: 0 1 0 0;
     }}
     {scope} .role-verifier {{
         color: $secondary;
@@ -170,8 +171,8 @@ def event_line(kind: str, content: str, theme) -> Text:
         "mcp": ("▸ ", theme.accent),
         "skill": ("◆ ", theme.warning),
         "rule": ("· ", theme.secondary),
-        "result": ("  ✓ ", theme.success),
-        "error": ("  ✗ ", theme.error),
+        "result": ("✓ ", theme.success),
+        "error": ("✗ ", theme.error),
     }
     prefix, color = styles.get(kind, ("· ", theme.secondary))
     return Text(f"{prefix}{content}", style=color)

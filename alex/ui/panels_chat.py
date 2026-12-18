@@ -184,7 +184,7 @@ class ChatLog(VerticalScroll):
         border: round $primary 32%;
     }
     ChatLog .compaction-title {
-        padding: 0 1;
+        padding: 0;
         color: $secondary;
         text-style: bold;
     }
@@ -203,7 +203,7 @@ class ChatLog(VerticalScroll):
         border: round $secondary 65%;
     }
     ChatLog .compaction-body {
-        padding: 0 1 1 1;
+        padding: 0 0 1 0;
         margin: 0 0 0 0;
     }
     ChatLog .turn-stats {

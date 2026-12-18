@@ -276,7 +276,7 @@ APP_CSS = """
     }
     ChatLog .subagent-row {
         height: 1;
-        padding: 0 1;
+        padding: 0 1 0 0;
         margin: 0;
         text-wrap: nowrap;
         text-overflow: ellipsis;
@@ -287,8 +287,8 @@ APP_CSS = """
     }
     ChatLog .subagent-notice {
         height: 1;
-        padding: 0 1 0 2;
-        margin: 0 0 0 1;
+        padding: 0 1 0 1;
+        margin: 0;
         border-left: thick $warning;
         text-wrap: nowrap;
         text-overflow: ellipsis;

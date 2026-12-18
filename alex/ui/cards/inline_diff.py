@@ -27,7 +27,7 @@ class InlineDiffCard(HeadToggleMixin, Vertical):
     DEFAULT_CSS = """
     InlineDiffCard {
         height: auto;
-        margin: 0 0 1 2;
+        margin: 0 0 1 0;
         padding: 0 1;
         background: transparent;
         border: round $primary 35%;
