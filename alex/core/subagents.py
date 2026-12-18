@@ -29,6 +29,7 @@ from agentscope.permission import (
 from agentscope.state import AgentState
 from agentscope.tool import (
     Bash,
+    Edit,
     Glob,
     Read,
     Toolkit,
@@ -56,7 +57,7 @@ from alex.core.permissions import (
 from alex.core.rules import RulesMiddleware
 from alex.core.stable_toolkit import StableToolkit
 from alex.core.tool_chunks import error_chunk
-from alex.core.tools import Cmd, CompactEdit, CompactGrep, WebSearch
+from alex.core.tools import Cmd, CompactGrep, WebSearch
 
 # 当前正在执行的子代理：权限确认据此把请求归属到具体子代理。
 # 每个子代理调用都在独立 task 里执行，ContextVar 天然按调用隔离。
@@ -143,7 +144,7 @@ def _make_tool(name: str, backend, workspace: str) -> ToolBase | None:
     if name == "Write":
         return Write(backend=backend)
     if name == "Edit":
-        return CompactEdit(backend=backend)
+        return Edit(backend=backend)
     if name == "Glob":
         return Glob(backend=backend)
     if name == "Grep":

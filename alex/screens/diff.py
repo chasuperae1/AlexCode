@@ -140,9 +140,8 @@ def tool_diff(
         old = _read_text(target)
         new = str(tool_input.get("content", ""))
     elif name == "edit":
-        from alex.core.edit_ops import diff_for_edit_args
-
-        return diff_for_edit_args(path, _read_text(target), tool_input)
+        old = str(tool_input.get("old_string", ""))
+        new = str(tool_input.get("new_string", ""))
     else:
         return ""
     return text_diff(path, old, new)
