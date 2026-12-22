@@ -62,6 +62,7 @@ class WorkspaceMixin:
             on_compacted=self._on_compacted,
             on_subagent_event=self._on_subagent_event,
             on_continue=self._on_continue_requested,
+            request_reload=self._request_reload,
             subagent_model=sub_model,
         )
         return model, backend, agent, toolkit
@@ -85,9 +86,86 @@ class WorkspaceMixin:
 
         return rollback
 
+    def _request_reload(self, reason: str = "") -> bool:
+        """RequestReload 工具的回调：只登记标记，不在工具调用中途重载。"""
+        if self._closed:
+            return False
+        self._reload_requested = True
+        clean = " ".join(str(reason or "").split()).strip()[:200]
+        if clean:
+            self._reload_requested_reason = clean
+        return True
+
+    def _maybe_run_requested_reload(self) -> None:
+        """会话真正空闲时调度待重载请求；队列/目标/收尾期间先保留标记。"""
+        if not self._reload_requested or self._closed:
+            return
+        if self._reload_task is not None and not self._reload_task.done():
+            return
+        if self._reloading or self._turn_open():
+            return
+        if self._goal_state is not None or self._goal_confirming:
+            return
+        self._reload_requested = False
+        reason = self._reload_requested_reason
+        self._reload_requested_reason = ""
+        # 在任务真正跑起来前先占住空闲闸：否则 submit 可能抢在 reload 前
+        # 开下一轮，和重建 agent / 关闭 MCP 并发。
+        self._reloading = True
+        self._set_busy(True)
+        self._set_activity("Reloading…")
+        self._reload_task = asyncio.create_task(self._run_requested_reload(reason))
+
+    async def _run_requested_reload(self, reason: str) -> None:
+        self._set_busy(True)
+        self._set_activity("Reloading…")
+        result: dict[str, Any] | None = None
+        error: Exception | None = None
+        try:
+            result = await self.reload()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error = exc
+        finally:
+            self._set_activity("")
+            self._reloading = False
+            self._reload_task = None
+            self._set_busy(False)
+        if error is not None:
+            self._notice(
+                f"Auto reload failed: {error}",
+                title="Reload failed",
+                severity="error",
+                timeout=8,
+            )
+        else:
+            result = result if isinstance(result, dict) else {}
+            failed = result.get("mcp_failed") or []
+            suffix = f" · failed: {', '.join(str(x) for x in failed)}" if failed else ""
+            text = (
+                f"Reloaded: {result.get('mcp_servers', 0)} MCP server(s) · "
+                f"model {result.get('model', '?')}{suffix}"
+            )
+            if reason:
+                text += f" · {reason[:80]}"
+            self._notice(text, title="Reloaded", timeout=4)
+        if self._reload_requested and not self._closed:
+            self._maybe_run_requested_reload()
+
     async def reload(self) -> dict[str, Any]:
-        if self._busy:
+        current = asyncio.current_task()
+        if self._busy and current is not self._reload_task:
             raise SessionError("busy", "a reply is still running")
+        if self._reloading and current is not self._reload_task:
+            raise SessionError("busy", "a reload is already running")
+        self._reloading = True
+        try:
+            return await self._reload_now()
+        finally:
+            self._reloading = False
+
+    async def _reload_now(self) -> dict[str, Any]:
         from alex.core.agent import build_mcps
 
         await self._stop_meta_refresh()

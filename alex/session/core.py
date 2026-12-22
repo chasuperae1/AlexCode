@@ -94,6 +94,12 @@ class CoreMixin(BootMixin):
         # 上一次广播出去的顶栏内容指纹，用于吞掉重复的 meta 事件
         self._meta_last: tuple[str, ...] | None = None
         self._reply_task: asyncio.Task | None = None
+        # RequestReload：AI 在工具调用里只登记标记，等本轮回复收尾且会话
+        # 真正空闲后，由 _maybe_run_requested_reload 统一调度一次 reload。
+        self._reload_requested = False
+        self._reload_requested_reason = ""
+        self._reload_task: asyncio.Task | None = None
+        self._reloading = False
         # 本轮已进入收尾（写历史 / 落盘 / 记检查点），还没放行下一轮。
         # 这一个窗口里 _reply_task 和 _busy 都还占着位置：submit、Esc 与
         # goal 重试都要看得见“还有一轮没收完”，否则会并发写坏会话状态。
@@ -331,6 +337,11 @@ class CoreMixin(BootMixin):
         # 防止 finally 在关闭后又拉起一个刷新协程。
         await self._stop_meta_refresh()
         await self._stop_queue_task()
+        if self._reload_task is not None:
+            if not self._reload_task.done():
+                await self._cancel_task(self._reload_task)
+            self._reload_task = None
+            self._reloading = False
         if self._reply_task is not None and not self._reply_task.done():
             await self._cancel_task(self._reply_task)
         if self._backend is not None:
@@ -740,7 +751,7 @@ class CoreMixin(BootMixin):
         单看 ``_busy`` 不够：``submit`` 在检查通过之后才创建 ``_reply_task``，
         这中间若再进来一条请求，attr 还在但 ``_busy`` 仍是 False。
         """
-        if self._finishing or self._busy or self._queue_active:
+        if self._finishing or self._busy or self._queue_active or self._reloading:
             return True
         if self._goal_confirming:
             return True
@@ -816,6 +827,7 @@ class CoreMixin(BootMixin):
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
                 on_continue=self._on_continue_requested,
+                request_reload=self._request_reload,
                 subagent_model=sub_model,
             )
             # 都装配成功才接上：上面任何一步失败/取消，_model、_backend 与

@@ -78,6 +78,8 @@ from alex.core.tools import (
     CompactTaskList,
     CompactTaskUpdate,
     ListSecrets,
+    ReloadCallback,
+    RequestReload,
     RequestSecret,
     RequestTakeover,
     SecretCallback,
@@ -288,6 +290,7 @@ async def build_agent(
     ) = None,
     on_subagent_event: Callable[[str, dict], None] | None = None,
     on_continue: Callable[[int, int, list[str]], None] | None = None,
+    request_reload: ReloadCallback | None = None,
     subagent_model=None,
 ) -> tuple[Agent, Toolkit, bool]:
     state, restored = load_state()
@@ -323,6 +326,8 @@ async def build_agent(
     await toolkit.add_tool(ListSecrets())
     # 人工接管：验证码 / 一次性码 / 支付确认 / 必须真人点击的那一步
     await toolkit.add_tool(RequestTakeover(takeover=takeover))
+    # 配置重载：AI 写完技能 / MCP / 配置后登记，等本轮回复真正结束再重建运行时
+    await toolkit.add_tool(RequestReload(request=request_reload))
     workspace = workspace_path(create=True)
     memory = memory_root()
 
@@ -373,6 +378,9 @@ async def build_agent(
         f"\n当前工作区：{workspace}（不存在时自动创建）。你也可以访问任意绝对路径。\n"
         f"记忆按工作区隔离，目录是 {memory}：日常任务流水在 memory/YYYY-MM-DD.md，"
         "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
+        "修改技能、规则、MCP 或 AlexCode 配置后，如果变更需要重载才生效，"
+        "在相关编辑完成后调用 RequestReload 安排本轮回复结束后自动重载，"
+        "不要让用户手动输入 /reload。\n"
     )
 
     # 记忆流水：call 结束、压缩前、上下文溢出时 flush；后台定期合并

@@ -542,6 +542,7 @@ class HistoryMixin:
                 on_compacted=self._on_compacted,
                 on_subagent_event=self._on_subagent_event,
                 on_continue=self._on_continue_requested,
+                request_reload=self._request_reload,
             )
         except BaseException:
             self._resume_meta_refresh()

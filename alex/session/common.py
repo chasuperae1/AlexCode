@@ -43,6 +43,7 @@ READONLY_TOOLS = {
     "TaskList",
     "TaskGet",
     "TaskUpdate",
+    "RequestReload",
 }
 
 GOAL_RESTATEMENT_PROMPT = (

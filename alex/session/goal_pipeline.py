@@ -143,6 +143,7 @@ class GoalPipelineMixin:
         self._progress("")
         self._phase = "idle"
         self._emit_status()
+        self._maybe_run_requested_reload()
         return {"cancelled": True}
 
     def _progress(self, text: str, tone: str = "primary") -> None:
@@ -527,6 +528,7 @@ class GoalPipelineMixin:
         )
         self._goal_state = None
         self._goal_card_index = None
+        self._maybe_run_requested_reload()
 
     async def _restate_goal(self, text: str) -> str:
         """一次性结构化调用，把目标复述成确认卡片上的一句话。"""

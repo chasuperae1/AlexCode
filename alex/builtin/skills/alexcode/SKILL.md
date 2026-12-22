@@ -18,7 +18,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 ## 0. 使用约定
 
 - 用户问“AlexCode 能做什么 / 某功能怎么用 / 怎么配置”时，依据本手册回答，不要凭空猜测。
-- 用户要求改**其他**技能、规则、MCP 或模型配置时，按第 8 节操作；改完必须提醒 `/reload`。
+- 用户要求改**其他**技能、规则、MCP 或模型配置时，按第 8 节操作；改完调用 `RequestReload` 安排本轮结束后自动重载，不要要求用户手动输入 `/reload`。
 - 不修改 `site-packages/agentscope` 框架源码，也不复制框架源码到项目里。
 
 ## 1. 界面与交互
@@ -215,9 +215,13 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 2. **读现状**：先 `Read` 目标文件，避免覆盖已有配置。
 3. **写文件**：用 `Write`/`Edit`，保持 JSON 合法、YAML frontmatter 完整。
 4. **自检**：重新 `Read` 一次，并对 JSON 做格式校验（用平台自带解析器或临时脚本，不要内联表达式）。
-5. **提醒 reload（硬性要求）**：动了 MCP / Skill / Rule / 模型配置，回复里必须明确要求
-   `/reload` 或重启，见 8.5。
-6. **验证**：重载后让用户发一句会触发新能力的请求；失败按第 9 节排查。
+5. **请求自动重载（硬性要求）**：动了 MCP / Skill / Rule / 模型配置，在所有相关
+   编辑完成后调用 `RequestReload`（可附带 `reason`）。它只登记重载，会在本轮回复
+   及收尾真正结束后自动重建运行时；不要要求用户手动输入 `/reload`。同一个请求里
+   多次调用会合并成一次重载。
+6. **验证**：告诉用户配置已写入、将在本轮回复结束后自动重载并在下一轮生效；
+   重载完成后底部提示会显示 `Reloaded: N MCP server(s) · <模型名>`。若重载失败，
+   提示会保留为 `Reload failed`，按第 9 节排查。下一轮再让用户触发新能力验证。
 
 ### 8.2 新增 MCP
 
@@ -260,7 +264,7 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 - `name` 与目录名一致（小写、连字符），frontmatter 必须有 `name` 和 `description`。
 - 正文是给模型看的操作手册：步骤化、可执行、包含验证方式；不写死本机路径和密钥。
 - **同名技能只保留最内层**，外层会被静默覆盖；两个都要保留时必须改名字。
-- 写完后提醒 `/reload`，再用 `Skill` 工具以 `{"skill": "my-skill"}` 读取验证。
+- 写完后调用 `RequestReload` 安排自动重载；本轮结束后运行时重建，下一轮再用 `Skill` 工具以 `{"skill": "my-skill"}` 读取验证。
 
 ### 8.4 新增 Rule 或切换模型
 
@@ -320,27 +324,30 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 
 | 改动 | 生效方式 |
 |---|---|
-| `~/.alex/mcp_servers.json` | `/reload` |
-| `<scope>/skills/<name>/SKILL.md` | `/reload` |
-| `<scope>/rules/*.md`、`<workdir>/AGENTS.md` | `/reload` |
-| `~/.alex/config.json` 的 model / workdir | `/reload` |
+| `~/.alex/mcp_servers.json` | `RequestReload`（本轮结束后自动执行；等价于 `/reload`） |
+| `<scope>/skills/<name>/SKILL.md` | `RequestReload`（本轮结束后自动执行；等价于 `/reload`） |
+| `<scope>/rules/*.md`、`<workdir>/AGENTS.md` | `RequestReload`（本轮结束后自动执行；等价于 `/reload`） |
+| `~/.alex/config.json` 的 model / workdir | `RequestReload`（本轮结束后自动执行；等价于 `/reload`） |
 | `~/.alex/config.json` 新增字段、`alex/` 代码 | 重启应用 |
 
-**提醒 reload 的硬性要求**：以上任何改动都只写了磁盘，运行中的进程不会自动感知。
-收尾时必须单独一段写出“请在对话框输入 `/reload`”（结构性改动写“重启应用”），
-说明本会话还看不到新能力，并给出判断依据：
+**自动重载的硬性要求**：以上任何改动都只写了磁盘，运行中的进程不会自动感知。
+在所有相关编辑完成后，收尾前必须调用 `RequestReload`（例如
+`RequestReload(reason="更新 MCP 配置")`），由会话在本轮回复和收尾真正结束后自动
+执行 `session.reload()`。不要要求用户手动输入 `/reload`，也不要说“已生效 / 已经装好”；
+应说明“配置已写入，本轮回复结束后会自动重载，下一轮生效”。
 
-- 底部提示 `Reloaded: N MCP server(s) · <模型名>`，N 应等于配置里的 server 数量；
+重载结果会以底部提示反馈（错误不会静默丢失）：
+
+- 成功时提示 `Reloaded: N MCP server(s) · <模型名>`，N 应等于配置里的 server 数量；
+- 失败时提示 `Reload failed: <原因>`，需要按第 9 节排查后让用户手动 `/reload` 或重启；
 - 设置页 MCP 分类里新服务显示为已连接；
-- 新增 skill 后可用 `Skill` 工具读取验证。
-
-不要用“已生效 / 已经装好”描述只写入文件的状态，最多说“配置已写入，待 reload 生效”。
+- 新增 skill 后可在下一轮用 `Skill` 工具读取验证。
 
 常见问题：
-- MCP 未出现：先确认是否真的执行过 `/reload`；再查 JSON 合法性、`command` 是否存在、`~/.alex/logs/mcp.log`。
+- MCP 未出现：先确认本轮是否调用过 `RequestReload` 且已看到 `Reloaded` 提示；再查 JSON 合法性、`command` 是否存在、`~/.alex/logs/mcp.log`。
 - Skill 未出现：确认 `SKILL.md` 位于三个作用域之一的 `<name>/` 目录下，且 frontmatter 同时有
   `name`、`description`；同名技能被内层覆盖时，设置页的 Merge order 里会显示删除线。
-- 规则未生效：确认放在某个作用域的 `rules/` 下、扩展名 `.md`，并且已 `/reload`。
+- 规则未生效：确认放在某个作用域的 `rules/` 下、扩展名 `.md`，并且已调用 `RequestReload` 完成自动重载。
 - 模型 401/404：核对 `.env` 键名与 `api_key_env`、`base_url` 是否要 `/v1` 后缀、模型名是否真实存在。
 
 ## 11. 安全边界

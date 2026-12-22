@@ -544,6 +544,7 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
 AskCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 TakeoverCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 SecretCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+ReloadCallback = Callable[[str], bool]
 
 
 class AskUser(ToolBase):
@@ -1172,6 +1173,81 @@ reason: optional internal note, not shown on the card."""
             )
         return ToolChunk(
             content=[TextBlock(text=text)],
+            state=ToolResultState.SUCCESS,
+        )
+
+
+class RequestReload(ToolBase):
+    """Schedule a runtime reload after the current reply finishes."""
+
+    name: str = "RequestReload"
+    description: str = """Request a full runtime reload after this reply finishes.
+
+Use this after creating or changing skills, rules, MCP server settings, or
+AlexCode configuration that is read at startup / reload time. The tool does
+not reload in the middle of a reply: it marks a reload to run automatically
+once the current reply and its cleanup have completely finished, so the new
+runtime is ready for the next turn. Do not ask the user to type /reload after
+calling it; call RequestReload once after all related edits are complete.
+Multiple calls in one turn are merged into a single reload.
+
+reason: optional short note explaining what changed, for the reload log/notice."""
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "description": "Optional short reason for the reload.",
+                "default": "",
+            },
+        },
+        "required": [],
+    }
+    is_concurrency_safe: bool = False
+    is_read_only: bool = True
+    is_external_tool: bool = False
+    is_state_injected: bool = False
+
+    def __init__(self, request: ReloadCallback | None = None) -> None:
+        super().__init__()
+        self._request = request
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context,
+    ) -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="Schedules a runtime reload after the reply; no file writes.",
+            decision_reason="Scheduling a config reload",
+        )
+
+    async def call(self, reason: str = "") -> ToolChunk:
+        if self._request is None:
+            return error_chunk(
+                "Reload is not available in this session. Tell the user to "
+                "restart AlexCode or run /reload manually."
+            )
+        try:
+            scheduled = bool(self._request(str(reason or "").strip()[:200]))
+        except Exception as exc:
+            return error_chunk(f"Could not schedule reload: {exc}")
+        if not scheduled:
+            return error_chunk(
+                "The session is closing; reload was not scheduled."
+            )
+        return ToolChunk(
+            content=[
+                TextBlock(
+                    text=(
+                        "Reload scheduled after this reply finishes. The "
+                        "runtime will be reloaded automatically once this "
+                        "reply has fully ended; do not ask the user to run "
+                        "/reload."
+                    )
+                )
+            ],
             state=ToolResultState.SUCCESS,
         )
 

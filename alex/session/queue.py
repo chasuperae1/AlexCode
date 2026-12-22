@@ -97,6 +97,7 @@ class QueueMixin:
             await self._fail_queue(exc)
         finally:
             self._reset_queue_state()
+            self._maybe_run_requested_reload()
 
     async def _prepare_queue(
         self, text: str, before: set[str]

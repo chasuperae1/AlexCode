@@ -425,6 +425,7 @@ class ReplyMixin:
             await self._close_turn(run, content)
         finally:
             self._release_turn()
+            self._maybe_run_requested_reload()
 
     async def _close_turn(self, run: _ReplyRun, content: str) -> None:
         self._flush_deltas()
