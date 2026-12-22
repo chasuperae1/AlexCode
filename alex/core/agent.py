@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import os
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -47,6 +48,7 @@ from alex.config import (
 )
 from alex.core import compaction
 from alex.core.cached_agent import CacheFriendlyAgent
+from alex.core.code_mode import Execute
 from alex.core.mcp import (
     _direct_node,  # noqa: F401  旧引用还从这个模块拿
     _mcp_logger,  # noqa: F401
@@ -112,6 +114,23 @@ class ScopedSkillLoader(LocalSkillLoader):
         super().__init__(directory, scan_subdir=True)
         self.hidden = hidden
 
+    def _skill_key(self, skill) -> str:
+        """隐藏集合按技能目录的相对路径记，不能用 frontmatter 的展示名。
+
+        目录名（``skill_dirs`` 的键）才是配置、删除和界面开关共用的身份；
+        frontmatter 的 ``name`` 只用于展示和框架注册，两者不一致时按它过滤
+        会让排除规则落空。
+        """
+        try:
+            return (
+                Path(skill.dir)
+                .resolve()
+                .relative_to(Path(self.directory).resolve())
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            return skill.name
+
     async def list_skills(self):
         # 技能清单会被渲染进 system prompt，顺序必须稳定：框架的
         # LocalSkillLoader 用 os.walk，拿到的是文件系统顺序，装/删一个技能
@@ -120,7 +139,7 @@ class ScopedSkillLoader(LocalSkillLoader):
             (
                 skill
                 for skill in await super().list_skills()
-                if skill.name not in self.hidden
+                if self._skill_key(skill) not in self.hidden
             ),
             key=lambda skill: skill.name,
         )
@@ -287,6 +306,11 @@ async def build_agent(
             toolkit=toolkit,
             on_event=on_subagent_event,
         )
+    )
+    # Code Mode：一次 Execute 里用 Python 脚本按顺序/并行编排多个工具（含 MCP），
+    # 中间结果留在脚本里，只把最终返回值交回模型；嵌套调用逐次过权限检查。
+    await toolkit.add_tool(
+        Execute(toolkit=toolkit, gate=gate, agent_name="Alex")
     )
     # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
     await toolkit.add_tool(AskUser(ask=ask))

@@ -878,6 +878,10 @@ def _text_chunk(text: str, *, ok: bool) -> ToolChunk:
 
 def attach(tool: Any) -> None:
     """给工具挂上机密中间件；重复调用幂等。"""
+    # Code Mode 的 Execute 代码里可以写 {{secret:NAME}} 让嵌套工具各自处理；
+    # 在脚本源码上提前替换会把真实值带进脚本字符串，并且把主机误判成 Execute。
+    if getattr(tool, "skips_secret_middleware", False):
+        return
     middlewares = getattr(tool, "_middlewares", None)
     if middlewares is None:
         return

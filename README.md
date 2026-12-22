@@ -28,6 +28,7 @@ Built on [AgentScope](https://github.com/agentscope-ai/agentscope) and
 | **Model retries** | Transient failures (429 / 5xx / dropped streams) are retried up to 10 times with exponential backoff and `retry-after` support; the status bar shows `Retrying n/10 in Ns · reason`, and a stream that already printed text is never replayed |
 | **Finishing the job** | Same rule as opencode: when a compaction happens mid-turn, the model is nudged with `Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.` — once per compaction, no task-list enforcement. `model.continue_mode: "tasks"` switches to the stricter variant (keep going while the list has `pending` / `in_progress`, up to `max_auto_continues`) |
 | **MCP** | Connects to local/remote servers from `~/.alex/mcp_servers.json` concurrently with a per-server timeout; a failing server is reported, not fatal, and a dropped pipe is reconnected once |
+| **Code Mode (`Execute`)** | One `Execute` tool runs a short Python script that orchestrates any number of tool calls (MCP and built-in) in order or with `parallel(...)`; intermediate results stay in script variables, only the final value enters the context, and every nested call still goes through the normal permission and secret checks |
 | **Skills / rules** | `skills/*/SKILL.md` is loaded on demand, `rules/*.md` is injected into the system prompt; both can be toggled and deleted in Settings, next to memory entries |
 | **Snapshots** | A workspace snapshot per turn; click a past message to restore files and conversation to that moment |
 | **Five themes** | Crimson / Dark / Light / Mono / Ember — pick one on the Settings → Preference card, or cycle with `Ctrl+T`; the choice is persisted |
@@ -191,6 +192,16 @@ it lives outside the code tree, so absolute paths and tokens stay out of commits
 - A dropped stdio pipe is reconnected once and the tool call retried before the turn fails.
 - Save, then `/reload`. Connection status shows up under MCP in Settings; servers that failed to
   start are named in the startup panel and in the `/reload` notice.
+- **Code Mode (`Execute`)** — for multi-step work (fetch → filter → write → verify) the model can
+  write one Python script instead of issuing separate tool calls: `await call("mcp__x__y", ...)`
+  or `await tools.<name>(...)` in order, `await parallel([...])` for independent calls,
+  `catalog()` to inspect every callable tool's schema, and `return` for the value the model sees.
+  Intermediate tool outputs never reach the conversation. Scripts run in a restricted sandbox
+  (no imports, filesystem or network access of their own; `json`, `re`, `math`, `datetime`,
+  `statistics`, `collections` are preloaded) with a 60s default timeout (300s max), 40 nested
+  calls, and 20000 chars of returned output. Each nested call is validated and permission-checked
+  exactly like a direct call; denial or failure raises `ToolError`, which the script may catch.
+  Sub-agents get the same `Execute` tool.
 
 ## Why it gets smarter
 

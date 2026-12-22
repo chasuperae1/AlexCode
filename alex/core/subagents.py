@@ -48,6 +48,7 @@ from alex.config import (
     workspace_path,
 )
 from alex.core.cached_agent import CacheFriendlyAgent
+from alex.core.code_mode import Execute
 from alex.core.compaction import context_config
 from alex.core.permissions import (
     ConfirmationMiddleware,
@@ -413,6 +414,9 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             tools=build_subagent_tools(self._backend, workspace),
             skills_or_loaders=loaders or None,
             mcps=mcps or None,
+        )
+        await toolkit.add_tool(
+            Execute(toolkit=toolkit, gate=self._gate, agent_name="subagent")
         )
         state = AgentState()
         state.permission_context.mode = resolve_permission_mode(

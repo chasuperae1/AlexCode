@@ -142,6 +142,12 @@ class SectionsMixin:
         elif selector.startswith("mcp-mode-"):
             self._set_tool(int(selector.removeprefix("mcp-mode-")), enabled)
 
+    def _skill_key(self, index: int, fallback: str) -> str:
+        """技能开关/详情用的稳定键：优先服务端给的目录相对路径。"""
+        if 0 <= index < len(self._skill_ids) and self._skill_ids[index]:
+            return self._skill_ids[index]
+        return fallback
+
     def _set_skill(self, index: int, enabled: bool) -> None:
         name, description, current = self._skills[index]
         scope = self._scope_at(self._skill_scopes, index)
@@ -151,7 +157,8 @@ class SectionsMixin:
         self.query_one(f"#skill-dot-{index}", StatusDot).set_value(enabled)
         self._sync_select(f"#skill-mode-{index}", enabled)
         self._update_badges(self._current_section())
-        self._notify_change("skill", toggle_key(scope, name), enabled)
+        key = self._skill_key(index, name)
+        self._notify_change("skill", toggle_key(scope, key), enabled)
 
     def _set_rule(self, index: int, enabled: bool) -> None:
         name, description, current = self._rules[index]
@@ -316,8 +323,9 @@ class SectionsMixin:
         scope = self._scope_at(scopes, index)
         section = "Skills" if prefix == "skill" else "Rules"
         pill = "SKILL.md" if prefix == "skill" else "RULE.md"
+        key = self._skill_key(index, name) if prefix == "skill" else name
         content = (
-            details.get(toggle_key(scope, name)) or details.get(name) or ""
+            details.get(toggle_key(scope, key)) or details.get(name) or ""
         ).strip() or "_No content._"
         status = Text.assemble(
             ("● ", self._ok_color() if enabled else "dim"),

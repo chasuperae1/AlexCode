@@ -94,18 +94,9 @@ class InfoMixin:
                 )
                 details[toggle_key(scope, folder)] = str(metadata.content or "")
                 scopes.append(scope)
-                try:
-                    same_as_root = path.resolve() == directory.resolve()
-                except OSError:
-                    same_as_root = True
-                if same_as_root:
-                    # 技能根目录自己也有 SKILL.md 时会被扫成一项：不可删
-                    ids.append("")
-                else:
-                    try:
-                        ids.append(path.relative_to(directory).as_posix())
-                    except ValueError:
-                        ids.append("")
+                # 删除身份与开关键都用 ``skill_dirs`` 的相对路径 ``folder``：
+                # 展示名可能来自 frontmatter，和目录名并不总是一致。
+                ids.append(folder)
                 targets.append(str(path))
         return items, details, scopes, ids, targets
 
