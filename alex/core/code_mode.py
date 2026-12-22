@@ -10,28 +10,21 @@
 - 每一次嵌套调用都重新走与直接调用相同的权限检查（``PermissionEngine`` +
   ``PermissionGate``）和机密中间件；被拒绝或失败会抛 ``ToolError``，脚本可以
   ``try/except ToolError`` 自己处理。
-- 脚本跑在工作线程里的事件循环中，主事件循环保持空闲：嵌套工具调用、权限
-  确认卡和界面刷新都在主循环上执行；超时由工作线程里的逐行 trace 钩子兜底，
-  即使脚本写的是死循环也能按墙上时间打断。
+- 脚本跑在独立子进程里，父进程事件循环保持空闲：嵌套工具调用、权限确认卡
+  和界面刷新都在主循环上执行。超时或取消时直接终止子进程，即使脚本用
+  ``except:`` 吞掉了脚本异常也无法继续运行或残留工作线程。
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import collections
 import copy
-import datetime
 import json
-import math
-import re
-import statistics
+import os
 import sys
-import threading
 import time
-import traceback
-import types
 import uuid
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -45,303 +38,27 @@ from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk, ToolResponse, Toolkit
 from agentscope.tool._response import ToolResultState
 
+from alex.core.code_sandbox import (  # noqa: F401 - 保留原公开/测试导入名
+    MAX_TOOL_CALLS,
+    ToolError,
+    _PRELOADED_MODULES,
+    _SCRIPT_FILENAME,
+    _SafeModule,
+    _ValidationError,
+    _check_source,
+    _is_blocked_attr,
+    _safe_builtins,
+)
 from alex.core.permissions import PermissionGate
 from alex.core.tool_chunks import error_chunk
 
-MAX_CODE_CHARS = 40000
-MAX_TOOL_CALLS = 40
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 300
-MAX_RESULT_CHARS = 20000
-MAX_PRINT_CHARS = 10000
-
-_SCRIPT_FILENAME = "<execute>"
-_WRAPPER_PREFIX = "async def __alex_script__():\n"
-
-# 脚本可用的安全内置函数：没有 open / eval / exec / compile / __import__ /
-# getattr / type / globals 这类能逃出沙箱的入口。
-_SAFE_BUILTIN_NAMES = (
-    "abs",
-    "all",
-    "any",
-    "bin",
-    "bool",
-    "bytearray",
-    "bytes",
-    "callable",
-    "chr",
-    "dict",
-    "divmod",
-    "enumerate",
-    "filter",
-    "float",
-    "frozenset",
-    "hex",
-    "int",
-    "isinstance",
-    "issubclass",
-    "iter",
-    "len",
-    "list",
-    "map",
-    "max",
-    "min",
-    "next",
-    "oct",
-    "ord",
-    "pow",
-    "range",
-    "repr",
-    "reversed",
-    "round",
-    "set",
-    "slice",
-    "sorted",
-    "str",
-    "sum",
-    "tuple",
-    "zip",
-    "Exception",
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "IndexError",
-    "KeyError",
-    "LookupError",
-    "NotImplementedError",
-    "OSError",
-    "RuntimeError",
-    "StopIteration",
-    "TimeoutError",
-    "TypeError",
-    "ValueError",
-    "ZeroDivisionError",
-    "UnicodeError",
-)
-
-# 这些属性名能顺藤摸到 frame / frame.f_builtins 之类的解释器内部对象，
-# 和 dunder 一样禁止访问。``mro`` 能顺类继承链摸到 ``object`` 等内建类；
-# ``str.format`` / ``format_map`` 的模板字段可以做属性/下标遍历，绕过 AST
-# 检查去读 ``func.__globals__`` 等对象，一并禁掉（f-string 是 AST 节点，仍可用）。
-_BLOCKED_ATTR_PREFIXES = (
-    "gi_",
-    "cr_",
-    "ag_",
-    "f_",
-    "tb_",
-    "co_",
-    "func_",
-    "im_",
-)
-_BLOCKED_ATTR_NAMES = ("mro", "format", "format_map")
 
 
-def _is_blocked_attr(name: str) -> bool:
-    return (
-        not name
-        or name.startswith("_")
-        or name in _BLOCKED_ATTR_NAMES
-        or name.startswith(_BLOCKED_ATTR_PREFIXES)
-    )
-
-
-class _SafeModule:
-    """预加载模块的白名单门面。
-
-    不能把真实的 ``json`` / ``statistics`` 等模块对象交给脚本：真实模块的
-    公开属性里挂着导入过的子模块和依赖（例如 ``json.codecs``、``re.enum``、
-    ``statistics.sys``），顺着就能拿到 ``open`` / ``builtins`` / ``sys.modules``，
-    绕过工具权限直接读写文件和起进程。这里只暴露白名单里的纯函数与常量，
-    其余属性一律 ``AttributeError``。
-    """
-
-    __slots__ = ("_name", "_attrs")
-
-    def __init__(self, name: str, attrs: dict[str, Any]) -> None:
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_attrs", dict(attrs))
-
-    def __getattr__(self, name: str) -> Any:
-        if _is_blocked_attr(name):
-            raise AttributeError(name)
-        attrs = object.__getattribute__(self, "_attrs")
-        if name in attrs:
-            return attrs[name]
-        module_name = object.__getattribute__(self, "_name")
-        raise AttributeError(
-            f"module {module_name!r} has no attribute {name!r} in the Execute sandbox"
-        )
-
-
-def _math_facade() -> _SafeModule:
-    attrs: dict[str, Any] = {}
-    for name in dir(math):
-        if _is_blocked_attr(name):
-            continue
-        value = getattr(math, name)
-        # math 是纯 C 扩展：只放行函数和数值常量，任何模块/其他对象都不放。
-        if isinstance(value, (int, float)) or isinstance(
-            value, (types.BuiltinFunctionType, types.BuiltinMethodType)
-        ):
-            attrs[name] = value
-    return _SafeModule("math", attrs)
-
-
-def _statistics_facade() -> _SafeModule:
-    attrs: dict[str, Any] = {}
-    for name in getattr(statistics, "__all__", ()):
-        if _is_blocked_attr(name):
-            continue
-        value = getattr(statistics, name, None)
-        if isinstance(value, types.ModuleType):
-            continue
-        attrs[name] = value
-    return _SafeModule("statistics", attrs)
-
-
-# 预加载的纯函数标准库门面：脚本里不需要（也不允许）写 import。
-# 每个门面只含白名单 API，不暴露任何真实模块对象或其子模块。
-_PRELOADED_MODULES: dict[str, _SafeModule] = {
-    "json": _SafeModule(
-        "json",
-        {
-            "loads": json.loads,
-            "dumps": json.dumps,
-            "JSONDecodeError": json.JSONDecodeError,
-        },
-    ),
-    "re": _SafeModule(
-        "re",
-        {
-            name: getattr(re, name)
-            for name in (
-                "compile",
-                "match",
-                "fullmatch",
-                "search",
-                "findall",
-                "finditer",
-                "sub",
-                "subn",
-                "split",
-                "escape",
-                "purge",
-                "ASCII",
-                "IGNORECASE",
-                "LOCALE",
-                "MULTILINE",
-                "DOTALL",
-                "UNICODE",
-                "VERBOSE",
-                "NOFLAG",
-                "A",
-                "I",
-                "L",
-                "M",
-                "S",
-                "U",
-                "X",
-            )
-        },
-    ),
-    "math": _math_facade(),
-    "datetime": _SafeModule(
-        "datetime",
-        {
-            "datetime": datetime.datetime,
-            "date": datetime.date,
-            "time": datetime.time,
-            "timedelta": datetime.timedelta,
-            "timezone": datetime.timezone,
-            "tzinfo": datetime.tzinfo,
-            "MINYEAR": datetime.MINYEAR,
-            "MAXYEAR": datetime.MAXYEAR,
-            "UTC": datetime.UTC,
-        },
-    ),
-    "statistics": _statistics_facade(),
-    "collections": _SafeModule(
-        "collections",
-        {
-            "Counter": collections.Counter,
-            "defaultdict": collections.defaultdict,
-            "deque": collections.deque,
-            "OrderedDict": collections.OrderedDict,
-            "ChainMap": collections.ChainMap,
-            "UserDict": collections.UserDict,
-            "UserList": collections.UserList,
-            "UserString": collections.UserString,
-        },
-    ),
-}
-
-
-class ToolError(RuntimeError):
-    """脚本内嵌套工具调用被拒绝、参数不合法或执行失败时抛出。"""
-
-
-class _ScriptAbort(BaseException):
-    """trace 钩子打断脚本用；继承 BaseException，不会被脚本的 except Exception 吞掉。"""
-
-
-class _ValidationError(Exception):
-    """脚本没通过 AST 安全检查或语法有错。"""
-
-
-def _check_source(source: str) -> str:
-    """检查并包装脚本：返回可编译的包装源码。"""
-    if len(source) > MAX_CODE_CHARS:
-        raise _ValidationError(
-            f"script is too long ({len(source)} chars, max {MAX_CODE_CHARS})"
-        )
-    lines = source.splitlines()
-    body = "\n".join(
-        ("    " + line if line.strip() else "") for line in lines
-    )
-    wrapped = _WRAPPER_PREFIX + (body or "    pass") + "\n"
-    try:
-        tree = ast.parse(wrapped, filename=_SCRIPT_FILENAME, mode="exec")
-    except SyntaxError as exc:
-        line = max(1, (exc.lineno or 2) - 1)
-        raise _ValidationError(
-            f"SyntaxError at line {line}: {exc.msg}"
-        ) from exc
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            raise _ValidationError(
-                "import is not available in Execute; json, re, math, datetime, "
-                "statistics and collections are preloaded, and tools are called "
-                "with await call(...)"
-            )
-        if isinstance(node, ast.ClassDef):
-            raise _ValidationError("class definitions are not allowed in Execute")
-        if isinstance(node, ast.Attribute):
-            attr = node.attr
-            if _is_blocked_attr(attr):
-                raise _ValidationError(
-                    f"attribute access {attr!r} is not allowed in Execute"
-                )
-            if isinstance(node.ctx, (ast.Store, ast.Del)):
-                # 不能给白名单类/门面/对象的属性赋值，避免改写进程内共享类
-                raise _ValidationError(
-                    f"attribute assignment {attr!r} is not allowed in Execute"
-                )
-        if isinstance(node, ast.Name) and node.id.startswith("__"):
-            raise _ValidationError(
-                f"name {node.id!r} is not allowed in Execute"
-            )
-    return wrapped
-
-
-def _safe_builtins(print_fn) -> dict[str, Any]:
-    import builtins
-
-    data: dict[str, Any] = {
-        name: getattr(builtins, name) for name in _SAFE_BUILTIN_NAMES
-    }
-    data["print"] = print_fn
-    return data
+def _one_line(text: Any, limit: int = 300) -> str:
+    line = " ".join(str(text or "").split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
 def _response_text(response: ToolResponse) -> str:
@@ -356,78 +73,20 @@ def _response_text(response: ToolResponse) -> str:
     return "\n".join(parts)
 
 
-def _one_line(text: Any, limit: int = 300) -> str:
-    line = " ".join(str(text or "").split())
-    return line if len(line) <= limit else line[: limit - 1] + "…"
-
-
-def _format_script_error(exc: BaseException, ctx: "_RunContext") -> str:
-    if isinstance(exc, _ScriptAbort):
-        reason = str(exc)
-        if reason == "cancelled":
-            return "Execute was cancelled."
-        return (
-            f"Execute timed out after {ctx.timeout}s. Split the work into "
-            "smaller scripts, lower the per-call work, or raise the timeout "
-            f"(max {MAX_TIMEOUT}s)."
-        )
-    frames = [
-        frame
-        for frame in traceback.extract_tb(exc.__traceback__)
-        if frame.filename == _SCRIPT_FILENAME
-    ]
-    line = max(1, frames[-1].lineno - 1) if frames and frames[-1].lineno else None
-    where = f" (line {line})" if line else ""
-    name = "ToolError" if isinstance(exc, ToolError) else type(exc).__name__
-    detail = str(exc) or name
-    return f"{name}{where}: {detail}"
+def _timeout_message(timeout: int) -> str:
+    return (
+        f"Execute timed out after {timeout}s. Split the work into smaller "
+        "scripts, lower the per-call work, or raise the timeout "
+        f"(max {MAX_TIMEOUT}s)."
+    )
 
 
 class _RunContext:
-    """一次 Execute 调用内共享的预算 / 截止时间 / 取消信号。"""
+    """一次 Execute 调用共享的预算 / 已派发调用计数。"""
 
     def __init__(self, timeout: int) -> None:
         self.timeout = timeout
-        self.deadline = time.monotonic() + timeout
-        self.cancelled = threading.Event()
-        self.pending: set[Any] = set()
         self.calls = 0
-
-    def cancel(self) -> None:
-        self.cancelled.set()
-        for future in list(self.pending):
-            try:
-                future.cancel()
-            except Exception:
-                pass
-
-
-class _ToolsProxy:
-    """``tools.<tool_name>(**kwargs)`` 形式的异步调用入口。"""
-
-    def __init__(self, call_one) -> None:
-        object.__setattr__(self, "_call_one", call_one)
-
-    def __getattr__(self, name: str):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        call_one = object.__getattribute__(self, "_call_one")
-
-        def _invoke(*args: Any, **kwargs: Any):
-            return call_one(name, _merge_args(name, args, kwargs))
-
-        return _invoke
-
-
-def _merge_args(name: str, args: tuple, kwargs: dict) -> dict:
-    if not args:
-        return dict(kwargs)
-    if len(args) == 1 and isinstance(args[0], dict):
-        return {**args[0], **kwargs}
-    raise ToolError(
-        f"{name}: pass arguments as keyword arguments or one dict, "
-        f"got {len(args)} positional arguments"
-    )
 
 
 def _snapshot_catalog(registered: dict[str, Any], own_name: str) -> dict[str, dict]:
@@ -551,7 +210,7 @@ The code is the body of an async function:
             return error_chunk("Execute: `code` is required.")
         try:
             wrapped = _check_source(code)
-            compiled = compile(wrapped, _SCRIPT_FILENAME, "exec")
+            compile(wrapped, _SCRIPT_FILENAME, "exec")
         except _ValidationError as exc:
             return error_chunk(f"Execute rejected the script: {exc}")
         except SyntaxError as exc:
@@ -572,28 +231,12 @@ The code is the body of an async function:
         if not catalog:
             return error_chunk("Execute: no tools are available to call.")
 
-        loop = asyncio.get_running_loop()
-        ctx = _RunContext(timeout_s)
-        future = loop.run_in_executor(
-            None,
-            self._worker_entry,
-            compiled,
+        outcome = await self._run_script_process(
+            wrapped,
             _agent_state,
             catalog,
-            ctx,
-            loop,
+            timeout_s,
         )
-        try:
-            outcome = await asyncio.wait_for(future, timeout=timeout_s + 3.0)
-        except asyncio.TimeoutError:
-            ctx.cancel()
-            return error_chunk(
-                f"Execute timed out after {timeout_s}s. Split the work into "
-                "smaller scripts or raise the timeout."
-            )
-        except asyncio.CancelledError:
-            ctx.cancel()
-            raise
         if not outcome.get("ok"):
             return error_chunk(str(outcome.get("error") or "Execute failed."))
         text = str(outcome.get("text") or "(no output)")
@@ -602,201 +245,202 @@ The code is the body of an async function:
             state=ToolResultState.SUCCESS,
         )
 
-    # ------------------------------------------------------------------ 工作线程
-    def _worker_entry(
+    # ------------------------------------------------------------------ 子进程
+    async def _run_script_process(
         self,
-        compiled,
+        source: str,
         state: AgentState,
         catalog: dict[str, dict],
-        ctx: _RunContext,
-        main_loop: asyncio.AbstractEventLoop,
+        timeout_s: int,
     ) -> dict[str, Any]:
-        """工作线程入口：跑一个独立事件循环，结束后把结果字典带回去。"""
-        worker_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(worker_loop)
-        sys.settrace(self._guard(ctx))
+        """启动独立 worker 进程跑脚本；超时 / 取消时强杀并回收进程。"""
+        ctx = _RunContext(timeout_s)
+        env = os.environ.copy()
+        root = str(Path(__file__).resolve().parent.parent.parent)
+        existing_path = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            root if not existing_path else root + os.pathsep + existing_path
+        )
         try:
-            result = worker_loop.run_until_complete(
-                self._run_compiled(compiled, state, catalog, ctx, main_loop)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                "-m",
+                "alex.core.code_mode_worker",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024,
+                env=env,
             )
-            return result
-        except _ScriptAbort as exc:
-            return {"ok": False, "error": _format_script_error(exc, ctx)}
-        except BaseException as exc:  # noqa: BLE001 - 脚本异常转成工具错误回给模型
-            return {"ok": False, "error": _format_script_error(exc, ctx)}
-        finally:
-            sys.settrace(None)
-            for future in list(ctx.pending):
+        except Exception as exc:
+            return {"ok": False, "error": f"Execute cannot start worker: {exc}"}
+
+        write_lock = asyncio.Lock()
+        tasks: set[asyncio.Task] = set()
+        process_dead: bool = False
+
+        async def send(message: dict[str, Any]) -> None:
+            nonlocal process_dead
+            if process_dead or proc.stdin is None or proc.stdin.is_closing():
+                return
+            data = (
+                json.dumps(message, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            async with write_lock:
+                if process_dead or proc.stdin is None or proc.stdin.is_closing():
+                    return
                 try:
-                    future.cancel()
+                    proc.stdin.write(data)
+                    await proc.stdin.drain()
                 except Exception:
+                    process_dead = True
+
+        async def handle_call(message: dict[str, Any]) -> None:
+            req_id = message.get("id")
+            try:
+                if ctx.calls >= MAX_TOOL_CALLS:
+                    raise ToolError(
+                        f"nested tool call limit reached ({MAX_TOOL_CALLS})"
+                    )
+                ctx.calls += 1
+                args = message.get("args")
+                if not isinstance(args, dict):
+                    raise ToolError("call arguments must be a dict")
+                value = await self._invoke_tool(
+                    state,
+                    message.get("name"),
+                    args,
+                )
+                await send({"id": req_id, "ok": True, "value": value})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 错误通过协议回给脚本
+                await send(
+                    {"id": req_id, "ok": False, "error": str(exc)}
+                )
+
+        startup_deadline = time.monotonic() + max(10.0, float(timeout_s))
+        script_deadline: float | None = None
+        try:
+            await send(
+                {
+                    "source": source,
+                    "catalog": catalog,
+                    "timeout": timeout_s,
+                }
+            )
+            while True:
+                now = time.monotonic()
+                if script_deadline is None:
+                    wait = startup_deadline - now
+                    if wait <= 0:
+                        return {
+                            "ok": False,
+                            "error": "Execute worker failed to start in time.",
+                        }
+                else:
+                    wait = script_deadline - now
+                    if wait <= 0:
+                        return {
+                            "ok": False,
+                            "error": _timeout_message(timeout_s),
+                        }
+                try:
+                    line = await asyncio.wait_for(
+                        proc.stdout.readline(),
+                        timeout=wait,
+                    )
+                except asyncio.TimeoutError:
+                    if script_deadline is None:
+                        return {
+                            "ok": False,
+                            "error": "Execute worker failed to start in time.",
+                        }
+                    return {
+                        "ok": False,
+                        "error": _timeout_message(timeout_s),
+                    }
+                if not line:
+                    stderr_text = ""
+                    try:
+                        if proc.stderr is not None:
+                            raw = await asyncio.wait_for(
+                                proc.stderr.read(), timeout=1.0
+                            )
+                            stderr_text = raw.decode("utf-8", "replace").strip()
+                    except Exception:
+                        pass
+                    detail = f": {stderr_text[:500]}" if stderr_text else ""
+                    return {
+                        "ok": False,
+                        "error": (
+                            "Execute worker exited unexpectedly "
+                            f"(code {proc.returncode}){detail}"
+                        ),
+                    }
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (TypeError, ValueError) as exc:
+                    return {
+                        "ok": False,
+                        "error": f"Execute worker sent invalid message: {exc}",
+                    }
+                if not isinstance(message, dict):
+                    return {
+                        "ok": False,
+                        "error": "Execute worker sent invalid message.",
+                    }
+                kind = message.get("type")
+                if kind == "ready":
+                    script_deadline = time.monotonic() + timeout_s
+                    continue
+                if kind == "call":
+                    task = asyncio.create_task(handle_call(message))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+                    continue
+                if kind == "result":
+                    return {
+                        "ok": bool(message.get("ok")),
+                        "text": message.get("text"),
+                        "error": message.get("error"),
+                    }
+                return {
+                    "ok": False,
+                    "error": f"Execute worker sent unknown message type {kind!r}.",
+                }
+        finally:
+            for task in list(tasks):
+                task.cancel()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
                     pass
             try:
-                tasks = [task for task in asyncio.all_tasks(worker_loop) if not task.done()]
-                for task in tasks:
-                    task.cancel()
-                if tasks:
-                    worker_loop.run_until_complete(
-                        asyncio.gather(*tasks, return_exceptions=True)
-                    )
-            except Exception:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (asyncio.TimeoutError, ProcessLookupError):
                 pass
-            try:
-                worker_loop.close()
-            except Exception:
-                pass
-
-    def _guard(self, ctx: _RunContext):
-        """逐行 trace 钩子：死循环 / 取消也能在墙上时间到点时打断脚本。"""
-        script_file = _SCRIPT_FILENAME
-
-        def trace(frame, event, arg):
-            if event == "line" and frame.f_code.co_filename == script_file:
-                if ctx.cancelled.is_set():
-                    raise _ScriptAbort("cancelled")
-                if time.monotonic() > ctx.deadline:
-                    raise _ScriptAbort("timeout")
-            return trace
-
-        return trace
-
-    async def _run_compiled(
-        self,
-        compiled,
-        state: AgentState,
-        catalog: dict[str, dict],
-        ctx: _RunContext,
-        main_loop: asyncio.AbstractEventLoop,
-    ) -> dict[str, Any]:
-        printed: list[str] = []
-        printed_chars = 0
-
-        def emit_print(*args: Any, sep: str = " ", end: str = "\n", **_: Any) -> None:
-            nonlocal printed_chars
-            text = sep.join(str(arg) for arg in args) + end
-            if printed_chars >= MAX_PRINT_CHARS:
-                return
-            take = text[: MAX_PRINT_CHARS - printed_chars]
-            printed.append(take)
-            printed_chars += len(take)
-
-        tool_names = set(catalog)
-
-        def check_budget(name: Any) -> str:
-            if not isinstance(name, str) or name not in tool_names:
-                available = ", ".join(sorted(tool_names))
-                raise ToolError(
-                    f"unknown tool {name!r}. Available tools: {available}"
-                )
-            if ctx.calls >= MAX_TOOL_CALLS:
-                raise ToolError(
-                    f"nested tool call limit reached ({MAX_TOOL_CALLS})"
-                )
-            ctx.calls += 1
-            return name
-
-        async def call_one(name: Any, args: dict[str, Any]) -> str:
-            if ctx.cancelled.is_set():
-                raise ToolError("Execute was cancelled")
-            remaining = ctx.deadline - time.monotonic()
-            if remaining <= 0:
-                raise _ScriptAbort("timeout")
-            name = check_budget(name)
-            future = asyncio.run_coroutine_threadsafe(
-                self._invoke_tool(state, name, args),
-                main_loop,
-            )
-            ctx.pending.add(future)
-            wrapped = asyncio.wrap_future(
-                future, loop=asyncio.get_running_loop()
-            )
-            try:
-                return await asyncio.wait_for(wrapped, timeout=remaining)
-            except asyncio.TimeoutError as exc:
-                future.cancel()
-                raise ToolError(
-                    f"tool call {name!r} timed out after {ctx.timeout}s"
-                ) from exc
-            finally:
-                ctx.pending.discard(future)
-
-        async def call(name: Any, args: Any = None, **kwargs: Any) -> str:
-            if args is None:
-                merged = dict(kwargs)
-            elif isinstance(args, dict):
-                merged = {**args, **kwargs}
-            else:
-                raise ToolError(
-                    "call(name, args=None, **kwargs): args must be a dict"
-                )
-            return await call_one(name, merged)
-
-        async def parallel(items: Any) -> list[str]:
-            jobs = []
-            for item in items:
-                if isinstance(item, dict):
-                    name = item.get("name") or item.get("tool")
-                    args = item.get("args") or item.get("arguments") or {}
-                elif isinstance(item, (tuple, list)) and len(item) == 2:
-                    name, args = item
-                else:
-                    raise ToolError(
-                        "parallel expects a list of (tool_name, args_dict) "
-                        "tuples or {'name': ..., 'args': {...}} dicts"
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True),
+                        timeout=2.0,
                     )
-                if not isinstance(args, dict):
-                    raise ToolError(
-                        f"parallel arguments for {name!r} must be a dict"
-                    )
-                jobs.append(call_one(name, dict(args)))
-            return list(await asyncio.gather(*jobs))
-
-        def catalog_fn() -> dict[str, dict]:
-            return catalog
-
-        def tools_proxy_call(name: str, args: dict[str, Any]) -> str:
-            # 异步入口在脚本里被 await：返回 coroutine。
-            return call_one(name, args)
-
-        namespace: dict[str, Any] = {
-            "__builtins__": _safe_builtins(emit_print),
-            "__name__": "__alex__",
-            "call": call,
-            "parallel": parallel,
-            "catalog": catalog_fn,
-            "tools": _ToolsProxy(tools_proxy_call),
-            "ToolError": ToolError,
-        }
-        namespace.update(_PRELOADED_MODULES)
-        exec(compiled, namespace)
-        script = namespace["__alex_script__"]
-        result = await script()
-
-        printed_text = "".join(printed).strip()
-        if result is None:
-            text = printed_text or "(no output)"
-        elif isinstance(result, str):
-            text = result
-        else:
-            try:
-                text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
-            except (TypeError, ValueError):
-                text = repr(result)
-            if printed_text:
-                text = f"{text}\n[stdout]\n{printed_text}"
-        if len(text) > MAX_RESULT_CHARS:
-            total = len(text)
-            text = (
-                text[:MAX_RESULT_CHARS]
-                + f"\n...[truncated; total {total} chars]"
-            )
-        return {"ok": True, "text": text}
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
 
     # ------------------------------------------------------------------ 主循环
     async def _invoke_tool(
         self,
         state: AgentState,
-        name: str,
+        name: Any,
         args: dict[str, Any],
     ) -> str:
         """在主事件循环上执行一次嵌套工具调用（校验、权限、机密中间件、执行）。"""
