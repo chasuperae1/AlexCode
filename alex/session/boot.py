@@ -10,10 +10,10 @@ from dataclasses import asdict
 from alex.config import (
     CONFIG,
     extra_rule_files,
-    lock_skill_files,
     project_path,
     rule_entries,
     skill_entries,
+    unlock_skill_files,
     workspace_path,
 )
 from alex.core.mcp import last_failures
@@ -50,13 +50,14 @@ class BootMixin:
         """按启动面板顺序装配：Skills → Session → Model → MCP。"""
         # 1) Skills & rules：纯文件扫描，不依赖模型，最先完成
         self._boot_update("skills", "active", "scanning…")
-        # 内置技能（alexcode）标记为只读，避免被改写
+        # 内置技能（alexcode）由进程内工具守卫保护；清掉旧版本留下的系统只读位，
+        # 否则 git pull / checkout 无法更新内置技能文件。
         try:
-            await asyncio.to_thread(lock_skill_files)
-        except Exception as exc:  # 不阻止启动，但要让用户知道只读保护没生效
+            await asyncio.to_thread(unlock_skill_files)
+        except Exception as exc:  # 不阻止启动，但要提示更新可能受影响
             self._notice(
-                f"Could not lock skills read-only: {exc}",
-                title="Skills not locked",
+                f"Could not unlock built-in skill files: {exc}",
+                title="Skill files locked",
                 severity="warning",
                 timeout=6,
             )

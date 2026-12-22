@@ -1045,19 +1045,27 @@ def locked_skill_dirs() -> list[Path]:
     return [root / name for name in LOCKED_SKILLS if (root / name).is_dir()]
 
 
-def lock_skill_files() -> None:
-    """把内置技能的源文件标记为只读。
+def unlock_skill_files() -> None:
+    """清除内置技能文件上的系统只读标记。
 
-    Windows 上是只读属性，类 Unix 上是去掉写权限位；已锁定时不重复设置。
+    只读保护由进程内的写/删守卫承担（``is_locked_skill_path`` 与各工具拦截），
+    不再修改文件系统属性：Windows 上只读文件会让 ``git pull`` / checkout 无法
+    覆盖技能文件，导致内置技能更新不了。这里同时修复旧版本启动时已经打上的
+    只读位。
     """
     for folder in locked_skill_dirs():
         for path in folder.rglob("*"):
             if not path.is_file():
                 continue
             try:
-                os.chmod(path, stat.S_IREAD)
-            except OSError:  # 只读标记失败不阻止启动（部分文件系统不支持）
+                os.chmod(path, path.stat().st_mode | stat.S_IWUSR)
+            except OSError:  # 权限调整失败不阻止启动（部分文件系统不支持）
                 pass
+
+
+def lock_skill_files() -> None:
+    """兼容旧调用：不再把文件改成只读，确保内置技能能被 git 正常更新。"""
+    unlock_skill_files()
 
 
 # ---------------------------------------------------------------- 旧数据迁移

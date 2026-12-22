@@ -91,7 +91,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 
 | 作用域 | 路径 | 说明 |
 |---|---|---|
-| builtin | `alex/builtin/rules`、`alex/builtin/skills` | 随包发布、只读、始终启用，设置页不可关闭 |
+| builtin | `alex/builtin/rules`、`alex/builtin/skills` | 随包发布、应用内只读保护（文件保持可写以支持 git 更新）、始终启用，设置页不可关闭 |
 | global | `~/.alex/rules`、`~/.alex/skills` | 用户级，跨工作区复用；`~/.alex/config.json` 的 `global_dir` 可改 |
 | workspace | `<workdir>/.alex/rules`、`<workdir>/.alex/skills` | 当前工作区，优先级最高 |
 
@@ -250,7 +250,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 
 - 工作区：`<workdir>/.alex/skills/<name>/SKILL.md` —— 只给当前项目用
 - 用户级：`~/.alex/skills/<name>/SKILL.md` —— 跨项目复用
-- 内置：`alex/builtin/skills/<name>/SKILL.md` —— 随包发布，需用户同意，改完要重新标记只读
+- 内置：`alex/builtin/skills/<name>/SKILL.md` —— 随包发布，需用户同意；文件系统保持可写以支持 `git pull` 更新，由应用内工具守卫禁止 AI 直接改写
 
 ```markdown
 ---
@@ -356,5 +356,6 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 - 未经用户确认不删除已有配置；写 `.env` 只追加/替换目标键。
 - 新 MCP、新模型等会改变计费、权限或外部网络访问的改动，先向用户确认一次。
 - `alex/builtin/skills/alexcode/` 为只读：设置里不能关闭，`Write`/`Edit`/删除会被拒绝，
-  shell 里针对该目录的写操作也会被拒绝；文件本身带只读属性。
-  需要更新本手册时，请让用户先手动解除只读，再修改。
+  shell 里针对该目录的写操作也会被拒绝。该保护由应用内工具守卫完成，不再给源文件设置
+  系统只读属性（否则 Windows 上 `git pull` / checkout 无法更新内置技能）。
+  需要更新本手册时，请通过代码提交 / git 更新来修改，不要尝试在会话里直接改写。
