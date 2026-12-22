@@ -76,6 +76,11 @@ class CoreMixin(BootMixin):
         self._stopping = False
         self._phase = "initializing"
         self._meta_base = ""
+        # 顶栏可点击项的结构化字段：展示文案和点击动作共用同一份身份。
+        self._meta_model = ""
+        self._meta_reasoning = ""
+        self._meta_permission = ""
+        self._meta_subagent = ""
         # 顶栏上下文统计：最近一次口径一致的用量 / 合并刷新的任务与脏标记
         self._usage_tokens = 0
         self._meta_task: asyncio.Task | None = None
@@ -86,8 +91,8 @@ class CoreMixin(BootMixin):
         self._meta_halt = False
         # 已经由压缩中间件落过卡的摘要，避免 reply 侧再补一张重复卡。
         self._recorded_compactions: list[str] = []
-        # 上一次广播出去的 (label, workspace)，用于吞掉重复的 meta 事件
-        self._meta_last: tuple[str, str] | None = None
+        # 上一次广播出去的顶栏内容指纹，用于吞掉重复的 meta 事件
+        self._meta_last: tuple[str, ...] | None = None
         self._reply_task: asyncio.Task | None = None
         # 本轮已进入收尾（写历史 / 落盘 / 记检查点），还没放行下一轮。
         # 这一个窗口里 _reply_task 和 _busy 都还占着位置：submit、Esc 与
@@ -361,6 +366,7 @@ class CoreMixin(BootMixin):
             "busy": self._busy,
             "activity": self._activity,
             "meta": self._meta_base,
+            "meta_fields": self._meta_fields(),
             "workspace": str(workspace_path()),
             "exchange_seq": self._exchange_seq,
             "checkpoints": [asdict(item) for item in self._checkpoints],

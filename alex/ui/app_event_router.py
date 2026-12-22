@@ -133,6 +133,7 @@ class EventRouterMixin:
 
     def _on_meta(self, data: dict) -> None:
         self._meta_base = str(data.get("label", ""))
+        self._set_meta_fields(data)
         ws = data.get("workspace")
         if ws:
             self._workspace = str(ws)

@@ -304,10 +304,31 @@ class HistoryMixin:
         )
         return data
 
+    def _meta_fields(self) -> dict[str, str]:
+        """顶栏各可点击项的结构化身份，供界面拆成独立命中区域。"""
+        return {
+            "model": self._meta_model,
+            "reasoning": self._meta_reasoning,
+            "permission": self._meta_permission,
+            "subagent": self._meta_subagent,
+        }
+
     def _emit_meta(self) -> None:
         """顶栏文案没变就不广播，心跳刷新也不会刷屏事件日志。"""
-        payload = {"label": self._meta_base, "workspace": str(workspace_path())}
-        key = (payload["label"], payload["workspace"])
+        fields = self._meta_fields()
+        payload = {
+            "label": self._meta_base,
+            "workspace": str(workspace_path()),
+            **fields,
+        }
+        key = (
+            payload["label"],
+            payload["workspace"],
+            payload["model"],
+            payload["reasoning"],
+            payload["permission"],
+            payload["subagent"],
+        )
         if key == self._meta_last:
             return
         self._meta_last = key
@@ -322,6 +343,11 @@ class HistoryMixin:
         mode = CONFIG.get("permission_mode", "accept")
         label = f"{name} · {effort} · {mode}" if effort else f"{name} · {mode}"
         level = delegation.current_level()
+        shown_subagent = level if level != delegation.DEFAULT_LEVEL else ""
+        self._meta_model = str(name)
+        self._meta_reasoning = str(effort or "")
+        self._meta_permission = str(mode)
+        self._meta_subagent = str(shown_subagent)
         if level != delegation.DEFAULT_LEVEL:
             # 只有偏离默认档才显示，避免顶栏常驻噪声
             label = f"{label} · sub {level}"

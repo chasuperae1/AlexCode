@@ -79,6 +79,7 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             # 另一窗口已作答或请求已取消：快照重建前先丢掉本地旧问题
             self._ask_payload = None
         self._meta_base = str(data.get("meta", "") or "")
+        self._set_meta_fields(data.get("meta_fields") or {})
         ws = data.get("workspace")
         if ws:
             self._workspace = str(ws)
@@ -1196,12 +1197,31 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             return
         chat.scroll_end(animate=False)
 
+    @staticmethod
+    def _meta_click_action(event) -> str:
+        """从顶栏命中 span 的样式 meta 里取出点击动作。"""
+        style = getattr(event, "style", None)
+        meta = getattr(style, "meta", None) if style is not None else None
+        if not isinstance(meta, dict):
+            return ""
+        return str(meta.get("action") or "")
+
     def on_click(self, event) -> None:
         widget_id = getattr(event.widget, "id", None)
         if widget_id == "jump":
             self._jump_to_latest()
         elif widget_id == "settings-link":
             self._open_settings()
+        elif widget_id == "meta":
+            action = self._meta_click_action(event)
+            if action == "model":
+                self.run_worker(self._open_model_picker())
+            elif action == "reasoning":
+                self.run_worker(self._open_reasoning_picker())
+            elif action == "permission":
+                self.run_worker(self._choose_permission())
+            elif action == "subagent":
+                self.run_worker(self._open_subagent_picker())
         elif widget_id == "tabbar":
             event.stop()
             self._on_tabbar_click(event)

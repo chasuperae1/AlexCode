@@ -203,11 +203,17 @@ class AlexApp(
         self._busy = False
         self._backend = None
 
+        self._meta_base = ""
+        self._meta_fields: dict[str, str] = {
+            "model": "",
+            "reasoning": "",
+            "permission": "",
+            "subagent": "",
+        }
         # 权限门在后台初始化时创建（其依赖链约 2s，不想挡住首屏）
         self._permission_gate = None
         self._snapshots: SnapshotStore | None = None
         self._snapshot_warned = False
-        self._meta_base = ""
         self._workspace = str(workspace_path())  # 跟随 daemon 推送实时更新
         # /sources 面板读的是当前工作区的排除项：先把本工作区的设置套上，
         # 否则会把“别的项目关掉的技能”显示成启用

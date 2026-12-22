@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from rich.style import Style as RichStyle
 from rich.text import Text
 from textual.screen import ModalScreen
 from textual.widgets import Collapsible, Static
@@ -188,9 +189,53 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
         )
         return line
 
+    def _set_meta_fields(self, data: dict | None) -> None:
+        """保存顶栏可点击项的结构化身份，旧格式缺失时退回纯文本。"""
+        source = data if isinstance(data, dict) else {}
+        self._meta_fields = {
+            key: str(source.get(key) or "")
+            for key in ("model", "reasoning", "permission", "subagent")
+        }
+
     def _meta_text(self) -> Text:
-        """顶栏 meta：只保留模型 / 上下文信息，不展示 rules / skills。"""
-        return Text(self._meta_base)
+        """顶栏 meta：模型/推理强度/权限/子代理强度分段可点，其余保持纯文本。"""
+        base = self._meta_base
+        fields = getattr(self, "_meta_fields", {}) or {}
+        model = fields.get("model") or ""
+        reasoning = fields.get("reasoning") or ""
+        permission = fields.get("permission") or ""
+        subagent = fields.get("subagent") or ""
+        if not model:
+            return Text(base)
+        parts = [model]
+        if reasoning:
+            parts.append(reasoning)
+        if permission:
+            parts.append(permission)
+        if subagent:
+            parts.append(f"sub {subagent}")
+        prefix = " · ".join(parts)
+        # 只装饰服务端当前生成的文案；测试或旧快照直接塞 _meta_base 时原样显示
+        if not base.startswith(prefix):
+            return Text(base)
+        text = Text()
+        text.append(model, style=RichStyle(meta={"action": "model"}))
+        if reasoning:
+            text.append(" · ")
+            text.append(reasoning, style=RichStyle(meta={"action": "reasoning"}))
+        if permission:
+            text.append(" · ")
+            text.append(permission, style=RichStyle(meta={"action": "permission"}))
+        if subagent:
+            text.append(" · ")
+            text.append(
+                f"sub {subagent}",
+                style=RichStyle(meta={"action": "subagent"}),
+            )
+        rest = base[len(prefix):]
+        if rest:
+            text.append(rest)
+        return text
 
     def _refresh_meta_line(self) -> None:
         try:
@@ -293,16 +338,17 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
         self._refresh_meta_line()
         self._tick_tabs_bar()
 
-    async def _open_model_picker(self) -> None:
+    async def _load_model_catalog(self) -> list[dict] | None:
+        """拉取模型目录；模型选择与推理强度两个入口共用同一套校验。"""
         if self.link is None:
-            return
+            return None
         if self._busy:
             self.notify(
                 "Busy — wait for the current reply to finish",
                 severity="warning",
                 timeout=2,
             )
-            return
+            return None
         try:
             catalog = await self._rpc("model_catalog")
         except Exception as exc:
@@ -312,11 +358,17 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
                 severity="error",
                 timeout=6,
             )
-            return
+            return None
         if not catalog:
             self.notify("No model profiles configured", timeout=4)
-            return
+            return None
         self._model_catalog = {str(item["name"]): item for item in catalog}
+        return catalog
+
+    async def _open_model_picker(self) -> None:
+        catalog = await self._load_model_catalog()
+        if not catalog:
+            return
         rows = [
             (str(item["name"]), bool(item.get("current"))) for item in catalog
         ]
@@ -328,6 +380,37 @@ class ChromeMixin(ChromeThemeMixin, ChromePaletteMixin):
             ),
             self._on_model_picked,
         )
+
+    async def _open_reasoning_picker(self) -> None:
+        """顶栏推理强度入口：只切当前模型的档位，不经过模型选择。"""
+        catalog = await self._load_model_catalog()
+        if not catalog:
+            return
+        current = next(
+            (item for item in catalog if item.get("current")), None
+        )
+        if current is None:
+            return
+        name = str(current["name"])
+        levels = [str(level) for level in current.get("levels") or []]
+        if not levels:
+            self.notify(f"No reasoning levels for {name}", timeout=4)
+            return
+        current_level = current.get("level")
+        rows = [(level, level == current_level) for level in levels]
+        self.push_screen(
+            PickerScreen(
+                "Reasoning effort",
+                rows,
+                "↑/↓ move · Enter apply · Esc cancel",
+            ),
+            lambda level: self._on_reasoning_picked(name, level),
+        )
+
+    def _on_reasoning_picked(self, name: str, level: str | None) -> None:
+        if level is None:
+            return
+        self.run_worker(self._switch_model(name, level))
 
     def _on_model_picked(self, name: str | None) -> None:
         if not name:

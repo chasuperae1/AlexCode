@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import collections
+import copy
 import datetime
 import json
 import math
@@ -29,8 +30,9 @@ import sys
 import threading
 import time
 import traceback
+import types
 import uuid
-from typing import Any, Iterator
+from typing import Any
 
 import jsonschema
 from agentscope.message import TextBlock, ToolCallBlock
@@ -117,18 +119,10 @@ _SAFE_BUILTIN_NAMES = (
     "UnicodeError",
 )
 
-# 预加载的纯函数标准库：脚本里不需要（也不允许）写 import。
-_PRELOADED_MODULES = {
-    "json": json,
-    "re": re,
-    "math": math,
-    "datetime": datetime,
-    "statistics": statistics,
-    "collections": collections,
-}
-
 # 这些属性名能顺藤摸到 frame / frame.f_builtins 之类的解释器内部对象，
-# 和 dunder 一样禁止访问。
+# 和 dunder 一样禁止访问。``mro`` 能顺类继承链摸到 ``object`` 等内建类；
+# ``str.format`` / ``format_map`` 的模板字段可以做属性/下标遍历，绕过 AST
+# 检查去读 ``func.__globals__`` 等对象，一并禁掉（f-string 是 AST 节点，仍可用）。
 _BLOCKED_ATTR_PREFIXES = (
     "gi_",
     "cr_",
@@ -139,6 +133,147 @@ _BLOCKED_ATTR_PREFIXES = (
     "func_",
     "im_",
 )
+_BLOCKED_ATTR_NAMES = ("mro", "format", "format_map")
+
+
+def _is_blocked_attr(name: str) -> bool:
+    return (
+        not name
+        or name.startswith("_")
+        or name in _BLOCKED_ATTR_NAMES
+        or name.startswith(_BLOCKED_ATTR_PREFIXES)
+    )
+
+
+class _SafeModule:
+    """预加载模块的白名单门面。
+
+    不能把真实的 ``json`` / ``statistics`` 等模块对象交给脚本：真实模块的
+    公开属性里挂着导入过的子模块和依赖（例如 ``json.codecs``、``re.enum``、
+    ``statistics.sys``），顺着就能拿到 ``open`` / ``builtins`` / ``sys.modules``，
+    绕过工具权限直接读写文件和起进程。这里只暴露白名单里的纯函数与常量，
+    其余属性一律 ``AttributeError``。
+    """
+
+    __slots__ = ("_name", "_attrs")
+
+    def __init__(self, name: str, attrs: dict[str, Any]) -> None:
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_attrs", dict(attrs))
+
+    def __getattr__(self, name: str) -> Any:
+        if _is_blocked_attr(name):
+            raise AttributeError(name)
+        attrs = object.__getattribute__(self, "_attrs")
+        if name in attrs:
+            return attrs[name]
+        module_name = object.__getattribute__(self, "_name")
+        raise AttributeError(
+            f"module {module_name!r} has no attribute {name!r} in the Execute sandbox"
+        )
+
+
+def _math_facade() -> _SafeModule:
+    attrs: dict[str, Any] = {}
+    for name in dir(math):
+        if _is_blocked_attr(name):
+            continue
+        value = getattr(math, name)
+        # math 是纯 C 扩展：只放行函数和数值常量，任何模块/其他对象都不放。
+        if isinstance(value, (int, float)) or isinstance(
+            value, (types.BuiltinFunctionType, types.BuiltinMethodType)
+        ):
+            attrs[name] = value
+    return _SafeModule("math", attrs)
+
+
+def _statistics_facade() -> _SafeModule:
+    attrs: dict[str, Any] = {}
+    for name in getattr(statistics, "__all__", ()):
+        if _is_blocked_attr(name):
+            continue
+        value = getattr(statistics, name, None)
+        if isinstance(value, types.ModuleType):
+            continue
+        attrs[name] = value
+    return _SafeModule("statistics", attrs)
+
+
+# 预加载的纯函数标准库门面：脚本里不需要（也不允许）写 import。
+# 每个门面只含白名单 API，不暴露任何真实模块对象或其子模块。
+_PRELOADED_MODULES: dict[str, _SafeModule] = {
+    "json": _SafeModule(
+        "json",
+        {
+            "loads": json.loads,
+            "dumps": json.dumps,
+            "JSONDecodeError": json.JSONDecodeError,
+        },
+    ),
+    "re": _SafeModule(
+        "re",
+        {
+            name: getattr(re, name)
+            for name in (
+                "compile",
+                "match",
+                "fullmatch",
+                "search",
+                "findall",
+                "finditer",
+                "sub",
+                "subn",
+                "split",
+                "escape",
+                "purge",
+                "ASCII",
+                "IGNORECASE",
+                "LOCALE",
+                "MULTILINE",
+                "DOTALL",
+                "UNICODE",
+                "VERBOSE",
+                "NOFLAG",
+                "A",
+                "I",
+                "L",
+                "M",
+                "S",
+                "U",
+                "X",
+            )
+        },
+    ),
+    "math": _math_facade(),
+    "datetime": _SafeModule(
+        "datetime",
+        {
+            "datetime": datetime.datetime,
+            "date": datetime.date,
+            "time": datetime.time,
+            "timedelta": datetime.timedelta,
+            "timezone": datetime.timezone,
+            "tzinfo": datetime.tzinfo,
+            "MINYEAR": datetime.MINYEAR,
+            "MAXYEAR": datetime.MAXYEAR,
+            "UTC": datetime.UTC,
+        },
+    ),
+    "statistics": _statistics_facade(),
+    "collections": _SafeModule(
+        "collections",
+        {
+            "Counter": collections.Counter,
+            "defaultdict": collections.defaultdict,
+            "deque": collections.deque,
+            "OrderedDict": collections.OrderedDict,
+            "ChainMap": collections.ChainMap,
+            "UserDict": collections.UserDict,
+            "UserList": collections.UserList,
+            "UserString": collections.UserString,
+        },
+    ),
+}
 
 
 class ToolError(RuntimeError):
@@ -183,9 +318,14 @@ def _check_source(source: str) -> str:
             raise _ValidationError("class definitions are not allowed in Execute")
         if isinstance(node, ast.Attribute):
             attr = node.attr
-            if attr.startswith("_") or attr.startswith(_BLOCKED_ATTR_PREFIXES):
+            if _is_blocked_attr(attr):
                 raise _ValidationError(
                     f"attribute access {attr!r} is not allowed in Execute"
+                )
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                # 不能给白名单类/门面/对象的属性赋值，避免改写进程内共享类
+                raise _ValidationError(
+                    f"attribute assignment {attr!r} is not allowed in Execute"
                 )
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             raise _ValidationError(
@@ -300,7 +440,10 @@ def _snapshot_catalog(registered: dict[str, Any], own_name: str) -> dict[str, di
             continue
         catalog[name] = {
             "description": _one_line(getattr(tool, "description", ""), 300),
-            "parameters": getattr(tool, "input_schema", None) or {"type": "object"},
+            # 深拷贝：脚本改 catalog() 里的字典不能改到真实工具的 schema
+            "parameters": copy.deepcopy(
+                getattr(tool, "input_schema", None) or {"type": "object"}
+            ),
         }
     return catalog
 
