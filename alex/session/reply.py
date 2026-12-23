@@ -20,6 +20,8 @@ from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 from alex.core.tool_output import (
     FILE_TOOLS,
     SHELL_PREVIEW_LINES,
+    execute_summary,
+    fit_execute_payload,
     parse_args,
     result_text,
     shell_summary,
@@ -653,7 +655,9 @@ class ReplyMixin:
     def _announce_tool_target(self, tool_call_id: str) -> None:
         """参数凑齐后把目标补进运行中的工具行，每次调用只补一次。"""
         name = self._tool_names.get(tool_call_id, "")
-        if name not in FILE_TOOLS or tool_call_id in self._tool_briefed:
+        if name not in FILE_TOOLS and name != "Execute":
+            return
+        if tool_call_id in self._tool_briefed:
             return
         args = parse_args(self._tool_args.get(tool_call_id, ""))
         if not args:
@@ -732,10 +736,11 @@ class ReplyMixin:
                 label = f"Subagent · {task}"
         kind = "result" if ok else "error"
         shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
-        # 文件类工具的计数要读结果正文（行数 / 命中数），shell 之外只在这里多读一次
+        # 文件类工具的计数要读结果正文（行数 / 命中数），Execute 要展示结果，
+        # 其余工具不在这里多读。
         result_text = (
             self._tool_result_text(event.tool_call_id)
-            if shell or name in FILE_TOOLS
+            if shell or name in FILE_TOOLS or name == "Execute"
             else ""
         )
         text = self._tool_text(
@@ -773,6 +778,30 @@ class ReplyMixin:
             event.tool_call_id, "path"
         )
         clock = time.strftime("%H:%M:%S")
+        execute_data = None
+        if name == "Execute":
+            args = parse_args(self._tool_args.get(event.tool_call_id, ""))
+            code = str(args.get("code") or "")
+            summary, _chips = execute_summary(code)
+            try:
+                timeout = int(args.get("timeout") or 60)
+            except (TypeError, ValueError):
+                timeout = 60
+            execute_data = fit_execute_payload(
+                {
+                    "id": event.tool_call_id,
+                    "tool": "Execute",
+                    "code": code,
+                    "timeout": timeout,
+                    "result": result_text,
+                    "ok": ok,
+                    "state": str(state),
+                    "elapsed": elapsed,
+                    "clock": clock,
+                    "summary": summary,
+                    "text": text,
+                }
+            )
         # 逐条 diff 随结果一起落 history：重建时按实时同款卡片逐条还原，
         # 不再靠整轮 checkpoint 去猜哪条 Edit 该补卡、一轮最多一张。
         tool_diff = (
@@ -786,7 +815,11 @@ class ReplyMixin:
             if diff_text
             else None
         )
-        if not card_logged:
+        if execute_data is not None:
+            self.history.append(
+                ("execute_card", json.dumps(execute_data, ensure_ascii=False))
+            )
+        elif not card_logged:
             self.history.append((kind, text))
         if tool_diff is not None:
             self.history.append(
@@ -797,7 +830,9 @@ class ReplyMixin:
         # 逐条 diff 是同一事件里的第二条记录，界面写历史和实时挂卡共用这一份。
         # 只有一条记录时保持原来的单条形状，普通工具的结果事件不变样。
         records: list[list[Any]] = []
-        if not card_logged:
+        if execute_data is not None:
+            records.append(["execute_card", execute_data])
+        elif not card_logged:
             records.append([kind, text])
         if tool_diff is not None:
             records.append(["tool_diff", tool_diff])
@@ -827,6 +862,7 @@ class ReplyMixin:
                 "line_count": stats.get("line_count", 0),
                 "exit_code": stats.get("exit_code"),
                 "output_path": stats.get("output_path", ""),
+                **({"execute": execute_data} if execute_data is not None else {}),
                 **record_field,
             },
         )

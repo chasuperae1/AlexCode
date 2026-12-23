@@ -393,6 +393,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             change_diff,
             command_of,
             cwd_of,
+            execute_summary,
             parse_args,
             read_before,
             result_text,
@@ -477,7 +478,9 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         def announce_target(tool_call_id: str) -> None:
             """参数拼齐后把目标补进运行中的那一行：子页也能看到读了什么。"""
             name = tool_names.get(tool_call_id, "")
-            if name not in FILE_TOOLS or tool_call_id in tool_briefed:
+            if (
+                name not in FILE_TOOLS and name != "Execute"
+            ) or tool_call_id in tool_briefed:
                 return
             args = parse_args(tool_args.get(tool_call_id, ""))
             if not args:
@@ -556,7 +559,24 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                         result=text,
                         workspace=workspace,
                     )
-                if name in SHELL_TOOLS:
+                if name == "Execute":
+                    code = str(args.get("code") or "")
+                    summary, _chips = execute_summary(code)
+                    payload["text"] = tool_text(
+                        name,
+                        name,
+                        args,
+                        ok=ok,
+                        state=str(state),
+                        elapsed=elapsed,
+                        result=text,
+                        workspace=workspace,
+                    )
+                    payload["code"] = code
+                    payload["result"] = text
+                    payload["summary"] = summary
+                    payload["timeout"] = int(args.get("timeout") or 60)
+                elif name in SHELL_TOOLS:
                     payload.update(shell_summary(text, ok))
                     payload["command"] = command_of(args)
                     payload["cwd"] = cwd_of(args)

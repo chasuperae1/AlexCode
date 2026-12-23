@@ -37,6 +37,7 @@ from alex.ui.chat_blocks import (
     tool_row,
     tool_run_line,
 )
+from alex.ui.cards import ExecuteCard
 from alex.ui.markdown import MarkdownStatic
 
 
@@ -319,6 +320,9 @@ class SubagentScreen(ModalScreen[None]):
                 "error",
                 "target",
                 "text",
+                "code",
+                "result",
+                "summary",
             )
             return json.dumps(
                 [str(item.get(key) or "") for key in keys], ensure_ascii=False
@@ -332,6 +336,20 @@ class SubagentScreen(ModalScreen[None]):
         item = spec["item"]
         name = str(item.get("name") or "Tool")
         theme = self._theme
+        if spec["done"] and name == "Execute" and "code" in item:
+            # Execute 与主区同形：脚本 + 结果都在可折叠卡片里。
+            return ExecuteCard(
+                {
+                    "code": str(item.get("code") or ""),
+                    "result": str(item.get("result") or ""),
+                    "summary": str(item.get("summary") or ""),
+                    "timeout": int(item.get("timeout") or 60),
+                    "ok": bool(spec["ok"]),
+                    "elapsed": float(item.get("elapsed") or 0.0),
+                    "text": str(item.get("text") or ""),
+                },
+                theme,
+            )
         if spec["done"] and name in SHELL_TOOLS and "stdout" in item:
             # shell 与主区同形：命令 + 输出 + 退出码都在一张完成卡里。
             # 旧快照没有 stdout 字段（键都不在），那时降级成普通工具行。

@@ -223,7 +223,7 @@ class ChatStreamMixin:
         """运行中的工具行：文件类工具带上目标，其余仍是 ``▸ label …``。"""
         theme = self.current_theme
         name = str(data.get("name") or data.get("label") or "tool")
-        if name in FILE_TOOLS:
+        if name in FILE_TOOLS or name == "Execute":
             return tool_run_line(name, str(data.get("target") or ""), theme)
         line = self._event_line(
             str(data.get("kind", "tool")), str(data.get("label", "")), theme
@@ -307,12 +307,19 @@ class ChatStreamMixin:
                     target = (
                         "" if name in {"Edit", "Write"} else str(data.get("path") or "")
                     )
+                    detail = str(data.get("stdout") or "")
+                    execute = data.get("execute")
+                    if name == "Execute" and isinstance(execute, dict):
+                        target = str(
+                            execute.get("summary") or target or ""
+                        )
+                        detail = str(execute.get("code") or detail)
                     card.add_tool(
                         name,
                         ok,
                         str(data.get("text", "")),
                         call_id=tool_id,
-                        detail=str(data.get("stdout") or ""),
+                        detail=detail,
                         target=target,
                     )
             if tool_id:
@@ -321,6 +328,15 @@ class ChatStreamMixin:
         if name in SHELL_TOOLS:
             if tool_id:
                 self._tool_rows.pop(tool_id, None)
+            return
+        if name == "Execute":
+            # 运行中的临时工具行删掉，随后由 ExecuteCard 承接脚本与结果
+            row = self._tool_rows.pop(tool_id, None) if tool_id else None
+            if row is not None:
+                try:
+                    row.remove()
+                except Exception:
+                    pass
             return
         if skill:
             line = self._skill_line(skill, size, elapsed, theme)

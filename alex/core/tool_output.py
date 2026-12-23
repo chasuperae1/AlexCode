@@ -19,6 +19,13 @@ PATCH_TOOLS = {"Write", "Edit"}
 SHELL_TOOLS = frozenset({"Bash", "Cmd", "PowerShell", "Shell"})
 # 有明确“目标”的文件类工具：工具行要写清读了什么、搜了什么
 FILE_TOOLS = frozenset({"Read", "Grep", "Glob", "LS"})
+# Code Mode 工具箱：脚本本身就是要展示的“目标”
+EXECUTE_PREVIEW_LIMIT = 72
+EXECUTE_RECORD_LIMIT = 18000
+_EXECUTE_CALL_RE = re.compile(
+    r"""(?:call\s*\(\s*["']([A-Za-z0-9_.:-]+)["']"""
+    r"""|tools\.([A-Za-z_][A-Za-z0-9_]*)\s*\()"""
+)
 
 
 def block_text(value: Any) -> str:
@@ -148,6 +155,8 @@ def tool_label(name: str) -> tuple[str, str]:
         return "skill", "Load skill"
     if name == "Subagent":
         return "tool", "Subagent"
+    if name == "Execute":
+        return "tool", "Execute"
     if name in local or name.startswith("Task"):
         return "tool", f"Tool {name}"
     return "tool", f"Tool {name}"
@@ -222,6 +231,59 @@ def failure_reason(result: str, fallback: str = "failed") -> str:
     return fallback
 
 
+def execute_summary(code: str) -> tuple[str, list[str]]:
+    """Execute 脚本 → (可读摘要, 附加片段)。
+
+    优先列出脚本里调用的工具顺序（``Read → Grep → Edit``）；没有显式工具
+    调用时退回第一行有效代码。足够让开发者模式一眼看出这次 Execute 干了什么。
+    """
+    raw = str(code or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line for line in raw.splitlines() if line.strip()]
+    names: list[str] = []
+    for match in _EXECUTE_CALL_RE.finditer(raw):
+        name = str(match.group(1) or match.group(2) or "").strip()
+        if name and name not in names:
+            names.append(name)
+    chips = [f"{len(lines)} line{'s' if len(lines) != 1 else ''}"] if lines else []
+    if names:
+        shown = " → ".join(names[:4])
+        if len(names) > 4:
+            shown += f" +{len(names) - 4}"
+        return shown, chips
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        preview = " ".join(stripped.split())
+        if len(preview) > 60:
+            preview = preview[:59] + "…"
+        return preview, chips
+    return "", chips
+
+
+def fit_execute_payload(
+    payload: dict,
+    *,
+    limit: int = EXECUTE_RECORD_LIMIT,
+) -> dict:
+    """把 Execute 历史记录压进单条历史记录的字符预算，保证 JSON 仍合法。"""
+    data = dict(payload)
+    for key in ("code", "result"):
+        for _ in range(3):
+            encoded = json.dumps(data, ensure_ascii=False)
+            if len(encoded) <= limit:
+                return data
+            value = str(data.get(key) or "")
+            if not value:
+                break
+            excess = len(encoded) - limit
+            suffix = "\n… (truncated)"
+            keep = len(value) - excess - len(suffix) - 32
+            data[key] = value[: max(0, keep)] + suffix if keep > 0 else ""
+            data[f"{key}_truncated"] = True
+    return data
+
+
 def tool_summary(
     name: str,
     args: dict,
@@ -230,6 +292,8 @@ def tool_summary(
     workspace: Path | str | None = None,
 ) -> tuple[str, list[str]]:
     """文件类工具 → (目标, 附加信息片段)；其余工具返回空，维持原有文案。"""
+    if name == "Execute":
+        return execute_summary(str(args.get("code") or ""))
     if name not in FILE_TOOLS:
         return "", []
     if name == "Read":

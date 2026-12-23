@@ -23,7 +23,7 @@ from alex.ui.chat_window import (
 )
 from alex.ui.panels import ChatLog, ConciseSummary
 from alex.ui.panels_chat import WindowEdge
-from alex.ui.cards import ShellPermissionCard
+from alex.ui.cards import ExecuteCard, ShellPermissionCard
 from alex.ui.widgets import InlineDiffCard, ToolDiffCard
 
 
@@ -1283,6 +1283,8 @@ class HistoryMixin:
                 self._history_shell_card_entry(build, content)
             elif kind == "tool_diff":
                 self._history_tool_diff_entry(build, content)
+            elif kind == "execute_card":
+                self._history_execute_card_entry(build, content)
             elif kind == "compaction":
                 self._history_compaction_entry(build, content)
             elif kind == "changes":
@@ -1402,6 +1404,20 @@ class HistoryMixin:
         )
         if card is None:
             return
+        build.widgets.append(card)
+
+    def _history_execute_card_entry(
+        self, build: _HistoryBuild, content: str
+    ) -> None:
+        """Execute 记录：开发者模式还原脚本与结果卡片，简洁模式并入汇总卡。"""
+        data = _json_dict(content)
+        if data is None:
+            return
+        if build.concise:
+            build.pending.append(("execute_card", content))
+            return
+        card = ExecuteCard(data, build.theme)
+        card.can_focus = False
         build.widgets.append(card)
 
     def _history_compaction_entry(
@@ -1631,6 +1647,22 @@ class HistoryMixin:
                 latest_shell[request_id] = data
         seen_shell: set[str] = set()
         for record_kind, record_content in records:
+            if record_kind == "execute_card":
+                data = _json_dict(record_content)
+                if data is None:
+                    continue
+                ok = bool(data.get("ok", True))
+                text = str(data.get("text") or "")
+                code = str(data.get("code") or "")
+                card.step()
+                card.add_tool(
+                    "Execute",
+                    ok,
+                    text,
+                    call_id=str(data.get("id") or ""),
+                    detail=code,
+                )
+                continue
             if record_kind == "shell_card":
                 try:
                     data = json.loads(record_content)
