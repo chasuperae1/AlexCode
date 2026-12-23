@@ -132,15 +132,18 @@ class _Runtime:
     toolkit: Any
     restored: bool = False
 
+    def agent_kwargs(self) -> dict[str, Any]:
+        """``build_agent`` 的终端 REPL 回调接线，首建与重建共用。"""
+        return {
+            "gate": self.gate,
+            "ask": _terminal_ask,
+            "on_continue": _terminal_continue,
+        }
+
     async def rebuild(self) -> None:
         """按当前工作区 / 权限配置重建 agent 与工具列表。"""
         self.agent, self.toolkit, _ = await build_agent(
-            self.model,
-            self.backend,
-            self.mcps,
-            gate=self.gate,
-            ask=_terminal_ask,
-            on_continue=_terminal_continue,
+            self.model, self.backend, self.mcps, **self.agent_kwargs()
         )
 
 
@@ -157,19 +160,18 @@ async def _bootstrap() -> _Runtime:
     backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
     mcps = await build_mcps()
     gate = PermissionGate(_terminal_confirm)
-    agent, toolkit, restored = await build_agent(
-        model, backend, mcps, gate=gate, ask=_terminal_ask,
-        on_continue=_terminal_continue,
-    )
-    return _Runtime(
+    runtime = _Runtime(
         model=model,
         backend=backend,
         mcps=mcps,
         gate=gate,
-        agent=agent,
-        toolkit=toolkit,
-        restored=restored,
+        agent=None,
+        toolkit=None,
     )
+    runtime.agent, runtime.toolkit, runtime.restored = await build_agent(
+        model, backend, mcps, **runtime.agent_kwargs()
+    )
+    return runtime
 
 
 async def _print_banner(runtime: _Runtime) -> None:

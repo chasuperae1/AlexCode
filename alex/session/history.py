@@ -515,8 +515,6 @@ class HistoryMixin:
     async def clear_session(self) -> None:
         if self._turn_open():
             raise SessionError("busy", "a reply is still running")
-        from alex.core.agent import build_agent, build_model
-        from alex.core.tools import TrackedLocalBackend
 
         path = project_path("session_file")
         if path.is_file():
@@ -532,18 +530,11 @@ class HistoryMixin:
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         try:
-            model = build_model(on_retry=self._on_model_retry)
-            backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
+            model, backend, agent, toolkit = await self._assemble_agent()
+            self._model = model
             self._backend = backend
-            self.agent, self.toolkit, _ = await build_agent(
-                model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-                takeover=self._request_takeover,
-                on_compacting=self._notify_compacting,
-                on_compacted=self._on_compacted,
-                on_subagent_event=self._on_subagent_event,
-                on_continue=self._on_continue_requested,
-                request_reload=self._request_reload,
-            )
+            self.agent = agent
+            self.toolkit = toolkit
         except BaseException:
             self._resume_meta_refresh()
             self._refresh_meta_soon()

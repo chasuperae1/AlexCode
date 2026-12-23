@@ -110,12 +110,7 @@ class BootMixin:
             model,
             self._backend,
             self.mcps,
-            gate=self._permission_gate,
-            ask=self._ask_user,
-            takeover=self._request_takeover,
-            on_compacting=self._notify_compacting,
-            on_compacted=self._on_compacted,
-            request_reload=self._request_reload,
+            **self._agent_callbacks(),
         )
         self.toolkit = toolkit
         # 历史在 agent 装配后从恢复的状态里取，和旧行为保持一致

@@ -809,27 +809,13 @@ class CoreMixin(BootMixin):
         return model, build_model(on_retry=self._on_model_retry, cfg=cfg)
 
     async def _rebuild_agent(self) -> None:
-        from alex.core.agent import build_agent
-        from alex.core.tools import TrackedLocalBackend
-
         # 先把旧统计任务停干净再换 agent：旧采样既不能继续跑，也不能在
         # finally 里复活。成功、失败、取消都由 finally 恢复暂停闸。
         await self._stop_meta_refresh()
         try:
             # 组件全部组装成功后再一次性接上：失败/取消时 _model、_backend
             # 与 agent 必须一起保持不变，不能出现模块已换、agent 还是旧的
-            model, sub_model = self._build_models()
-            backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
-            agent, toolkit, _ = await build_agent(
-                model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-                takeover=self._request_takeover,
-                on_compacting=self._notify_compacting,
-                on_compacted=self._on_compacted,
-                on_subagent_event=self._on_subagent_event,
-                on_continue=self._on_continue_requested,
-                request_reload=self._request_reload,
-                subagent_model=sub_model,
-            )
+            model, backend, agent, toolkit = await self._assemble_agent()
             # 都装配成功才接上：上面任何一步失败/取消，_model、_backend 与
             # agent 都保持原样，不会出现模块已换、agent 还是旧的
             self._model = model

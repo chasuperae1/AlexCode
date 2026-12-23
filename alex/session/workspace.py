@@ -42,12 +42,31 @@ from alex.session.common import (
 class WorkspaceMixin:
     """工作区与模型：重载配置、切换工作区/模型/权限、读取 diff。"""
 
+    def _agent_callbacks(self) -> dict[str, Any]:
+        """``build_agent`` 的会话层回调接线。
+
+        首次启动、重建、清空会话和切换模型/工作区都走这一份，新增回调
+        只改这里，避免某个装配入口漏传后工具在运行期才报“不可用”。
+        """
+        return {
+            "gate": self._permission_gate,
+            "ask": self._ask_user,
+            "takeover": self._request_takeover,
+            "secret": self._request_secret,
+            "secret_use": self._approve_secret_use,
+            "on_compacting": self._notify_compacting,
+            "on_compacted": self._on_compacted,
+            "on_subagent_event": self._on_subagent_event,
+            "on_continue": self._on_continue_requested,
+            "request_reload": self._request_reload,
+        }
+
     async def _assemble_agent(self):
         """按当前内存配置装配运行时：主模型 + 子代理模型 + backend + agent。
 
         ``switch_model`` / ``switch_subagent_model`` / ``reload`` /
-        ``change_workspace`` 共用这一条路径，任何一处失败都还没接上，
-        调用方拿到异常后回滚内存即可。
+        ``change_workspace`` / ``_rebuild_agent`` / ``clear_session``
+        共用这一条路径，任何一处失败都还没接上，调用方拿到异常后回滚内存即可。
         """
         from alex.core.agent import build_agent
         from alex.core.tools import TrackedLocalBackend
@@ -55,15 +74,11 @@ class WorkspaceMixin:
         model, sub_model = self._build_models()
         backend = TrackedLocalBackend(workdir=str(workspace_path(create=True)))
         agent, toolkit, _ = await build_agent(
-            model, backend, self.mcps, gate=self._permission_gate, ask=self._ask_user,
-            takeover=self._request_takeover,
-            secret=self._request_secret, secret_use=self._approve_secret_use,
-            on_compacting=self._notify_compacting,
-            on_compacted=self._on_compacted,
-            on_subagent_event=self._on_subagent_event,
-            on_continue=self._on_continue_requested,
-            request_reload=self._request_reload,
+            model,
+            backend,
+            self.mcps,
             subagent_model=sub_model,
+            **self._agent_callbacks(),
         )
         return model, backend, agent, toolkit
 
