@@ -343,14 +343,13 @@ class HistoryMixin:
         mode = CONFIG.get("permission_mode", "accept")
         label = f"{name} · {effort} · {mode}" if effort else f"{name} · {mode}"
         level = delegation.current_level()
-        shown_subagent = level if level != delegation.DEFAULT_LEVEL else ""
         self._meta_model = str(name)
         self._meta_reasoning = str(effort or "")
         self._meta_permission = str(mode)
-        self._meta_subagent = str(shown_subagent)
-        if level != delegation.DEFAULT_LEVEL:
-            # 只有偏离默认档才显示，避免顶栏常驻噪声
-            label = f"{label} · sub {level}"
+        # 三档都显示在顶栏，包括默认的 balanced 档；否则切到 balanced 时
+        # 顶栏看起来像没生效，也无法点击查看当前策略。
+        self._meta_subagent = str(level)
+        label = f"{label} · sub {level}"
         if self._meta_base in {"", "Starting…"}:
             self._meta_base = label
         usage = await self._context_usage()
