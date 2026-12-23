@@ -1231,4 +1231,6 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             self._on_tabbar_click(event)
         elif widget_id == "task-status":
             event.stop()
-            self.toggle_subagents()
+            # 右下角也可能显示 Shell 运行数；只有确实显示子代理入口时才可点开列表
+            if self._subagent_chip() is not None:
+                self.toggle_subagents()

@@ -250,7 +250,9 @@ class SubagentMixin:
         if self._subagent_view_open:
             self.close_subagents()
             return
-        if not self._subagents:
+        # 右下角也可能是 Shell 运行状态（或子代理完成后已自动收起）。
+        # 只有当前确实显示子代理入口时才允许展开，避免点 Shell 弹出旧子代理列表。
+        if self._subagent_chip() is None:
             return
         self.open_subagents()
 
