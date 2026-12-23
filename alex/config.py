@@ -428,6 +428,7 @@ def _copy_value(value):
     return json.loads(json.dumps(value))
 
 
+@contextlib.contextmanager
 def _file_lock(lock_path: Path, timeout: float = 2.0):
     """按锁文件做的跨进程互斥；拿不到锁也照常继续（退化成最后写入者胜）。"""
     handle = None
