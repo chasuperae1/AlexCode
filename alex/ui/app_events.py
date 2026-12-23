@@ -1178,13 +1178,15 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         self.link = None
 
     def on_resize(self, event) -> None:
-        """窄屏时压缩聊天区左右留白。"""
+        """窄屏时压缩聊天区左右留白，并按新的终端宽度重排标签行。"""
         pad = 1 if event.size.width < 80 else 2
         for selector in ("#chat", "#subagents"):
             try:
                 self.query_one(selector).styles.padding = (1, pad, 0, pad)
             except Exception:
                 pass
+        if getattr(self, "_tabs", None) is not None:
+            self._refresh_tabs_bar()
 
 
     def _jump_to_latest(self) -> None:

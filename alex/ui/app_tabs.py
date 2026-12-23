@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from rich.text import Text
 
 from alex.config import ROOT, workspace_path
@@ -24,8 +25,7 @@ from alex.ui.facade import _facade
 from alex.ui.state import _load_ui_state, _save_ui_state
 from alex.ui.view_state import ChatViewState
 
-# 标签行一次最多铺 5 个，多出来的收成 “+N”
-MAX_VISIBLE_TABS = 5
+# 能铺几个标签按终端实际宽度计算，放不下的收成 “+N”（点击可选择）。
 # 上限只为避免一屏开十几个 daemon；到顶时给提示而不是静默拒绝
 MAX_TABS = 8
 # 标签名超过这个长度就截断，保证一排标签在同一行里放得下
@@ -152,8 +152,78 @@ class TabsMixin:
             return "●", theme.accent
         return "", ""
 
-    def _tabs_text(self) -> Text:
-        """画出标签行，同时记下每一段的列区间：鼠标点击靠它命中。"""
+    def _tabbar_width(self) -> int:
+        """标签行当前可用列数；控件尚未布局时退回 App 宽度，未知则返回 0。"""
+        try:
+            bar = self.query_one("#tabbar")
+            width = int(bar.content_region.width or bar.size.width or 0)
+            if width > 0:
+                return width
+        except Exception:
+            pass
+        try:
+            return int(self.size.width)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _tab_label(index: int, tab: WorkspaceTab, active: bool) -> str:
+        if active:
+            return f" {index + 1} {tab.name} "
+        return f" {index + 1} {tab.name}"
+
+    def _tab_cell_width(
+        self, index: int, tab: WorkspaceTab, closable: bool
+    ) -> int:
+        active = index == self._tab_index
+        width = cell_len(self._tab_label(index, tab, active))
+        glyph, _ = self._tab_glyph(tab, active)
+        if glyph:
+            width += 2
+        if closable:
+            width += 2
+        return width
+
+    def _fit_tabs(self, width: int, closable: bool) -> tuple[int, int, int]:
+        """按可用列数决定显示哪段标签，返回 (起始下标, 显示数量, 隐藏数量)。
+
+        放不下时优先保留当前活动标签；被折叠的标签仍保留真实编号，点击
+        ``+N`` 可以打开完整工作区列表。
+        """
+        total = len(self._tabs)
+        if total == 0:
+            return 0, 0, 0
+        widths = [
+            self._tab_cell_width(index, tab, closable)
+            for index, tab in enumerate(self._tabs)
+        ]
+        show_plus = not self._no_daemon and total < MAX_TABS
+        plus_width = 3 if show_plus else 0  # "  +"
+
+        def used(start: int, count: int, overflow: bool) -> int:
+            width_used = TABBAR_INSET + sum(widths[start : start + count])
+            width_used += 2 * max(0, count - 1)
+            if overflow:
+                width_used += cell_len(f"  +{total - count}")
+            return width_used + plus_width
+
+        if width <= 0 or used(0, total, False) <= width:
+            return 0, total, 0
+        for count in range(total - 1, 0, -1):
+            start = 0 if self._tab_index < count else self._tab_index - count + 1
+            start = max(0, min(start, total - count))
+            if used(start, count, True) <= width:
+                return start, count, total - count
+        # 极窄终端也至少显示当前活动标签
+        start = max(0, min(self._tab_index, total - 1))
+        return start, 1, total - 1
+
+    def _tabs_text(self, width: int | None = None) -> Text:
+        """画出标签行，同时记下每一段的列区间：鼠标点击靠它命中。
+
+        ``width`` 是标签行可用列数；省略时读取当前控件宽度。标签不再固定
+        只画前 5 个，而是按实际宽度尽量铺满，右侧空出来的空间会继续放标签。
+        """
         theme = self.current_theme
         line = Text()
         hits: list[tuple[int, int, int]] = []
@@ -161,28 +231,31 @@ class TabsMixin:
         self._tab_new_hit = None
         self._tab_more_hit = None
         self._tab_close_hits = []
+        total = len(self._tabs)
         # 标签行在信息框外面，往里缩两格，和框里的 meta 文本对齐
         inset = TABBAR_INSET
         if inset:
             line.append(" " * inset)
         col = inset
         # 只有一个工作区时不给叉号：关掉它就没有界面了
-        closable = len(self._tabs) > 1
-        visible = self._tabs[:MAX_VISIBLE_TABS]
-        for index, tab in enumerate(visible):
+        closable = total > 1
+        if width is None:
+            width = self._tabbar_width()
+        start, count, hidden = self._fit_tabs(width, closable)
+        for position, index in enumerate(range(start, start + count)):
+            tab = self._tabs[index]
             active = index == self._tab_index
-            if index:
+            if position:
                 line.append("  ")
                 col += 2
-            start = col
+            start_col = col
+            label = self._tab_label(index, tab, active)
             # 活动标签铺一条底色：别的标签都是灰字，当前这个是一块“亮片”
             if active:
-                label = f" {index + 1} {tab.name} "
                 line.append(label, style=f"bold {theme.background} on {theme.accent}")
             else:
-                label = f" {index + 1} {tab.name}"
                 line.append(label, style=theme.secondary)
-            col += len(label)
+            col += cell_len(label)
             glyph, style = self._tab_glyph(tab, active)
             if glyph:
                 line.append(f" {glyph}", style=style)
@@ -191,14 +264,14 @@ class TabsMixin:
                 line.append(" ×", style=theme.secondary)
                 close_hits.append((col, col + 2, index))
                 col += 2
-            hits.append((start, col, index))
-        if len(self._tabs) > MAX_VISIBLE_TABS:
-            extra = f"  +{len(self._tabs) - MAX_VISIBLE_TABS}"
-            self._tab_more_hit = (col, col + len(extra))
+            hits.append((start_col, col, index))
+        if hidden > 0:
+            extra = f"  +{hidden}"
+            self._tab_more_hit = (col, col + cell_len(extra))
             line.append(extra, style=theme.secondary)
-            col += len(extra)
+            col += cell_len(extra)
         # 同进程模式没有后台会话，开不了第二个工作区，就不画这个开不出来的 +
-        if not self._no_daemon and len(self._tabs) < MAX_TABS:
+        if not self._no_daemon and total < MAX_TABS:
             plus = "  +"
             self._tab_new_hit = (col, col + len(plus))
             line.append(plus, style=theme.secondary)
@@ -240,7 +313,7 @@ class TabsMixin:
         if self._tab_more_hit is not None:
             start, end = self._tab_more_hit
             if start <= x < end:
-                self.notify(self._tabs_summary(), title="Workspaces", timeout=8)
+                self._open_tab_picker()
 
     def _spinner_running(self) -> bool:
         """任一标签在跑就该推进动画帧，不看当前选中的是谁。"""
@@ -727,6 +800,36 @@ class TabsMixin:
             except Exception:
                 tab.failed = True
         self._refresh_tabs_bar()
+
+    def _open_tab_picker(self) -> None:
+        """点 +N：弹出完整工作区标签列表，选中即切换（隐藏标签也能选）。"""
+        from alex.screens.picker import PickerScreen
+
+        choices: dict[str, int] = {}
+        rows: list[tuple[str, bool]] = []
+        for index, tab in enumerate(self._tabs):
+            label = f"{index + 1}  {tab.name}  ·  {tab.workspace}"
+            choices[label] = index
+            rows.append((label, index == self._tab_index))
+
+        def picked(label: str | None) -> None:
+            if label is None:
+                return
+            index = choices.get(label)
+            if index is not None and index != self._tab_index:
+                self.run_worker(self._activate_tab(index), group="tabs", exclusive=False)
+
+        if not hasattr(self, "push_screen"):
+            self.notify(self._tabs_summary(), title="Workspaces", timeout=8)
+            return
+        self.push_screen(
+            PickerScreen(
+                "Workspaces",
+                rows,
+                "↑/↓ move · Enter switch · Esc cancel",
+            ),
+            picked,
+        )
 
     def _tabs_summary(self) -> str:
         rows = []
