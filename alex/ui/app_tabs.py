@@ -281,6 +281,10 @@ class TabsMixin:
         return line
 
     def _refresh_tabs_bar(self) -> None:
+        # 首次 Resize 可能早于 on_mount 的主题注册，此时 current_theme 还是
+        # textual-dark（background=None），不能提前渲染；on_mount 会补首刷。
+        if getattr(self, "_themes_ready", True) is False:
+            return
         try:
             bar = self.query_one("#tabbar")
         except Exception:  # 控件还没挂上（启动早期）

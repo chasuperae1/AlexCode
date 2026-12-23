@@ -141,6 +141,9 @@ class AlexApp(
 
     def __init__(self) -> None:
         super().__init__()
+        # 自定义主题要到 on_mount 才注册；在那之前 current_theme 会回落到
+        # textual-dark（background=None），此时渲染标签会产生无效样式。
+        self._themes_ready = False
         self._init_stream_state()
         self._init_subagents()
         self._init_runtime_state()
@@ -353,6 +356,7 @@ class AlexApp(
             self.register_theme(spec.to_textual_theme())
         saved = str(_load_ui_state().get("theme") or CONFIG.get("theme") or "")
         self.theme = saved if saved in THEMES else DEFAULT_THEME
+        self._themes_ready = True
         context = getattr(self, "render_context", None)
         if context is not None:
             context.set_theme(str(self.theme), broadcast=False)
