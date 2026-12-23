@@ -369,6 +369,8 @@ class AlexApp(
         prompt = self.query_one("#prompt", PromptInput)
         prompt.focus()
         self._refresh_tabs_bar()
+        # 首次布局完成后按真实宽度再排一次，避免启动早期宽度不准导致提前折叠
+        self.call_after_refresh(self._refresh_tabs_bar)
         # 初始化（尤其 MCP 子进程）放在后台，界面先渲染出来
         prompt.disabled = True
         self._meta_base = "Starting…"

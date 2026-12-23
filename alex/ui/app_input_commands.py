@@ -116,19 +116,23 @@ class InputCommandMixin:
             )
 
     def _cmd_ws(self, arg: str) -> None:
-        """``/ws`` 列标签；``/ws <n>`` 切过去；``/ws new <path>`` 新开；``/ws close`` 关掉当前。"""
+        """``/ws`` 选择标签（含折叠的）；``/ws list`` 列表；``/ws <n>`` 切过去；
+        ``/ws new <path>`` 新开；``/ws close`` 关掉当前。
+        """
         parts = arg.split(maxsplit=1)
         if not parts:
+            self._open_tab_picker()
+            return
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if head == "list":
             self.notify(
                 self._tabs_summary()
                 + "\n/ws <n> switch · /ws new <path> · /ws close · Ctrl+T new · Ctrl+W close",
                 title="Workspaces",
                 timeout=8,
             )
-            return
-        head = parts[0].lower()
-        rest = parts[1].strip() if len(parts) > 1 else ""
-        if head == "new":
+        elif head == "new":
             if not rest:
                 self.notify("Usage: /ws new <path>", severity="warning", timeout=3)
             else:

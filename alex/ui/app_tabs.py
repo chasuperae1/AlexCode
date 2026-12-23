@@ -28,8 +28,10 @@ from alex.ui.view_state import ChatViewState
 # 能铺几个标签按终端实际宽度计算，放不下的收成 “+N”（点击可选择）。
 # 上限只为避免一屏开十几个 daemon；到顶时给提示而不是静默拒绝
 MAX_TABS = 8
-# 标签名超过这个长度就截断，保证一排标签在同一行里放得下
+# 标签名超过这个长度就截断；空间不够时会再逐步缩短，优先把标签排下
 TAB_NAME_CHARS = 15
+# 空间非常紧张时标题至少保留几个字符，再短就失去辨识度，改为折叠进 +N
+MIN_TAB_NAME_CHARS = 6
 # 标签行贴着窗口顶边，缩进两格后正好和框里的 meta 文本同列
 TABBAR_INSET = 2
 
@@ -56,10 +58,15 @@ class WorkspaceTab:
     # 未结的接管请求挂在发起它的标签上：切走时收进这里，切回来再摆出来
     takeover: dict | None = None
 
+    def short_name(self, limit: int = TAB_NAME_CHARS) -> str:
+        """按给定字符上限截断标签名；布局时会动态收窄以放下更多标签。"""
+        label = self.workspace.name or self.workspace.drive or str(self.workspace)
+        limit = max(2, int(limit))
+        return label if len(label) <= limit else label[: limit - 1] + "…"
+
     @property
     def name(self) -> str:
-        label = self.workspace.name or self.workspace.drive or str(self.workspace)
-        return label if len(label) <= TAB_NAME_CHARS else label[: TAB_NAME_CHARS - 1] + "…"
+        return self.short_name()
 
 
 def _usable(link: Any) -> bool:
@@ -167,16 +174,26 @@ class TabsMixin:
             return 0
 
     @staticmethod
-    def _tab_label(index: int, tab: WorkspaceTab, active: bool) -> str:
+    def _tab_label(
+        index: int,
+        tab: WorkspaceTab,
+        active: bool,
+        limit: int = TAB_NAME_CHARS,
+    ) -> str:
+        name = tab.short_name(limit)
         if active:
-            return f" {index + 1} {tab.name} "
-        return f" {index + 1} {tab.name}"
+            return f" {index + 1} {name} "
+        return f" {index + 1} {name}"
 
     def _tab_cell_width(
-        self, index: int, tab: WorkspaceTab, closable: bool
+        self,
+        index: int,
+        tab: WorkspaceTab,
+        closable: bool,
+        limit: int = TAB_NAME_CHARS,
     ) -> int:
         active = index == self._tab_index
-        width = cell_len(self._tab_label(index, tab, active))
+        width = cell_len(self._tab_label(index, tab, active, limit))
         glyph, _ = self._tab_glyph(tab, active)
         if glyph:
             width += 2
@@ -184,39 +201,47 @@ class TabsMixin:
             width += 2
         return width
 
-    def _fit_tabs(self, width: int, closable: bool) -> tuple[int, int, int]:
-        """按可用列数决定显示哪段标签，返回 (起始下标, 显示数量, 隐藏数量)。
+    def _fit_tabs(
+        self, width: int, closable: bool
+    ) -> tuple[int, int, int, int]:
+        """按可用列数决定显示哪段标签，返回 (起始, 数量, 隐藏数, 标题上限)。
 
-        放不下时优先保留当前活动标签；被折叠的标签仍保留真实编号，点击
-        ``+N`` 可以打开完整工作区列表。
+        先把最右侧空间用满：全部标签能放下时逐步缩短标题直到正好排下；
+        实在放不下才折叠进 ``+N``，并优先保留当前活动标签。
         """
         total = len(self._tabs)
         if total == 0:
-            return 0, 0, 0
-        widths = [
-            self._tab_cell_width(index, tab, closable)
-            for index, tab in enumerate(self._tabs)
-        ]
+            return 0, 0, 0, TAB_NAME_CHARS
         show_plus = not self._no_daemon and total < MAX_TABS
         plus_width = 3 if show_plus else 0  # "  +"
 
-        def used(start: int, count: int, overflow: bool) -> int:
-            width_used = TABBAR_INSET + sum(widths[start : start + count])
+        def used(start: int, count: int, overflow: bool, limit: int) -> int:
+            widths = [
+                self._tab_cell_width(index, self._tabs[index], closable, limit)
+                for index in range(start, start + count)
+            ]
+            width_used = TABBAR_INSET + sum(widths)
             width_used += 2 * max(0, count - 1)
             if overflow:
                 width_used += cell_len(f"  +{total - count}")
             return width_used + plus_width
 
-        if width <= 0 or used(0, total, False) <= width:
-            return 0, total, 0
+        if width <= 0:
+            return 0, total, 0, TAB_NAME_CHARS
+        # 全显示优先：先尝试最长标题，放不下再逐字符收窄标题。
+        for limit in range(TAB_NAME_CHARS, MIN_TAB_NAME_CHARS - 1, -1):
+            if used(0, total, False, limit) <= width:
+                return 0, total, 0, limit
+        # 仍有隐藏：最大化可见数量；同数量下优先保留更长的标题。
         for count in range(total - 1, 0, -1):
             start = 0 if self._tab_index < count else self._tab_index - count + 1
             start = max(0, min(start, total - count))
-            if used(start, count, True) <= width:
-                return start, count, total - count
+            for limit in range(TAB_NAME_CHARS, MIN_TAB_NAME_CHARS - 1, -1):
+                if used(start, count, True, limit) <= width:
+                    return start, count, total - count, limit
         # 极窄终端也至少显示当前活动标签
         start = max(0, min(self._tab_index, total - 1))
-        return start, 1, total - 1
+        return start, 1, total - 1, TAB_NAME_CHARS
 
     def _tabs_text(self, width: int | None = None) -> Text:
         """画出标签行，同时记下每一段的列区间：鼠标点击靠它命中。
@@ -241,7 +266,7 @@ class TabsMixin:
         closable = total > 1
         if width is None:
             width = self._tabbar_width()
-        start, count, hidden = self._fit_tabs(width, closable)
+        start, count, hidden, limit = self._fit_tabs(width, closable)
         for position, index in enumerate(range(start, start + count)):
             tab = self._tabs[index]
             active = index == self._tab_index
@@ -249,7 +274,7 @@ class TabsMixin:
                 line.append("  ")
                 col += 2
             start_col = col
-            label = self._tab_label(index, tab, active)
+            label = self._tab_label(index, tab, active, limit)
             # 活动标签铺一条底色：别的标签都是灰字，当前这个是一块“亮片”
             if active:
                 line.append(label, style=f"bold {theme.background} on {theme.accent}")
@@ -280,7 +305,7 @@ class TabsMixin:
         self._tab_close_hits = close_hits
         return line
 
-    def _refresh_tabs_bar(self) -> None:
+    def _refresh_tabs_bar(self, width: int | None = None) -> None:
         # 首次 Resize 可能早于 on_mount 的主题注册，此时 current_theme 还是
         # textual-dark（background=None），不能提前渲染；on_mount 会补首刷。
         if getattr(self, "_themes_ready", True) is False:
@@ -291,7 +316,7 @@ class TabsMixin:
             return
         # 常驻：只有一个工作区时也显示，末尾的 + 是鼠标新建的入口
         bar.set_class(True, "-visible")
-        bar.update(self._tabs_text())
+        bar.update(self._tabs_text(width))
 
     def _on_tabbar_click(self, event) -> None:
         """点 × 关掉那个标签；点标签切过去；点末尾 + 新建；点 +N 列出全部。"""

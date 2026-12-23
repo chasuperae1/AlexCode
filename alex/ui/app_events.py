@@ -1186,7 +1186,9 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             except Exception:
                 pass
         if getattr(self, "_tabs", None) is not None:
-            self._refresh_tabs_bar()
+            # resize 事件里的宽度是新的；此刻 App.size 和控件区域可能还是旧值，
+            # 直接按新宽度排一次，别再用旧区域覆盖回去。
+            self._refresh_tabs_bar(int(getattr(event.size, "width", 0) or 0))
 
 
     def _jump_to_latest(self) -> None:
