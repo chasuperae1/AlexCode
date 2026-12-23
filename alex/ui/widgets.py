@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
 from textual._wrap import compute_wrap_offsets
+from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 from termui import PromptInput as TermPromptInput
 
@@ -186,6 +189,141 @@ class UserMessage(Static):
         super().__init__(renderable, **kwargs)
         self.exchange_id = exchange_id
         self.message_text = message_text
+
+
+def auto_followup_data(content) -> dict[str, str]:
+    """把自动验证轮的 JSON 历史（或字典）整理成界面字段。"""
+    data: dict = {}
+    if isinstance(content, dict):
+        data = content
+    elif isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            data = parsed
+    followup = str(
+        data.get("followup")
+        or data.get("text")
+        or data.get("display")
+        or ""
+    ).strip()
+    if followup.startswith("↻ 重载后自动验证："):
+        followup = followup.split("：", 1)[1].strip()
+    label = str(data.get("label") or "重载后验证").strip()
+    trigger = str(data.get("trigger") or "RequestReload.followup").strip()
+    status = str(data.get("status") or "").strip()
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt:
+        parts = []
+        if status:
+            parts.append(f"Runtime was reloaded automatically ({status}).")
+        if followup:
+            parts.append(f"Follow-up: {followup}")
+        prompt = "\n\n".join(parts)
+    created_at = str(data.get("created_at") or "").strip()
+    time_label = created_at.split()[-1] if created_at else ""
+    return {
+        "label": label,
+        "followup": followup,
+        "trigger": trigger,
+        "status": status,
+        "prompt": prompt,
+        "time": time_label,
+    }
+
+
+class AutoFollowupBlock(Vertical):
+    """会话自动发起的验证轮次：独立于用户气泡，并可展开实际 prompt。"""
+
+    can_focus = True
+
+    BINDINGS = [
+        Binding("enter", "toggle_payload", "Expand/collapse", show=False),
+        Binding("space", "toggle_payload", "Expand/collapse", show=False),
+    ]
+
+    def __init__(
+        self,
+        content,
+        theme,
+        *,
+        exchange_id: int | None = None,
+    ) -> None:
+        super().__init__(classes="auto-followup")
+        self.exchange_id = exchange_id
+        self.payload = auto_followup_data(content)
+        self._theme = theme
+        self._expanded = False
+        self._head = Static(classes="auto-head")
+        self._text = Static(classes="auto-text")
+        self._hint = Static(classes="auto-hint")
+        self._toggle = Static(classes="auto-toggle")
+        self._foot = Horizontal(self._hint, self._toggle, classes="auto-foot")
+        self._payload = Static(classes="auto-payload")
+
+    def compose(self) -> ComposeResult:
+        yield self._head
+        yield self._text
+        yield self._foot
+        yield self._payload
+
+    def on_mount(self) -> None:
+        self._sync()
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    def action_toggle_payload(self) -> None:
+        self._expanded = not self._expanded
+        self._sync()
+        if self._expanded:
+            self.call_after_refresh(self._reveal)
+
+    def _reveal(self) -> None:
+        try:
+            self.scroll_visible(animate=False)
+        except Exception:
+            pass
+
+    def on_click(self, event) -> None:
+        event.stop()
+        self.focus()
+        self.action_toggle_payload()
+
+    def _sync(self) -> None:
+        theme = self._theme
+        data = self.payload
+        head = Text()
+        head.append("↻ ", style=f"bold {theme.accent}")
+        head.append("AUTO FOLLOW-UP", style=f"bold {theme.accent}")
+        head.append(f" · {data['label']}", style=f"bold {theme.secondary}")
+        meta = " · ".join(
+            item for item in (data["trigger"], data["time"]) if item
+        )
+        if meta:
+            head.append(f"  {meta}", style=theme.secondary)
+        self._head.update(head)
+        self._text.update(
+            Text(data["followup"] or data["label"], style=theme.foreground)
+        )
+        self._hint.update(
+            Text("由会话自动发起 · 不是用户消息", style=theme.secondary)
+        )
+        self._toggle.update(
+            Text(
+                "收起实际发送 ▴" if self._expanded else "查看实际发送 ▾",
+                style=theme.secondary,
+            )
+        )
+        payload = Text()
+        payload.append("实际发送给 Alex 的 prompt\n", style=f"bold {theme.secondary}")
+        payload.append(data["prompt"], style=theme.foreground)
+        self._payload.update(payload)
+        self._payload.display = self._expanded
+        self.set_class(self._expanded, "-open")
 
 
 from alex.ui.cards import (  # noqa: E402,F401

@@ -14,6 +14,9 @@ USER = "user"
 
 ASSISTANT = "assistant"
 
+# 会话自动发起的一轮（例如 RequestReload followup 的验证轮），不是用户输入。
+AUTO_FOLLOWUP = "auto_followup"
+
 
 def record_payload(kind: str, payload: Any) -> dict[str, Any]:
     """事件附带的历史记录：界面只按 ``record`` 写入，不再自行猜测内容。"""

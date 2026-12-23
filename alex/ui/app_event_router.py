@@ -8,7 +8,7 @@ import time
 from alex.config import reload_config
 from alex.core.snapshots import Checkpoint
 from alex.screens.confirm import ALLOW, ALWAYS, DENY
-from alex.ui.constants import PROMPT_PLACEHOLDER, USER
+from alex.ui.constants import AUTO_FOLLOWUP, PROMPT_PLACEHOLDER, USER
 from alex.ui.panels import QueueCard
 from alex.ui.widgets import PromptInput
 
@@ -209,8 +209,16 @@ class EventRouterMixin:
         self._verifier_mode = False
         self._goal_phase = ""
         self._set_progress({"text": ""})
-        self.view.begin_exchange(exchange_id, data.get("text", ""))
-        self._append_block(USER, data.get("text", ""), exchange_id)
+        kind = str(data.get("kind") or USER)
+        text = str(data.get("text") or "")
+        payload = data.get("payload")
+        payload = payload if isinstance(payload, dict) else None
+        self.view.begin_exchange(exchange_id, text, kind=kind, payload=payload)
+        if kind == AUTO_FOLLOWUP:
+            content = json.dumps(payload or {}, ensure_ascii=False)
+            self._append_block(AUTO_FOLLOWUP, content, exchange_id)
+        else:
+            self._append_block(USER, text, exchange_id)
         # 新的一轮开始：上一轮“已完成”的子代理标识立即收起；
         # 如果本轮又派发子代理，会在 subagent_start 时重新出现。
         self._subagent_done_at = None

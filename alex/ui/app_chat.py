@@ -11,7 +11,7 @@ from textual.widgets import Static
 
 from alex.screens.message_actions import COPY, REVERT, MessageActionsScreen
 from alex.ui.chat_blocks import BlockContext, content_widgets, markdown_block, role_block
-from alex.ui.constants import ASSISTANT, USER
+from alex.ui.constants import ASSISTANT, AUTO_FOLLOWUP, USER
 from alex.ui.files import (
     Attachment,
     copy_file_to_clipboard,
@@ -19,7 +19,7 @@ from alex.ui.files import (
     split_file_links,
 )
 from alex.ui.panels import ChatLog, GoalCard, QueueCard
-from alex.ui.widgets import PromptInput, UserMessage
+from alex.ui.widgets import AutoFollowupBlock, PromptInput, UserMessage
 
 from alex.ui.app_chat_stream import ChatStreamMixin
 from alex.ui.app_chat_diff import ChatDiffMixin
@@ -64,6 +64,10 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
                     exchange_id=exchange_id,
                     message_text=content,
                 )
+            )
+        elif kind == AUTO_FOLLOWUP:
+            widgets.append(
+                AutoFollowupBlock(content, theme, exchange_id=exchange_id)
             )
         elif kind == ASSISTANT:
             widgets.append(role_block("Alex", theme))

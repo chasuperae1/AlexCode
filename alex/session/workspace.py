@@ -32,9 +32,10 @@ from alex.config import (
 )
 from alex.core import delegation, reasoning
 from alex.core.mcp import last_failures
-from alex.core.snapshots import SnapshotStore
+from alex.core.snapshots import SnapshotStore, now_label
 
 from alex.session.common import (
+    AUTO_FOLLOWUP,
     SessionError,
 )
 
@@ -227,6 +228,15 @@ class WorkspaceMixin:
             await self.submit(
                 prompt,
                 display=f"↻ 重载后自动验证：{followup}",
+                kind=AUTO_FOLLOWUP,
+                payload={
+                    "label": "重载后验证",
+                    "followup": followup,
+                    "trigger": "RequestReload.followup",
+                    "status": status,
+                    "prompt": prompt,
+                    "created_at": now_label(),
+                },
             )
         except SessionError as exc:
             self._notice(

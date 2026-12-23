@@ -14,13 +14,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from alex.core.snapshots import Checkpoint
-from alex.ui.constants import ASSISTANT, USER
+from alex.ui.constants import ASSISTANT, AUTO_FOLLOWUP, USER
 
 # 一条历史记录允许的类型：daemon 发来的 record 与本地写入共用这份白名单。
 HISTORY_KINDS: frozenset[str] = frozenset(
     {
         USER,
         ASSISTANT,
+        AUTO_FOLLOWUP,
         "think",
         "tool",
         "mcp",
@@ -172,15 +173,29 @@ class ChatViewState:
         self._reindex()
         return len(added)
 
-    def begin_exchange(self, exchange_id: int, text: str) -> None:
-        """新一轮开始：记录用户消息，清空上一轮的流式缓冲。
+    def begin_exchange(
+        self,
+        exchange_id: int,
+        text: str,
+        *,
+        kind: str = USER,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """新一轮开始：记录用户消息或自动验证轮次，清空上一轮流缓冲。
 
         这只是往尾部追加一条、再清空上一轮的流缓冲：本地已加载的那一段没被
         换掉，“更早那一页还接不接得上”不受影响，所以不算换代。取页途中正好
         开了一轮新对话时，那一页仍然是合法的。
         """
         self.exchange_seq = exchange_id
-        self.history.append((USER, text))
+        if kind == AUTO_FOLLOWUP:
+            data = dict(payload or {})
+            data.setdefault("display", text)
+            self.history.append(
+                (AUTO_FOLLOWUP, json.dumps(data, ensure_ascii=False))
+            )
+        else:
+            self.history.append((USER, text))
         self.stream_text = ""
         self.thinking = ""
 

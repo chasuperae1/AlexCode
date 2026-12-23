@@ -183,6 +183,57 @@ class ChatLog(VerticalScroll):
         background: $primary 32%;
         border: round $primary 32%;
     }
+    ChatLog .auto-followup {
+        width: 1fr;
+        height: auto;
+        margin: 1 0 0 0;
+        padding: 0 1;
+        background: $accent 8%;
+        border: round $accent 35%;
+    }
+    ChatLog .auto-followup:hover,
+    ChatLog .auto-followup:focus {
+        border: round $accent 70%;
+    }
+    ChatLog .auto-head {
+        height: 1;
+        width: 1fr;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    ChatLog .auto-text {
+        height: auto;
+        padding: 0 0 0 2;
+        color: $foreground;
+    }
+    ChatLog .auto-foot {
+        height: 1;
+        width: 1fr;
+    }
+    ChatLog .auto-hint {
+        width: 1fr;
+        height: 1;
+        color: $text-muted;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    ChatLog .auto-toggle {
+        width: auto;
+        height: 1;
+        padding: 0 0 0 1;
+        color: $text-muted;
+    }
+    ChatLog .auto-payload {
+        display: none;
+        height: auto;
+        margin: 0 0 1 0;
+        padding: 0 1;
+        background: $surface;
+        color: $text-muted;
+    }
+    ChatLog .auto-followup.-open .auto-payload {
+        display: block;
+    }
     ChatLog .compaction-title {
         padding: 0;
         color: $secondary;

@@ -25,6 +25,7 @@ from alex.core.tool_output import merge_tool_item
 
 from alex.session.common import (
     ASSISTANT,
+    AUTO_FOLLOWUP,
     BOOT_STAGES,
     Emit,
     SessionError,
@@ -281,11 +282,32 @@ class CoreMixin(BootMixin):
         if not loaded:
             return fallback
         saved, base = loaded
+
+        def _saved_turn_text(kind: str, text: str) -> str:
+            if kind == USER:
+                return text.strip()
+            if kind != AUTO_FOLLOWUP:
+                return ""
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError):
+                return ""
+            if not isinstance(data, dict):
+                return ""
+            return str(
+                data.get("prompt")
+                or data.get("followup")
+                or data.get("display")
+                or ""
+            ).strip()
+
         state_users = [
             text.strip() for kind, text in fallback if kind == USER
         ]
         saved_users = [
-            text.strip() for kind, text in saved if kind == USER
+            prompt
+            for kind, text in saved
+            if (prompt := _saved_turn_text(kind, text))
         ]
         if not state_users:
             # state 没有可对齐的对话，但显示历史存在（例如杀进程时刚收尾），
@@ -678,8 +700,16 @@ class CoreMixin(BootMixin):
         images: list[str] | None = None,
         *,
         display: str | None = None,
+        kind: str = USER,
+        payload: dict[str, Any] | None = None,
     ) -> int:
-        """发起一轮回复，返回 exchange_id。"""
+        """发起一轮回复，返回 exchange_id。
+
+        ``kind=AUTO_FOLLOWUP`` 用于会话自己发起的验证轮：它同样占据一轮
+        对话，但历史里单独记录结构化来源，界面不会把它伪装成用户气泡。
+        """
+        if kind not in (USER, AUTO_FOLLOWUP):
+            raise ValueError(f"unsupported exchange kind: {kind}")
         await self._wait_ready(timeout=30)
         if self.agent is None:
             raise SessionError("not_ready", "session is not ready")
@@ -694,12 +724,23 @@ class CoreMixin(BootMixin):
         history_start = len(self.history)
         self._exchange_seq += 1
         exchange_id = self._exchange_seq
-        self.history.append((USER, shown))
+        if kind == AUTO_FOLLOWUP:
+            data = dict(payload or {})
+            data.setdefault("display", shown)
+            self.history.append(
+                (AUTO_FOLLOWUP, json.dumps(data, ensure_ascii=False))
+            )
+            event = {
+                "exchange_id": exchange_id,
+                "text": shown,
+                "kind": AUTO_FOLLOWUP,
+                "payload": data,
+            }
+        else:
+            self.history.append((USER, shown))
+            event = {"exchange_id": exchange_id, "text": shown}
         self._save_history()
-        self.emit(
-            "exchange_start",
-            {"exchange_id": exchange_id, "text": shown},
-        )
+        self.emit("exchange_start", event)
         self._reply_task = asyncio.create_task(
             self._reply(text, history_start, exchange_id, paths)
         )

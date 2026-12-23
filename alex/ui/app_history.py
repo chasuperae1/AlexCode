@@ -11,7 +11,7 @@ from textual.widgets import Static
 from alex.core.snapshots import Checkpoint
 from alex.daemon.client import LinkError
 from alex.ui.chat_blocks import diff_card, thinking_record
-from alex.ui.constants import ASSISTANT, DEBUG_KINDS, USER
+from alex.ui.constants import ASSISTANT, AUTO_FOLLOWUP, DEBUG_KINDS, USER
 from alex.ui.activity import SHELL_TOOLS, SubagentRow
 from alex.ui.chat_window import (
     PAGE_UNITS,
@@ -24,7 +24,7 @@ from alex.ui.chat_window import (
 from alex.ui.panels import ChatLog, ConciseSummary
 from alex.ui.panels_chat import WindowEdge
 from alex.ui.cards import ShellPermissionCard
-from alex.ui.widgets import InlineDiffCard, ToolDiffCard
+from alex.ui.widgets import InlineDiffCard, ToolDiffCard, auto_followup_data
 
 
 def _json_dict(content: str) -> dict | None:
@@ -58,15 +58,17 @@ def _align_checkpoints(
     checkpoints: list[Checkpoint],
     offset: int = 0,
 ) -> tuple[dict[int, Checkpoint], list[Checkpoint]]:
-    """按回合起点把用户消息和 checkpoint 对上。
+    """按回合起点把用户/自动验证轮次和 checkpoint 对上。
 
     ``history_start`` 是会话历史里的全局下标，``history`` 是已加载窗口的
-    本地下标，两者差一个 ``offset``。只有起点真的落在某条用户消息上的
+    本地下标，两者差一个 ``offset``。只有起点真的落在某条回合开始记录上的
     checkpoint 才来认领它：回滚（/undo）之后被丢掉的那几轮仍留在列表里，
     按位置“取尾巴”会让整条链错一位，点第 2 条消息反而回到第 3 条。
     """
-    user_positions = {
-        position for position, item in enumerate(history) if item[0] == USER
+    turn_positions = {
+        position
+        for position, item in enumerate(history)
+        if item[0] in (USER, AUTO_FOLLOWUP)
     }
     # 同一个起点出现多条时（旧数据的地板值、回滚后重答），后来的回合为准。
     by_start: dict[int, Checkpoint] = {}
@@ -74,7 +76,7 @@ def _align_checkpoints(
         by_start[int(checkpoint.history_start) - offset] = checkpoint
     mapping = {
         position: by_start[position]
-        for position in user_positions
+        for position in turn_positions
         if position in by_start
     }
     return mapping, list(checkpoints)
@@ -716,6 +718,12 @@ class HistoryMixin:
             return "history"
         for position in range(min(index, len(history) - 1), -1, -1):
             kind, text = history[position]
+            if kind == AUTO_FOLLOWUP:
+                data = auto_followup_data(text)
+                line = (data.get("followup") or data.get("label") or "").strip()
+                if line:
+                    return f"“↻ {line.splitlines()[0][:46]}”"
+                continue
             if kind != USER:
                 continue
             line = text.strip().splitlines()[0][:48] if text.strip() else ""
@@ -1297,6 +1305,10 @@ class HistoryMixin:
                 self._history_subagent_entry(build, content)
             elif kind in DEBUG_KINDS:
                 self._history_debug_entry(build, kind, content)
+            elif kind == AUTO_FOLLOWUP:
+                self._history_auto_followup_entry(
+                    build, index, content, checkpoint_by_user
+                )
             elif kind == USER:
                 self._history_user_entry(build, index, content, checkpoint_by_user)
             else:
@@ -1536,15 +1548,14 @@ class HistoryMixin:
         build.tool_cards.append((build.current_exchange, card))
         build.tool_card_done.add(build.current_exchange)
 
-    def _history_user_entry(
+    def _claim_turn_checkpoint(
         self,
         build: _HistoryBuild,
         index: int,
-        content: str,
+        prompt: str,
         checkpoint_by_user: dict[int, Checkpoint],
-    ) -> None:
-        if build.concise and (build.pending or build.deferred):
-            self._flush_pending(build)
+    ) -> int | None:
+        """为一条回合开始记录认领对应的 checkpoint。"""
         exchange_id = None
         mapped = checkpoint_by_user.get(index)
         if mapped is not None and mapped in build.remaining:
@@ -1559,14 +1570,49 @@ class HistoryMixin:
                 if checkpoint.history_start > limit:
                     continue
                 if checkpoint.history_start == start or self._same_prompt(
-                    content, checkpoint.prompt
+                    prompt, checkpoint.prompt
                 ):
                     exchange_id = checkpoint.exchange_id
                     build.remaining.pop(position)
                     break
+        return exchange_id
+
+    def _history_user_entry(
+        self,
+        build: _HistoryBuild,
+        index: int,
+        content: str,
+        checkpoint_by_user: dict[int, Checkpoint],
+    ) -> None:
+        if build.concise and (build.pending or build.deferred):
+            self._flush_pending(build)
+        exchange_id = self._claim_turn_checkpoint(
+            build, index, content, checkpoint_by_user
+        )
         build.widgets.extend(self._make_block_widgets(USER, content, exchange_id))
         build.current_exchange = exchange_id
         # 记住当前用户回合在 widgets 里的起点；重建时整回合只能有一张摘要卡。
+        build.turn_widget_start = len(build.widgets)
+
+    def _history_auto_followup_entry(
+        self,
+        build: _HistoryBuild,
+        index: int,
+        content: str,
+        checkpoint_by_user: dict[int, Checkpoint],
+    ) -> None:
+        """自动验证轮次：画成独立块，不与用户消息共用视觉。"""
+        if build.concise and (build.pending or build.deferred):
+            self._flush_pending(build)
+        data = auto_followup_data(content)
+        prompt = data.get("prompt") or data.get("followup") or ""
+        exchange_id = self._claim_turn_checkpoint(
+            build, index, prompt, checkpoint_by_user
+        )
+        build.widgets.extend(
+            self._make_block_widgets(AUTO_FOLLOWUP, content, exchange_id)
+        )
+        build.current_exchange = exchange_id
         build.turn_widget_start = len(build.widgets)
 
     def _history_reply_entry(

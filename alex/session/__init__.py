@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from alex.session.common import (  # noqa: F401
     ASSISTANT,
+    AUTO_FOLLOWUP,
     BOOT_STAGES,
     DEFAULT_WELCOME,
     Emit,

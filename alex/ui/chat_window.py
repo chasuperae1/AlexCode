@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from alex.ui.constants import USER
+from alex.ui.constants import AUTO_FOLLOWUP, USER
 
 # 首屏保留的“权重”预算；权重≈控件数量，长文本按体量加权。
 TAIL_UNITS = 120
@@ -20,7 +20,7 @@ WINDOW_UNITS = 150
 TRIM_UNITS = 190
 
 # 可以作为窗口边界的记录类型：一轮的开始，或一次压缩的分界。
-_BOUNDARY_KINDS = (USER, "compaction")
+_BOUNDARY_KINDS = (USER, AUTO_FOLLOWUP, "compaction")
 
 
 def record_weight(kind: str, text: str) -> int:

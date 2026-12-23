@@ -20,6 +20,7 @@ from alex.core.snapshots import Checkpoint, SnapshotError
 
 from alex.session.common import (
     ASSISTANT,
+    AUTO_FOLLOWUP,
     USER,
     SessionError,
     _format_tokens,
@@ -798,9 +799,19 @@ class HistoryMixin:
             return None
         kind, text = self.history[cut]
         prompt = str(getattr(checkpoint, "prompt", "") or "").strip()
-        if kind != USER:
+        if kind == AUTO_FOLLOWUP:
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(data, dict):
+                return None
+            turn_text = str(data.get("prompt") or data.get("followup") or "")
+        elif kind == USER:
+            turn_text = str(text)
+        else:
             return None
-        if prompt and prompt not in str(text):
+        if prompt and prompt not in turn_text:
             return None
         return cut
 

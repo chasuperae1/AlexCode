@@ -19,6 +19,9 @@ USER = "user"
 ASSISTANT = "assistant"
 
 
+AUTO_FOLLOWUP = "auto_followup"
+
+
 _IMAGE_TOKEN = re.compile(r"\[image-\d+\]")
 
 
