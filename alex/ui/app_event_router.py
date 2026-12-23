@@ -276,8 +276,6 @@ class EventRouterMixin:
         self._finish_tool_row(tool_id, data)
         self._live_runs.finish(tool_id)
         self._refresh_task_status()
-        # Execute 用脚本卡片呈现，不再只留一行 "Execute done"
-        self._append_execute_card(data)
         # Edit / Write 一完成就把这次的 diff 挂到该工具行下面（默认收起）
         self._append_tool_diff(data)
         # 历史由 daemon 的 record 统一写入（含 shell 卡），这里只负责挂载

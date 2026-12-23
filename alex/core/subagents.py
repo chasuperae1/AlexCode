@@ -393,8 +393,8 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             change_diff,
             command_of,
             cwd_of,
-            execute_summary,
             parse_args,
+            plain_script_error,
             read_before,
             result_text,
             shell_summary,
@@ -416,7 +416,12 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             mcps=mcps or None,
         )
         await toolkit.add_tool(
-            Execute(toolkit=toolkit, gate=self._gate, agent_name="subagent")
+            Execute(
+                toolkit=toolkit,
+                gate=self._gate,
+                agent_name="subagent",
+                on_tool_event=lambda phase, data: handle_nested(phase, data),
+            )
         )
         state = AgentState()
         state.permission_context.mode = resolve_permission_mode(
@@ -462,6 +467,9 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         tool_briefed: set[str] = set()
         steps = 0
         final_text = ""
+        nested_total = 0
+        nested_failed = 0
+        execute_baselines: dict[str, tuple[int, int]] = {}
 
         def capture(tool_call_id: str) -> None:
             """参数拼完、工具还没执行时读原文，结束时才能还原 diff。"""
@@ -478,9 +486,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         def announce_target(tool_call_id: str) -> None:
             """参数拼齐后把目标补进运行中的那一行：子页也能看到读了什么。"""
             name = tool_names.get(tool_call_id, "")
-            if (
-                name not in FILE_TOOLS and name != "Execute"
-            ) or tool_call_id in tool_briefed:
+            if name not in FILE_TOOLS or tool_call_id in tool_briefed:
                 return
             args = parse_args(tool_args.get(tool_call_id, ""))
             if not args:
@@ -501,6 +507,96 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                 },
             )
 
+        def handle_nested(phase: str, data: dict) -> None:
+            """Execute 里的嵌套调用按普通工具事件上报，不展示外层包装。"""
+            nonlocal steps, nested_total, nested_failed
+            call_id = str(data.get("id") or "")
+            if not call_id:
+                return
+            name = str(data.get("name") or "Tool")
+            args = data.get("args") if isinstance(data.get("args"), dict) else {}
+            if phase == "start":
+                nested_total += 1
+                tool_started[call_id] = time.monotonic()
+                tool_names[call_id] = name
+                tool_args[call_id] = json.dumps(args, ensure_ascii=False)
+                capture(call_id)
+                steps += 1
+                progress["steps"] = steps
+                emit(
+                    "subagent_tool",
+                    {
+                        "call_id": call_id,
+                        "name": name,
+                        "phase": "start",
+                        "state": "running",
+                        "elapsed": 0.0,
+                    },
+                )
+                if name in FILE_TOOLS:
+                    target, _detail = tool_summary(name, args, workspace=workspace)
+                    if target:
+                        tool_briefed.add(call_id)
+                        emit(
+                            "subagent_tool",
+                            {
+                                "call_id": call_id,
+                                "name": name,
+                                "phase": "label",
+                                "state": "running",
+                                "elapsed": 0.0,
+                                "target": target,
+                            },
+                        )
+                return
+            if phase != "end":
+                return
+            ok = bool(data.get("ok"))
+            if not ok:
+                nested_failed += 1
+            state = str(data.get("state") or ("success" if ok else "error"))
+            elapsed = float(data.get("elapsed") or 0.0)
+            tool_started.pop(call_id, None)
+            tool_names.pop(call_id, None)
+            tool_args.pop(call_id, None)
+            tool_briefed.discard(call_id)
+            text = str(data.get("result") or "")
+            payload: dict[str, Any] = {
+                "call_id": call_id,
+                "name": name,
+                "phase": "end",
+                "state": state,
+                "elapsed": elapsed,
+                "ok": ok,
+            }
+            if name in FILE_TOOLS:
+                payload["text"] = tool_text(
+                    name,
+                    name,
+                    args,
+                    ok=ok,
+                    state=state,
+                    elapsed=elapsed,
+                    result=text,
+                    workspace=workspace,
+                )
+            elif name in SHELL_TOOLS:
+                payload.update(shell_summary(text, ok))
+                payload["command"] = command_of(args)
+                payload["cwd"] = cwd_of(args)
+                payload["tool"] = name
+            elif name in PATCH_TOOLS:
+                before = tool_before.pop(call_id, None)
+                diff = change_diff(name, args, before)
+                if diff:
+                    payload["diff"] = diff
+                    payload["path"] = str(
+                        args.get("file_path") or args.get("path") or ""
+                    ).strip()
+            if not ok and text:
+                payload["error"] = text.strip()[:400]
+            emit("subagent_tool", payload)
+
         def handle(event: Any) -> None:
             nonlocal steps, final_text
             if isinstance(event, TextBlockDeltaEvent):
@@ -512,13 +608,21 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                 tool_args[event.tool_call_id] = (
                     tool_args.get(event.tool_call_id, "") + event.delta
                 )
+                if tool_names.get(event.tool_call_id) == "Execute":
+                    return
                 capture(event.tool_call_id)
                 announce_target(event.tool_call_id)
             elif isinstance(event, ToolCallStartEvent):
-                steps += 1
-                progress["steps"] = steps
                 tool_started[event.tool_call_id] = time.monotonic()
                 tool_names[event.tool_call_id] = event.tool_call_name
+                if event.tool_call_name == "Execute":
+                    execute_baselines[event.tool_call_id] = (
+                        nested_total,
+                        nested_failed,
+                    )
+                    return
+                steps += 1
+                progress["steps"] = steps
                 emit(
                     "subagent_tool",
                     {
@@ -560,23 +664,37 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                         workspace=workspace,
                     )
                 if name == "Execute":
-                    code = str(args.get("code") or "")
-                    summary, _chips = execute_summary(code)
-                    payload["text"] = tool_text(
-                        name,
-                        name,
-                        args,
-                        ok=ok,
-                        state=str(state),
-                        elapsed=elapsed,
-                        result=text,
-                        workspace=workspace,
+                    _base_total, base_failed = execute_baselines.pop(
+                        event.tool_call_id, (0, 0)
                     )
-                    payload["code"] = code
-                    payload["result"] = text
-                    payload["summary"] = summary
-                    payload["timeout"] = int(args.get("timeout") or 60)
-                elif name in SHELL_TOOLS:
+                    tool_args.pop(event.tool_call_id, None)
+                    raw_error = text or result_text(
+                        getattr(agent.state, "context", None),
+                        event.tool_call_id,
+                    )
+                    duplicate_child_error = (
+                        nested_failed - base_failed > 0
+                        and (
+                            not raw_error.strip()
+                            or raw_error.lstrip().startswith("ToolError")
+                        )
+                    )
+                    if not ok and not duplicate_child_error:
+                        message = plain_script_error(raw_error or "Script failed")
+                        emit(
+                            "subagent_tool",
+                            {
+                                "call_id": event.tool_call_id,
+                                "name": "Error",
+                                "phase": "end",
+                                "state": "error",
+                                "elapsed": elapsed,
+                                "ok": False,
+                                "text": message,
+                            },
+                        )
+                    return
+                if name in SHELL_TOOLS:
                     payload.update(shell_summary(text, ok))
                     payload["command"] = command_of(args)
                     payload["cwd"] = cwd_of(args)

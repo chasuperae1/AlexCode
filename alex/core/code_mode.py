@@ -25,7 +25,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import jsonschema
 from agentscope.message import TextBlock, ToolCallBlock
@@ -176,11 +176,23 @@ The code is the body of an async function:
         toolkit: Toolkit,
         gate: PermissionGate | None = None,
         agent_name: str = "Alex",
+        on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         super().__init__()
         self._toolkit = toolkit
         self._gate = gate or PermissionGate()
         self._agent_name = agent_name
+        self._on_tool_event = on_tool_event
+
+    def _emit_tool_event(self, phase: str, payload: dict[str, Any]) -> None:
+        """把脚本里的嵌套工具调用上报给会话层；失败不能影响脚本执行。"""
+        callback = self._on_tool_event
+        if callback is None:
+            return
+        try:
+            callback(phase, payload)
+        except Exception:
+            pass
 
     async def check_permissions(
         self,
@@ -443,7 +455,25 @@ The code is the body of an async function:
         name: Any,
         args: dict[str, Any],
     ) -> str:
-        """在主事件循环上执行一次嵌套工具调用（校验、权限、机密中间件、执行）。"""
+        """在主事件循环上执行一次嵌套工具调用（校验、权限、机密中间件、执行）。
+
+        调用前后向会话层上报 start / end 事件，让界面按普通工具调用展示，
+        而不是额外渲染一个 Execute 包装层。
+        """
+        call_id = f"exec_{uuid.uuid4().hex[:12]}"
+        display_name = str(name or "Tool")
+        started = time.monotonic()
+        self._emit_tool_event(
+            "start",
+            {
+                "id": call_id,
+                "name": display_name,
+                "args": dict(args) if isinstance(args, dict) else {},
+            },
+        )
+        final_text = ""
+        ok = False
+        result_state = "error"
         try:
             if name == self.name:
                 raise ToolError("Execute cannot call itself")
@@ -478,7 +508,7 @@ The code is the body of an async function:
                     f"arguments for {name} must be JSON-serializable: {exc}"
                 ) from exc
             block = ToolCallBlock(
-                id=f"exec_{uuid.uuid4().hex[:12]}",
+                id=call_id,
                 name=name,
                 input=raw,
             )
@@ -490,15 +520,38 @@ The code is the body of an async function:
                 raise ToolError(f"{name} returned no result")
             text = _response_text(response)
             if response.state != ToolResultState.SUCCESS:
-                state_name = getattr(response.state, "value", str(response.state))
+                state_name = str(getattr(response.state, "value", response.state))
+                result_state = state_name
                 raise ToolError(
                     text or f"{name} failed ({state_name})"
                 )
+            ok = True
+            result_state = "success"
+            final_text = text
             return text
-        except ToolError:
+        except asyncio.CancelledError:
+            final_text = "cancelled"
+            result_state = "cancelled"
+            raise
+        except ToolError as exc:
+            final_text = str(exc)
             raise
         except Exception as exc:  # noqa: BLE001 - 统一转成脚本可见的 ToolError
-            raise ToolError(f"{name} failed: {exc}") from exc
+            final_text = f"{name} failed: {exc}"
+            raise ToolError(final_text) from exc
+        finally:
+            self._emit_tool_event(
+                "end",
+                {
+                    "id": call_id,
+                    "name": display_name,
+                    "args": dict(args) if isinstance(args, dict) else {},
+                    "ok": ok,
+                    "state": result_state,
+                    "result": final_text,
+                    "elapsed": max(0.0, time.monotonic() - started),
+                },
+            )
 
     async def _check_permission(
         self,

@@ -14,7 +14,6 @@ from alex.ui.activity import SHELL_TOOLS
 from alex.ui.chat_blocks import diff_card
 from alex.ui.panels import ChatLog
 from alex.ui.widgets import (
-    ExecuteCard,
     InlineDiffCard,
     ShellPermissionCard,
     ToolDiffCard,
@@ -99,19 +98,6 @@ class ChatDiffMixin:
         except Exception:
             return
         chat.add_widget(card)
-
-    def _append_execute_card(self, data: dict) -> None:
-        """开发者模式下把 Execute 结果挂成可展开卡片，展示脚本与结果。"""
-        if self._concise:
-            return
-        payload = data.get("execute")
-        if not isinstance(payload, dict):
-            return
-        try:
-            chat = self._chat()
-        except Exception:
-            return
-        chat.add_widget(ExecuteCard(payload, self.current_theme))
 
     def _append_shell_result_card(self, data: dict) -> None:
         """开发者模式下，没有权限卡时也给 shell 留一张带输出的完成卡。"""

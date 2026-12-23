@@ -341,6 +341,7 @@ async def build_agent(
         Callable[[str, int | None, int | None], Awaitable[None]] | None
     ) = None,
     on_subagent_event: Callable[[str, dict], None] | None = None,
+    on_execute_tool_event: Callable[[str, dict], None] | None = None,
     on_continue: Callable[[int, int, list[str]], None] | None = None,
     request_reload: ReloadCallback | None = None,
     subagent_model=None,
@@ -365,7 +366,12 @@ async def build_agent(
     # Code Mode：一次 Execute 里用 Python 脚本按顺序/并行编排多个工具（含 MCP），
     # 中间结果留在脚本里，只把最终返回值交回模型；嵌套调用逐次过权限检查。
     await toolkit.add_tool(
-        Execute(toolkit=toolkit, gate=gate, agent_name="Alex")
+        Execute(
+            toolkit=toolkit,
+            gate=gate,
+            agent_name="Alex",
+            on_tool_event=on_execute_tool_event,
+        )
     )
     # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
     await toolkit.add_tool(AskUser(ask=ask))

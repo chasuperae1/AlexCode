@@ -156,6 +156,11 @@ class CoreMixin(BootMixin):
         self._tool_names: dict[str, str] = {}
         # 已经补过目标的调用：参数是逐段到的，目标只补一遍，别每段都发事件
         self._tool_briefed: set[str] = set()
+        # 当前回复与 Execute 嵌套调用计数：外层 Execute 不占界面，只用于兜底报错
+        self._active_run: Any = None
+        self._execute_children: int = 0
+        self._execute_failed: int = 0
+        self._execute_baselines: dict[str, tuple[int, int]] = {}
         # 子代理运行态：id -> 记录；事件/快照据此还原可见性面板
         self._subagents: dict[str, dict[str, Any]] = {}
         self._snapshot_warned = False

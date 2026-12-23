@@ -189,7 +189,6 @@ class UserMessage(Static):
 
 
 from alex.ui.cards import (  # noqa: E402,F401
-    ExecuteCard,
     InlineDiffCard,
     PermissionDiffCard,
     ShellPermissionCard,

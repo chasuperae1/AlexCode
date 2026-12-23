@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from alex.ui.cards.base import DiffAction
-from alex.ui.cards.execute import ExecuteCard
 from alex.ui.cards.inline_diff import InlineDiffCard
 from alex.ui.cards.permission_diff import PermissionDiffCard
 from alex.ui.cards.shell import ShellPermissionCard
@@ -12,7 +11,6 @@ from alex.ui.cards.tool_diff import ToolDiffCard
 
 __all__ = [
     "DiffAction",
-    "ExecuteCard",
     "InlineDiffCard",
     "PermissionDiffCard",
     "ShellPermissionCard",

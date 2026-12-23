@@ -37,6 +37,7 @@ HISTORY_KINDS: frozenset[str] = frozenset(
         "verifier",
         "verifier_text",
         "shell_card",
+        # 旧版 Execute 记录仍允许读入，但界面会跳过，不再有专属 UI
         "execute_card",
         "compaction",
         "changes",

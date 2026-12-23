@@ -19,10 +19,10 @@ from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 from alex.core.tool_output import (
     FILE_TOOLS,
+    PATCH_TOOLS,
     SHELL_PREVIEW_LINES,
-    execute_summary,
-    fit_execute_payload,
     parse_args,
+    plain_script_error,
     result_text,
     shell_summary,
     tool_summary,
@@ -214,6 +214,7 @@ class ReplyMixin:
             ExceedMaxItersEvent: self._on_exceed_max_iters,
             ReplyEndEvent: self._on_reply_end,
         }
+        self._active_run = run
         try:
             await self._ensure_baseline(run)
             attempt_no = 1
@@ -369,6 +370,9 @@ class ReplyMixin:
         self._tool_labels.clear()
         self._tool_names.clear()
         self._tool_briefed.clear()
+        self._execute_children = 0
+        self._execute_failed = 0
+        self._execute_baselines.clear()
         # 上一轮的卡片账已结清；新的一轮从空账本开始
         self._shell_cards.clear()
         self._shell_cards_open.clear()
@@ -617,6 +621,15 @@ class ReplyMixin:
         self._tool_started[event.tool_call_id] = time.monotonic()
         self._tool_args[event.tool_call_id] = ""
         self._tool_names[event.tool_call_id] = event.tool_call_name
+        # Execute 只是编排层，自身不占界面；真正执行的动作会在嵌套调用
+        # 开始/结束时以普通工具行上报。
+        if event.tool_call_name == "Execute":
+            self._execute_baselines[event.tool_call_id] = (
+                self._execute_children,
+                self._execute_failed,
+            )
+            self._set_activity("Running tools…")
+            return
         # 子代理有自己的生命周期事件（subagent_start/delta/tool/end），
         # 父会话不再为它生成一条通用工具行，避免出现重复记录。
         if event.tool_call_name not in ("AskUser", "Subagent"):
@@ -641,6 +654,8 @@ class ReplyMixin:
         self._tool_args[event.tool_call_id] = (
             self._tool_args.get(event.tool_call_id, "") + event.delta
         )
+        if self._tool_names.get(event.tool_call_id) == "Execute":
+            return
         # 参数一拼完就记住文件原内容（此时工具尚未执行）
         self._capture_before_content(event.tool_call_id)
         # 文件类工具的目标只补一次：补完就能在运行中的那一行看到读了什么
@@ -655,7 +670,7 @@ class ReplyMixin:
     def _announce_tool_target(self, tool_call_id: str) -> None:
         """参数凑齐后把目标补进运行中的工具行，每次调用只补一次。"""
         name = self._tool_names.get(tool_call_id, "")
-        if name not in FILE_TOOLS and name != "Execute":
+        if name not in FILE_TOOLS:
             return
         if tool_call_id in self._tool_briefed:
             return
@@ -701,16 +716,18 @@ class ReplyMixin:
 
     def _on_tool_result_start(self, event: Any, run: _ReplyRun) -> None:
         name = self._tool_names.get(event.tool_call_id, "Tool")
+        if name == "Execute":
+            self._set_activity("Running tools…")
+            return
         self._set_activity(f"{name} running…")
 
     def _on_tool_result_end(self, event: Any, run: _ReplyRun) -> None:
         # 每次工具返回都会把结果写进上下文，顶栏跟着更新
         self._refresh_meta_soon()
-        state = getattr(event.state, "value", event.state)
+        state = str(getattr(event.state, "value", event.state))
         elapsed = time.monotonic() - self._tool_started.pop(
             event.tool_call_id, time.monotonic()
         )
-        ok = state == "success"
         name = self._tool_names.pop(event.tool_call_id, "Tool")
         self._tool_labels.pop(event.tool_call_id, None)
         self._tool_briefed.discard(event.tool_call_id)
@@ -720,40 +737,58 @@ class ReplyMixin:
         if name == "Subagent":
             self._refresh_tasks()
             return
+        if name == "Execute":
+            self._finish_execute_wrapper(event.tool_call_id, state, elapsed, run)
+            return
+        shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
+        ok = state == "success"
+        result_text = (
+            self._tool_result_text(event.tool_call_id)
+            if shell or name in FILE_TOOLS or (name in PATCH_TOOLS and not ok)
+            else ""
+        )
+        self._finish_tool_call(
+            event.tool_call_id, name, state, elapsed, result_text, run
+        )
+
+    def _finish_tool_call(
+        self,
+        tool_call_id: str,
+        name: str,
+        state: str,
+        elapsed: float,
+        result_text: str,
+        run: _ReplyRun,
+    ) -> None:
+        """把一次已完成的普通工具调用写进 history 并推给界面。"""
+        ok = str(state) == "success"
         label = name
         skill = ""
         if name == "Skill":
-            skill = self._skill_arg(event.tool_call_id)
+            skill = self._skill_arg(tool_call_id)
         elif name == "Read":
-            skill = self._read_skill_arg(event.tool_call_id)
+            skill = self._read_skill_arg(tool_call_id)
         elif name in {"PowerShell", "Bash", "Cmd"}:
-            skill = self._command_skill_arg(event.tool_call_id)
+            skill = self._command_skill_arg(tool_call_id)
         if skill:
             label = f"Skill {skill}"
         elif name == "Subagent":
-            task = self._tool_arg(event.tool_call_id, "description")
+            task = self._tool_arg(tool_call_id, "description")
             if task:
                 label = f"Subagent · {task}"
         kind = "result" if ok else "error"
         shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
-        # 文件类工具的计数要读结果正文（行数 / 命中数），Execute 要展示结果，
-        # 其余工具不在这里多读。
-        result_text = (
-            self._tool_result_text(event.tool_call_id)
-            if shell or name in FILE_TOOLS or name == "Execute"
-            else ""
-        )
         text = self._tool_text(
-            label, name, event.tool_call_id, ok, state, elapsed, result_text
+            label, name, tool_call_id, ok, state, elapsed, result_text
         )
         stats = (
-            self._shell_stats(result_text, ok, event.tool_call_id) if shell else {}
+            self._shell_stats(result_text, ok, tool_call_id) if shell else {}
         )
         payload = None
         if shell:
             payload = {
                 "tool": name,
-                "command": self._tool_arg(event.tool_call_id, "command"),
+                "command": self._tool_arg(tool_call_id, "command"),
                 "cwd": str(CONFIG.get("workspace") or workspace_path()),
                 "allow_always": False,
                 "rules": [],
@@ -764,49 +799,25 @@ class ReplyMixin:
             name,
             ok,
             text,
-            call_id=event.tool_call_id,
+            call_id=tool_call_id,
             stats=stats,
             payload=payload,
         )
         # Edit / Write 成功后立刻给出这次调用自己的 diff，界面可即时挂卡片
-        diff_text = self._tool_change_diff(event.tool_call_id, name)
+        diff_text = self._tool_change_diff(tool_call_id, name)
         if not ok:
             diff_text = ""
         diff_text = _clip_tool_diff(diff_text)
         # diff 只是渲染素材；路径单独带上，卡片标题不会被解析失败拖成空白
-        change_path = self._tool_arg(event.tool_call_id, "file_path") or self._tool_arg(
-            event.tool_call_id, "path"
+        change_path = self._tool_arg(tool_call_id, "file_path") or self._tool_arg(
+            tool_call_id, "path"
         )
         clock = time.strftime("%H:%M:%S")
-        execute_data = None
-        if name == "Execute":
-            args = parse_args(self._tool_args.get(event.tool_call_id, ""))
-            code = str(args.get("code") or "")
-            summary, _chips = execute_summary(code)
-            try:
-                timeout = int(args.get("timeout") or 60)
-            except (TypeError, ValueError):
-                timeout = 60
-            execute_data = fit_execute_payload(
-                {
-                    "id": event.tool_call_id,
-                    "tool": "Execute",
-                    "code": code,
-                    "timeout": timeout,
-                    "result": result_text,
-                    "ok": ok,
-                    "state": str(state),
-                    "elapsed": elapsed,
-                    "clock": clock,
-                    "summary": summary,
-                    "text": text,
-                }
-            )
         # 逐条 diff 随结果一起落 history：重建时按实时同款卡片逐条还原，
         # 不再靠整轮 checkpoint 去猜哪条 Edit 该补卡、一轮最多一张。
         tool_diff = (
             {
-                "id": event.tool_call_id,
+                "id": tool_call_id,
                 "exchange_id": run.exchange_id,
                 "path": change_path,
                 "clock": clock,
@@ -815,11 +826,7 @@ class ReplyMixin:
             if diff_text
             else None
         )
-        if execute_data is not None:
-            self.history.append(
-                ("execute_card", json.dumps(execute_data, ensure_ascii=False))
-            )
-        elif not card_logged:
+        if not card_logged:
             self.history.append((kind, text))
         if tool_diff is not None:
             self.history.append(
@@ -830,9 +837,7 @@ class ReplyMixin:
         # 逐条 diff 是同一事件里的第二条记录，界面写历史和实时挂卡共用这一份。
         # 只有一条记录时保持原来的单条形状，普通工具的结果事件不变样。
         records: list[list[Any]] = []
-        if execute_data is not None:
-            records.append(["execute_card", execute_data])
-        elif not card_logged:
+        if not card_logged:
             records.append([kind, text])
         if tool_diff is not None:
             records.append(["tool_diff", tool_diff])
@@ -844,7 +849,7 @@ class ReplyMixin:
         self.emit(
             "tool_result",
             {
-                "id": event.tool_call_id,
+                "id": tool_call_id,
                 "name": name,
                 "kind": kind,
                 "label": label,
@@ -862,11 +867,130 @@ class ReplyMixin:
                 "line_count": stats.get("line_count", 0),
                 "exit_code": stats.get("exit_code"),
                 "output_path": stats.get("output_path", ""),
-                **({"execute": execute_data} if execute_data is not None else {}),
                 **record_field,
             },
         )
         self._set_activity(text)
+        self._refresh_tasks()
+        self._tool_args.pop(tool_call_id, None)
+
+    # ---- Execute 嵌套调用事件 ----
+
+    def _on_execute_tool_event(self, phase: str, data: dict) -> None:
+        """Execute 里的每次嵌套工具调用都走普通工具的生命周期。"""
+        run = getattr(self, "_active_run", None)
+        if run is None:
+            return
+        if phase == "start":
+            self._on_execute_child_start(data)
+        elif phase == "end":
+            self._on_execute_child_end(data, run)
+
+    def _on_execute_child_start(self, data: dict) -> None:
+        call_id = str(data.get("id") or "")
+        if not call_id:
+            return
+        name = str(data.get("name") or "Tool")
+        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+        self._execute_children += 1
+        self._tool_names[call_id] = name
+        self._tool_args[call_id] = json.dumps(args, ensure_ascii=False)
+        self._tool_started[call_id] = time.monotonic()
+        self._capture_before_content(call_id)
+        if name in ("AskUser", "Subagent"):
+            return
+        kind, label = self._tool_label(name)
+        if name in FILE_TOOLS:
+            label = name
+        target = ""
+        if name in FILE_TOOLS:
+            target, _detail = tool_summary(name, args, workspace=workspace_path())
+        self.emit(
+            "tool_start",
+            {
+                "id": call_id,
+                "name": name,
+                "kind": kind,
+                "label": label,
+                "target": target,
+            },
+        )
+        self._set_activity(f"Calling {name}")
+
+    def _on_execute_child_end(self, data: dict, run: _ReplyRun) -> None:
+        call_id = str(data.get("id") or "")
+        if not call_id:
+            return
+        name = str(data.get("name") or "Tool")
+        ok = bool(data.get("ok"))
+        state = str(data.get("state") or ("success" if ok else "error"))
+        if not ok:
+            self._execute_failed += 1
+        elapsed = float(data.get("elapsed") or 0.0)
+        result_text = str(data.get("result") or "")
+        self._tool_started.pop(call_id, None)
+        self._tool_names.pop(call_id, None)
+        self._tool_labels.pop(call_id, None)
+        self._tool_briefed.discard(call_id)
+        if name in ("AskUser", "Subagent"):
+            if name == "Subagent":
+                self._refresh_tasks()
+            self._tool_args.pop(call_id, None)
+            self._before_content.pop(call_id, None)
+            return
+        shell = name in {"PowerShell", "Bash", "Cmd", "Shell"}
+        if (
+            not shell
+            and name not in FILE_TOOLS
+            and not (name in PATCH_TOOLS and not ok)
+        ):
+            result_text = ""
+        self._finish_tool_call(call_id, name, state, elapsed, result_text, run)
+
+    def _finish_execute_wrapper(
+        self,
+        tool_call_id: str,
+        state: str,
+        elapsed: float,
+        run: _ReplyRun,
+    ) -> None:
+        """收尾外层 Execute：不渲染自身；只在没有子调用错误可归属时补通用报错。"""
+        _base_total, base_failed = self._execute_baselines.pop(tool_call_id, (0, 0))
+        failed_children = self._execute_failed - base_failed
+        self._tool_args.pop(tool_call_id, None)
+        self._before_content.pop(tool_call_id, None)
+        if str(state) == "success":
+            return
+        raw = self._tool_result_text(tool_call_id)
+        # 子调用失败已经落在具体工具行上时，脚本层重复抛出同一条 ToolError
+        # 不再补第二遍；超时/校验/脚本自身异常仍保留通用错误行。
+        if failed_children > 0 and (
+            not raw.strip() or raw.lstrip().startswith("ToolError")
+        ):
+            return
+        message = plain_script_error(raw or "Script failed")
+        clock = time.strftime("%H:%M:%S")
+        self.history.append(("error", message))
+        self._save_history()
+        self.emit(
+            "tool_result",
+            {
+                "id": tool_call_id,
+                "name": "",
+                "kind": "error",
+                "label": "",
+                "ok": False,
+                "state": "error",
+                "elapsed": elapsed,
+                "text": message,
+                "diff": "",
+                "path": "",
+                "clock": clock,
+                "card_logged": False,
+                **record_payload("error", message),
+            },
+        )
+        self._set_activity(message)
         self._refresh_tasks()
 
     def _tool_result_text(self, tool_call_id: str) -> str:

@@ -37,7 +37,6 @@ from alex.ui.chat_blocks import (
     tool_row,
     tool_run_line,
 )
-from alex.ui.cards import ExecuteCard
 from alex.ui.markdown import MarkdownStatic
 
 
@@ -263,6 +262,12 @@ class SubagentScreen(ModalScreen[None]):
                     text_seen = True
                     specs.append({"key": f"m{index}", "kind": "md", "text": delta})
             elif kind == "tool":
+                # 旧快照把 Execute 存成独立脚本卡；新界面不再展示包装层
+                if (
+                    str(item.get("name") or "") == "Execute"
+                    and "code" in item
+                ):
+                    continue
                 call_id = str(item.get("call_id") or "")
                 key = f"tool:{call_id}" if call_id else f"tool#{index}"
                 # start 只有名字/状态；end 才会带输出、退出码和 diff
@@ -320,9 +325,6 @@ class SubagentScreen(ModalScreen[None]):
                 "error",
                 "target",
                 "text",
-                "code",
-                "result",
-                "summary",
             )
             return json.dumps(
                 [str(item.get(key) or "") for key in keys], ensure_ascii=False
@@ -336,20 +338,6 @@ class SubagentScreen(ModalScreen[None]):
         item = spec["item"]
         name = str(item.get("name") or "Tool")
         theme = self._theme
-        if spec["done"] and name == "Execute" and "code" in item:
-            # Execute 与主区同形：脚本 + 结果都在可折叠卡片里。
-            return ExecuteCard(
-                {
-                    "code": str(item.get("code") or ""),
-                    "result": str(item.get("result") or ""),
-                    "summary": str(item.get("summary") or ""),
-                    "timeout": int(item.get("timeout") or 60),
-                    "ok": bool(spec["ok"]),
-                    "elapsed": float(item.get("elapsed") or 0.0),
-                    "text": str(item.get("text") or ""),
-                },
-                theme,
-            )
         if spec["done"] and name in SHELL_TOOLS and "stdout" in item:
             # shell 与主区同形：命令 + 输出 + 退出码都在一张完成卡里。
             # 旧快照没有 stdout 字段（键都不在），那时降级成普通工具行。
@@ -376,6 +364,10 @@ class SubagentScreen(ModalScreen[None]):
             elapsed = float(item.get("elapsed") or 0.0)
             # 完成行优先用会话层写好的文案：Read/Grep 的目标、行段、命中数都在里面
             brief = str(item.get("text") or "")
+            if not brief and not spec["ok"]:
+                reason = str(item.get("error") or "").strip().splitlines()
+                if reason:
+                    brief = f"{name} · {reason[0][:60]}"
             if brief:
                 return tool_line(brief, spec["ok"], theme)
             text = f"{label} · {elapsed:.1f}s" if elapsed else label

@@ -189,7 +189,7 @@ _PLAIN_TOOLS = frozenset({"Edit", "Write", "LS"})
 def split_tool_brief(text: str) -> tuple[str, str, list[str]] | None:
     """``Read a/b.py:12-40 · 29 lines · 0.3s`` → (Read, 目标, 片段列表)。"""
     head, sep, rest = str(text or "").partition(" ")
-    if not sep or (head not in FILE_TOOLS and head != "Execute"):
+    if not sep or head not in FILE_TOOLS:
         return None
     if rest.startswith("·"):  # "Read · 0.3s"：旧文案没有目标
         return None

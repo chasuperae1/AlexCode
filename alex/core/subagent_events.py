@@ -92,11 +92,6 @@ def apply_subagent_tool(record: dict[str, Any], data: dict[str, Any]) -> dict[st
         # 文件类工具的目标与整行文案：子页据此画出「读了什么」
         "target": str(data.get("target") or ""),
         "text": str(data.get("text") or ""),
-        # Execute 的脚本与结果：子页用同款可展开卡片展示
-        "code": str(data.get("code") or ""),
-        "result": str(data.get("result") or ""),
-        "summary": str(data.get("summary") or ""),
-        "timeout": int(data.get("timeout") or 60),
     }
 
 

@@ -57,6 +57,7 @@ class WorkspaceMixin:
             "on_compacting": self._notify_compacting,
             "on_compacted": self._on_compacted,
             "on_subagent_event": self._on_subagent_event,
+            "on_execute_tool_event": self._on_execute_tool_event,
             "on_continue": self._on_continue_requested,
             "request_reload": self._request_reload,
         }
