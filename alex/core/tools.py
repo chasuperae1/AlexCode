@@ -338,21 +338,112 @@ class _CmdArgumentError(Exception):
     """argv 在启动前就无法成立（程序找不到之类）。"""
 
 
+# cmd.exe 内部命令：这些必须经过 shell，不能直接 CreateProcess。
+_CMD_BUILTINS = frozenset({
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date",
+    "del", "dir", "echo", "endlocal", "erase", "exit", "for", "ftype", "goto",
+    "if", "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt",
+    "pushd", "rd", "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift",
+    "start", "title", "type", "ver", "verify", "vol",
+})
+_UNIX_TO_WINDOWS = {
+    "ls": "dir",
+    "cat": "type",
+    "grep": "findstr",
+    "which": "where",
+    "pwd": "cd",
+    "rm": "del (or rmdir /s /q for directories)",
+    "cp": "copy",
+    "mv": "move",
+    "touch": "type nul > file",
+}
+
+
+def _split_simple_command(command: str) -> list[str] | None:
+    """把不含 shell 语法的 command 拆成 argv；含管道/重定向等则返回 None。
+
+    这样模型写 ``Cmd(command="git commit -m 'msg'")`` 或带 ``HEAD^``、
+    括号、JSON 的简单命令时，可以绕过 cmd.exe 的单引号/^转义/%展开，
+    直接按参数数组启动，避免最常见的 cmd 引号错误。
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    started = False
+    outside: list[str] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+                i += 1
+                continue
+            if (
+                quote == '"'
+                and ch == "\\"
+                and i + 1 < n
+                and command[i + 1] in ('"', "\\")
+            ):
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            started = True
+            i += 1
+            continue
+        if ch.isspace():
+            if started or buf:
+                tokens.append("".join(buf))
+                buf = []
+                started = False
+            i += 1
+            continue
+        if ch in "|&<>" or ch in "\r\n":
+            return None
+        outside.append(ch)
+        buf.append(ch)
+        i += 1
+    if quote:
+        return None
+    if started or buf:
+        tokens.append("".join(buf))
+    if not tokens or not tokens[0]:
+        return None
+    # 非引号内的 %VAR% 需要 cmd.exe 展开；交给 shell 处理。
+    if re.search(r"%[^%\s]+%", "".join(outside)):
+        return None
+    if tokens[0].lower() in _CMD_BUILTINS:
+        return None
+    return tokens
+
+
 class Cmd(ToolBase):
     """通过 cmd.exe 执行 Windows 命令（不依赖 PowerShell）。"""
 
     name: str = "Cmd"
     description: str = """Executes a Windows cmd.exe command and returns its output.
 
-Call it two ways:
- - command: one cmd.exe string (pipes, redirects and && work).
+Two ways to call it:
+ - command: one cmd.exe string. Use only when you need shell features: pipes
+   (|), redirects (>), && / ||, built-ins (cd, dir, copy, del, type, set), or
+   %VAR% expansion. cmd.exe does NOT treat single quotes as quoting and does
+   NOT support PowerShell ($env:, Get-ChildItem) or Unix commands (ls, cat,
+   grep). Use double quotes and Windows equivalents.
  - argv: program plus argument array, each element passed verbatim. Prefer this
-   when an argument contains spaces, quotes or backslashes — no shell quoting,
-   so nothing gets re-split or escaped twice.
+   for normal program calls — it bypasses cmd.exe quoting/expansion entirely,
+   so spaces, single quotes, Windows paths, HEAD^, parentheses, JSON and code
+   snippets stay intact.
 
-cmd.exe is the only Windows shell here (no PowerShell). Each call starts in the
-working directory; session state does not persist. Failures echo the exact
-program and arguments that ran (secrets masked). Output encoding is UTF-8.
+Simple `command` strings without shell operators are executed as argv
+automatically, so `git commit -m 'msg'` is safe too. Use `cwd` to run in a
+subdirectory: directory changes never persist between calls. Failures echo the
+exact program and arguments that ran (secrets masked). Output is UTF-8.
 
 Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
 """
@@ -373,6 +464,14 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
                     "Program plus arguments, e.g. [\"git\", \"commit\", \"-m\", "
                     "\"fix: handle spaces\"]. Each element is one argument; "
                     "no quoting or escaping in the value."
+                ),
+            },
+            "cwd": {
+                "type": "string",
+                "description": (
+                    "Working directory for this call, relative to the workspace "
+                    "or absolute. Prefer this over `cd dir && ...`; cd does not "
+                    "persist between calls."
                 ),
             },
             "description": {
@@ -443,6 +542,7 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
         self,
         command: str = "",
         argv: list[str] | None = None,
+        cwd: str = "",
         description: str = "",
         timeout: int = 300000,
     ) -> ToolChunk:
@@ -458,10 +558,34 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
         if not command and not argv:
             return error_chunk("Cmd: one of command or argv is required.")
 
+        exec_cwd = self._cwd
+        raw_cwd = (cwd or "").strip()
+        if raw_cwd:
+            base = self._cwd or os.getcwd()
+            target = (
+                raw_cwd
+                if os.path.isabs(raw_cwd)
+                else os.path.join(base, raw_cwd)
+            )
+            target = os.path.normpath(os.path.expanduser(target))
+            if not os.path.isdir(target):
+                return error_chunk(
+                    f"Cmd: working directory does not exist: {target}. "
+                    "Pass an existing directory relative to the workspace "
+                    "in `cwd`, or omit cwd."
+                )
+            exec_cwd = target
+
+        if command and not argv:
+            parsed = _split_simple_command(command)
+            if parsed is not None:
+                argv = parsed
+                command = ""
+
         echoed = ""
         try:
             if argv:
-                exec_argv, echoed = self._argv_call(argv)
+                exec_argv, echoed = self._argv_call(argv, cwd=exec_cwd)
             else:
                 # 完整 shell 命令行交给 cmd.exe 原样解析。走 exec 的
                 # 话 list2cmdline 会把引号转义成 \"，cmd.exe 不认。
@@ -469,7 +593,7 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
                 echoed = f"[command] {redact_command(command)}"
             result = await self._backend.exec_shell(
                 exec_argv,
-                cwd=self._cwd,
+                cwd=exec_cwd,
                 timeout=timeout_ms / 1000.0,
             )
         except _CmdArgumentError as exc:
@@ -520,15 +644,30 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
             ),
         )
 
-    def _argv_call(self, argv: list[str]) -> tuple[list[str] | str, str]:
+    def _argv_call(
+        self,
+        argv: list[str],
+        cwd: str | None = None,
+    ) -> tuple[list[str] | str, str]:
         """把 argv 变成可直接启动的进程参数，返回 (程序, 回显)。"""
         program = argv[0]
-        resolved = shutil.which(program) or (
-            program if os.path.isfile(program) else None
-        )
+        resolved = shutil.which(program)
         if resolved is None:
+            candidate = program
+            if not os.path.isabs(candidate):
+                base = cwd or self._cwd or os.getcwd()
+                candidate = os.path.join(base, candidate)
+            if os.path.isfile(candidate):
+                resolved = candidate
+        if resolved is None:
+            hint = _UNIX_TO_WINDOWS.get(program.lower())
+            extra = (
+                f" On Windows cmd.exe, use {hint} instead."
+                if hint
+                else ""
+            )
             raise _CmdArgumentError(
-                f"argv[0] {program!r} is not on PATH and is not a file. "
+                f"argv[0] {program!r} is not on PATH and is not a file.{extra} "
                 "Give the full path, or use command for a shell builtin."
             )
         if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):

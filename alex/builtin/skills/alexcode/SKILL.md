@@ -178,7 +178,7 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
   SSO 交互。调用前先等几秒、复查页面，确认这些元素已在屏幕上，并填 `evidence` 说明看到了什么；
   页面只是慢就继续等，缺 evidence 或"还在加载"会被拒绝。
 - 确实需要"用完即弃"的值（比如一次性下载口令）用 `store: false`。
-- 句柄可以写进任何工具参数：`Cmd("curl -H 'Authorization: Bearer {{secret:GITHUB_TOKEN}}' ...")`、
+- 句柄可以写进任何工具参数：`Cmd(argv=["curl.exe", "-H", "Authorization: Bearer {{secret:GITHUB_TOKEN}}", "..."])`、
   配置文件内容、请求头。替换只发生在真正执行时。
 - 轮换：同名再 `RequestSecret` 一次会覆盖（`created` 保留，`updated` 刷新）；删除：删掉
   `secrets.json` 里的条目或整个文件，下次需要时会重新问。卡片上的值一经提交立即清空。
@@ -286,6 +286,9 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 - **联网搜索**：优先内置 `WebSearch`（无需 API Key），需要正文时用 `Cmd` 的 `curl.exe`；
   有反爬或必须执行 JS 时再用浏览器类 MCP。
 - **命令执行**：Windows 用 `Cmd`（cmd.exe，UTF-8）；类 Unix 用 `Bash`。Windows 上不再提供 PowerShell。
+  - 程序调用优先用 `argv`（参数数组，逐字传递，避开引号/转义/`%` 展开）；只有需要管道 `|`、重定向 `>`、`&&`、内建命令（`cd`、`dir`、`type`、`copy`、`del`）或 `%VAR%` 时才用 `command` 字符串。
+  - `cmd.exe` 不把单引号当引号、不支持 `$env:`/`Get-ChildItem` 等 PowerShell 语法和 `ls`/`cat`/`grep` 等 Unix 命令；字符串参数用双引号，Windows 下对应 `dir`/`type`/`findstr`。
+  - 进入子目录用 `Cmd(cwd="子目录")`；`cd` 只在本次调用有效，不要假设它在下一次调用中保留。
 - **工作区**：默认 `agent_workspace/`，用 `/cd` 切换；文件操作优先专用工具，不要用 shell 代替。
 
 ## 9. 子代理派发
