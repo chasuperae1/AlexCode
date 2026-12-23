@@ -98,6 +98,7 @@ class CoreMixin(BootMixin):
         # 真正空闲后，由 _maybe_run_requested_reload 统一调度一次 reload。
         self._reload_requested = False
         self._reload_requested_reason = ""
+        self._reload_requested_followup = ""
         self._reload_task: asyncio.Task | None = None
         self._reloading = False
         # 本轮已进入收尾（写历史 / 落盘 / 记检查点），还没放行下一轮。
@@ -666,7 +667,13 @@ class CoreMixin(BootMixin):
         task = self._reply_task
         return task is not None and not task.done()
 
-    async def submit(self, text: str, images: list[str] | None = None) -> int:
+    async def submit(
+        self,
+        text: str,
+        images: list[str] | None = None,
+        *,
+        display: str | None = None,
+    ) -> int:
         """发起一轮回复，返回 exchange_id。"""
         await self._wait_ready(timeout=30)
         if self.agent is None:
@@ -678,15 +685,15 @@ class CoreMixin(BootMixin):
 
         self._progress("")
         paths = [Path(item) for item in (images or [])]
-        display = display_text(text, paths)
+        shown = display or display_text(text, paths)
         history_start = len(self.history)
         self._exchange_seq += 1
         exchange_id = self._exchange_seq
-        self.history.append((USER, display))
+        self.history.append((USER, shown))
         self._save_history()
         self.emit(
             "exchange_start",
-            {"exchange_id": exchange_id, "text": display},
+            {"exchange_id": exchange_id, "text": shown},
         )
         self._reply_task = asyncio.create_task(
             self._reply(text, history_start, exchange_id, paths)

@@ -101,14 +101,45 @@ class WorkspaceMixin:
 
         return rollback
 
-    def _request_reload(self, reason: str = "") -> bool:
-        """RequestReload 工具的回调：只登记标记，不在工具调用中途重载。"""
+    @staticmethod
+    def _validate_reload_config() -> None:
+        """轻量预检：配置/技能写坏时当场报错，别等回复结束后才重载失败。"""
+        from alex.config import mcp_config_path
+
+        try:
+            path = mcp_config_path()
+        except Exception:
+            return
+        if not path.is_file():
+            return
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"invalid MCP config {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"MCP config {path} must contain a JSON object")
+        servers = data.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            raise ValueError(f"MCP config {path}: 'mcpServers' must be an object")
+        for name, server in servers.items():
+            if not isinstance(server, dict):
+                raise ValueError(
+                    f"MCP config {path}: server {name!r} must be an object"
+                )
+
+    def _request_reload(self, reason: str = "", followup: str = "") -> bool:
+        """RequestReload 工具的回调：先预检，再登记重载与可选自动验证。"""
         if self._closed:
             return False
+        self._validate_reload_config()
         self._reload_requested = True
         clean = " ".join(str(reason or "").split()).strip()[:200]
         if clean:
             self._reload_requested_reason = clean
+        clean_followup = str(followup or "").strip()[:500]
+        if clean_followup:
+            self._reload_requested_followup = clean_followup
         return True
 
     def _maybe_run_requested_reload(self) -> None:
@@ -123,15 +154,21 @@ class WorkspaceMixin:
             return
         self._reload_requested = False
         reason = self._reload_requested_reason
+        followup = self._reload_requested_followup
         self._reload_requested_reason = ""
+        self._reload_requested_followup = ""
         # 在任务真正跑起来前先占住空闲闸：否则 submit 可能抢在 reload 前
         # 开下一轮，和重建 agent / 关闭 MCP 并发。
         self._reloading = True
         self._set_busy(True)
         self._set_activity("Reloading…")
-        self._reload_task = asyncio.create_task(self._run_requested_reload(reason))
+        self._reload_task = asyncio.create_task(
+            self._run_requested_reload(reason, followup)
+        )
 
-    async def _run_requested_reload(self, reason: str) -> None:
+    async def _run_requested_reload(
+        self, reason: str, followup: str = ""
+    ) -> None:
         self._set_busy(True)
         self._set_activity("Reloading…")
         result: dict[str, Any] | None = None
@@ -165,8 +202,38 @@ class WorkspaceMixin:
             if reason:
                 text += f" · {reason[:80]}"
             self._notice(text, title="Reloaded", timeout=4)
+            if followup and not self._closed:
+                await self._continue_after_reload(followup, result)
         if self._reload_requested and not self._closed:
             self._maybe_run_requested_reload()
+
+    async def _continue_after_reload(
+        self, followup: str, result: dict[str, Any]
+    ) -> None:
+        """重载成功后自动开一轮验证，省得用户再发一条消息。"""
+        failed = result.get("mcp_failed") or []
+        status = (
+            f"{result.get('mcp_servers', 0)} MCP server(s), "
+            f"model {result.get('model', '?')}"
+        )
+        if failed:
+            status += f"; failed MCP servers: {', '.join(str(x) for x in failed)}"
+        prompt = (
+            f"Runtime was reloaded automatically ({status}).\n\n"
+            f"Follow-up: {followup}"
+        )
+        try:
+            await self.submit(
+                prompt,
+                display=f"↻ 重载后自动验证：{followup}",
+            )
+        except SessionError as exc:
+            self._notice(
+                f"Auto follow-up skipped: {exc}",
+                title="Reload",
+                severity="warning",
+                timeout=6,
+            )
 
     async def reload(self) -> dict[str, Any]:
         current = asyncio.current_task()
