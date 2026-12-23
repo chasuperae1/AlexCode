@@ -202,26 +202,25 @@ class CoreMixin(BootMixin):
 
     def _save_history(self) -> None:
         """保存完整显示历史：重启后 shell 卡、步骤摘要不会只剩问答。"""
+        from alex.core.fsutil import atomic_write_text
+
         try:
             path = self._history_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
             items = []
             for kind, text in self.history[-400:]:
                 if len(text) > 20000:
                     text = text[:20000] + "…"
                 items.append([kind, text])
-            tmp = path.with_suffix(".tmp")
             # base 记下这一段在全局历史里的起点：检查点用的是全局下标，
             # 重启后要能继续对上，不能因为只留 400 条就整体错位。
             base = self._history_base + max(0, len(self.history) - len(items))
-            tmp.write_text(
+            atomic_write_text(
+                path,
                 json.dumps(
                     {"version": 2, "history": items, "base": base},
                     ensure_ascii=False,
                 ),
-                encoding="utf-8",
             )
-            tmp.replace(path)
         except OSError:  # 历史落盘失败不阻断对话
             pass
 
@@ -539,29 +538,19 @@ class CoreMixin(BootMixin):
 
     def _on_subagent_event(self, kind: str, data: dict[str, Any]) -> None:
         """接收子代理生命周期/流式事件：维护注册表、历史并广播给界面。"""
+        from alex.core.subagent_events import (
+            apply_subagent_delta,
+            apply_subagent_end,
+            apply_subagent_tool,
+            new_subagent_record,
+        )
+
         subagent_id = str(data.get("id") or "")
         if not subagent_id:
             return
         record = self._subagents.get(subagent_id)
         if kind == "subagent_start":
-            record = {
-                "id": subagent_id,
-                "label": str(data.get("label") or "Subagent"),
-                "description": str(data.get("description") or ""),
-                "model": str(data.get("model") or ""),
-                "prompt": str(data.get("prompt") or ""),
-                "started_at": float(data.get("started_at") or 0.0),
-                "status": "running",
-                "elapsed": 0.0,
-                "steps": 0,
-                "text": "",
-                "thinking": "",
-                "transcript": [],
-                "waiting": False,
-                "waiting_tool": "",
-                "result": "",
-                "error": "",
-            }
+            record = new_subagent_record(subagent_id, data)
             self._subagents[subagent_id] = record
             entry = self._subagent_entry(record)
             self.history.append(
@@ -571,93 +560,24 @@ class CoreMixin(BootMixin):
             self.emit(kind, {**data, **record_payload("subagent", entry)})
             return
         if record is None:
-            record = self._subagents[subagent_id] = {
-                "id": subagent_id,
-                "label": str(data.get("label") or "Subagent"),
-                "description": "",
-                "model": "",
-                "started_at": 0.0,
-                "status": "running",
-                "elapsed": 0.0,
-                "steps": 0,
-                "text": "",
-                "thinking": "",
-                "transcript": [],
-                "waiting": False,
-                "waiting_tool": "",
-                "result": "",
-                "error": "",
-            }
+            record = self._subagents[subagent_id] = new_subagent_record(
+                subagent_id, data
+            )
         if kind == "subagent_delta":
-            channel = str(data.get("channel") or "text")
-            delta = str(data.get("delta") or "")
-            if channel == "thinking":
-                record["thinking"] = str(record.get("thinking") or "") + delta
-                self._append_subagent_transcript(
-                    record, {"kind": "think", "delta": delta}
-                )
-            else:
-                record["text"] = str(record.get("text") or "") + delta
-                self._append_subagent_transcript(
-                    record, {"kind": "text", "delta": delta}
-                )
+            self._append_subagent_transcript(
+                record, apply_subagent_delta(record, data)
+            )
             self.emit(kind, data)
             return
         if kind == "subagent_tool":
-            if str(data.get("phase") or "") == "start":
-                record["steps"] = int(record.get("steps") or 0) + 1
             self._append_subagent_transcript(
-                record,
-                {
-                    "kind": "tool",
-                    "call_id": str(data.get("call_id") or ""),
-                    "name": str(data.get("name") or "Tool"),
-                    "phase": str(data.get("phase") or ""),
-                    "state": str(data.get("state") or ""),
-                    "elapsed": float(data.get("elapsed") or 0.0),
-                    # 下面几项可选：旧快照没有就留空，界面按普通工具行降级
-                    "ok": bool(data.get("ok", True)),
-                    "command": str(data.get("command") or ""),
-                    "cwd": str(data.get("cwd") or ""),
-                    "stdout": str(data.get("stdout") or ""),
-                    "exit_code": data.get("exit_code"),
-                    "line_count": int(data.get("line_count") or 0),
-                    "diff": str(data.get("diff") or ""),
-                    "path": str(data.get("path") or ""),
-                    "error": str(data.get("error") or ""),
-                    # 文件类工具的目标与整行文案：子页据此画出「读了什么」
-                    "target": str(data.get("target") or ""),
-                    "text": str(data.get("text") or ""),
-                },
+                record, apply_subagent_tool(record, data)
             )
             self.emit(kind, data)
             return
         if kind == "subagent_end":
-            state = str(data.get("state") or "completed")
-            record.update(
-                {
-                    "status": state,
-                    "elapsed": float(
-                        data.get("seconds") or record.get("elapsed") or 0.0
-                    ),
-                    "steps": int(
-                        data.get("steps") or record.get("steps") or 0
-                    ),
-                    "waiting": False,
-                    "waiting_tool": "",
-                    "result": str(data.get("result") or ""),
-                    "error": str(data.get("error") or ""),
-                }
-            )
             self._append_subagent_transcript(
-                record,
-                {
-                    "kind": "end",
-                    "status": state,
-                    "seconds": float(data.get("seconds") or 0.0),
-                    "steps": int(data.get("steps") or 0),
-                    "error": str(data.get("error") or ""),
-                },
+                record, apply_subagent_end(record, data)
             )
             entry = self._subagent_entry(record)
             self._save_subagent_entry(subagent_id, entry)
@@ -676,23 +596,11 @@ class CoreMixin(BootMixin):
             return
         record = self._subagents.get(subagent_id)
         if record is None:
-            record = self._subagents[subagent_id] = {
-                "id": subagent_id,
-                "label": label or "Subagent",
-                "description": "",
-                "model": "",
-                "started_at": 0.0,
-                "status": "running",
-                "elapsed": 0.0,
-                "steps": 0,
-                "text": "",
-                "thinking": "",
-                "transcript": [],
-                "waiting": False,
-                "waiting_tool": "",
-                "result": "",
-                "error": "",
-            }
+            from alex.core.subagent_events import new_subagent_record
+
+            record = self._subagents[subagent_id] = new_subagent_record(
+                subagent_id, {"label": label or "Subagent"}
+            )
         record["waiting"] = bool(waiting)
         record["waiting_tool"] = str(tool or "") if waiting else ""
         self._save_subagent_entry(subagent_id, self._subagent_entry(record))

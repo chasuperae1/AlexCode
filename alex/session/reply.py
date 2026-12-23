@@ -19,7 +19,10 @@ from alex.core.retry import delay_for, policy_from_config
 from alex.core.snapshots import Checkpoint, checkpoint_index, now_label
 from alex.core.tool_output import (
     FILE_TOOLS,
+    SHELL_PREVIEW_LINES,
     parse_args,
+    result_text,
+    shell_summary,
     tool_summary,
     tool_text,
 )
@@ -31,8 +34,8 @@ from alex.session.common import (
     record_payload,
 )
 
-# shell 结果进 history 的只有首尾各这么多行，其余落盘到数据根的 shell/<id>.txt
-_SHELL_PREVIEW_LINES = 30
+# shell 结果进 history 的只有首尾各这么多行（见 tool_output.shell_summary），
+# 其余落盘到数据根的 shell/<id>.txt
 _SHELL_OFFLOAD_CHARS = 2000
 _SHELL_RETENTION_DAYS = 7
 # 逐条 Edit/Write diff 跟着 record 进 history（单条 20000 字上限），超长先在
@@ -833,50 +836,7 @@ class ReplyMixin:
     def _tool_result_text(self, tool_call_id: str) -> str:
         """从 agent context 的 tool_result block 取 stdout/stderr 正文。"""
         context = getattr(getattr(self.agent, "state", None), "context", None) or []
-        for message in reversed(context[-8:]):
-            content = getattr(message, "content", None)
-            if not isinstance(content, list):
-                continue
-            for block in content:
-                block_id = (
-                    block.get("id")
-                    if isinstance(block, dict)
-                    else getattr(block, "id", None)
-                )
-                block_type = (
-                    block.get("type")
-                    if isinstance(block, dict)
-                    else getattr(block, "type", "")
-                )
-                if str(block_id or "") != str(tool_call_id) or block_type != "tool_result":
-                    continue
-                output = (
-                    block.get("output")
-                    if isinstance(block, dict)
-                    else getattr(block, "output", "")
-                )
-                return self._block_text(output)[:30000]
-        return ""
-
-    @classmethod
-    def _block_text(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        if isinstance(value, str):
-            return value
-        if isinstance(value, (list, tuple)):
-            return "\n".join(
-                part for item in value if (part := cls._block_text(item)).strip()
-            )
-        if isinstance(value, dict):
-            for key in ("text", "content", "output"):
-                if key in value:
-                    return cls._block_text(value[key])
-            return ""
-        text = getattr(value, "text", None)
-        if text is not None:
-            return str(text)
-        return str(value)
+        return result_text(context, tool_call_id)
 
     @staticmethod
     def _shell_stats(
@@ -887,38 +847,17 @@ class ReplyMixin:
         """shell 结果只留首尾各 30 行，全文落到 <数据根>/shell/<id>.txt 按需读。
 
         整段 stdout 进 history 的代价是翻倍的：留一份在内存、json 再写一遍、
-        事件日志再抄一遍，2 万字符一次调用就够把长会话撑住。
+        事件日志再抄一遍，2 万字符一次调用就够把长会话撑住。预览与退出码
+        解析和子代理共用 ``tool_output.shell_summary``，这里只补落盘路径。
         """
+        stats = shell_summary(text, ok)
         clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-        lines = [line for line in clean.splitlines() if line.strip()]
-        exit_code: int | None = None
-        for line in lines[-4:]:
-            match = re.search(
-                r"(?:exit code|exit)\s*\]?\s*[:=]?\s*(-?\d+)", line, re.I
-            )
-            if match:
-                exit_code = int(match.group(1))
-                break
-        if exit_code is None:
-            exit_code = 0 if ok else 1
-        hidden = len(lines) > _SHELL_PREVIEW_LINES * 2
-        preview = clean
-        if hidden:
-            skipped = len(lines) - _SHELL_PREVIEW_LINES * 2
-            preview = "\n".join(
-                lines[:_SHELL_PREVIEW_LINES]
-                + [f"… ({skipped} lines hidden) …"]
-                + lines[-_SHELL_PREVIEW_LINES:]
-            )
+        hidden = stats["line_count"] > SHELL_PREVIEW_LINES * 2
         output_path = ""
         if clean and (hidden or len(clean) > _SHELL_OFFLOAD_CHARS):
             output_path = ReplyMixin._write_shell_output(tool_call_id, clean)
-        return {
-            "stdout": preview,
-            "line_count": len(lines),
-            "exit_code": exit_code,
-            "output_path": output_path,
-        }
+        stats["output_path"] = output_path
+        return stats
 
     @staticmethod
     def _write_shell_output(tool_call_id: str, text: str) -> str:

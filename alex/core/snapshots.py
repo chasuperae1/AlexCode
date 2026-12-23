@@ -252,14 +252,13 @@ class SnapshotStore:
         return protected
 
     def _save_protected(self) -> None:
+        from alex.core.fsutil import atomic_write_text
+
         try:
-            self._git_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self._protected_file.with_suffix(".tmp")
-            tmp.write_text(
+            atomic_write_text(
+                self._protected_file,
                 json.dumps(self._protected, ensure_ascii=True),
-                encoding="utf-8",
             )
-            tmp.replace(self._protected_file)
         except OSError:  # 保护清单写盘失败不阻断快照/恢复
             pass
 
@@ -651,18 +650,17 @@ class SnapshotStore:
     def save_checkpoints(self, checkpoints: list[Checkpoint] | None = None) -> None:
         if checkpoints is not None:
             self.checkpoints = checkpoints
+        from alex.core.fsutil import atomic_write_text
+
         try:
-            self._git_dir.mkdir(parents=True, exist_ok=True)
             payload = {
                 "workspace": str(self.workspace),
                 "checkpoints": [item.to_dict() for item in self.checkpoints],
             }
-            tmp = self._checkpoint_file.with_suffix(".tmp")
-            tmp.write_text(
+            atomic_write_text(
+                self._checkpoint_file,
                 json.dumps(payload, ensure_ascii=False),
-                encoding="utf-8",
             )
-            tmp.replace(self._checkpoint_file)
         except OSError:  # 快照落盘失败不阻断本轮对话
             pass
 

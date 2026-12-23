@@ -213,7 +213,6 @@ class InfoMixin:
         entries: list[dict[str, Any]] = []
         for heading, block in split_blocks(text)[1]:
             lines = block.splitlines()[1:]
-            content = "\n".join(lines).strip()
             match = re.search(r"(\d{4}-\d{2}-\d{2})", heading)
             title = re.sub(
                 r"[（(][^）)]*\d{4}-\d{2}-\d{2}[^）)]*[)）]\s*$", "", heading

@@ -473,16 +473,10 @@ class SecretStore:
         return data
 
     def _write(self, data: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        from alex.core.fsutil import atomic_write_text
+
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        # 临时文件名带 pid：两个标签同时写不会踩同一个 .tmp。
-        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:  # Windows 上没有 POSIX 权限位
-            pass
-        tmp.replace(self._path)
+        atomic_write_text(self._path, text, mode=0o600)
         self._cache = data
         self._stamp = self._stamp_of()
         self._plain.clear()

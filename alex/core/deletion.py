@@ -19,7 +19,6 @@ import os
 import shutil
 import stat
 import sys
-import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -271,20 +270,9 @@ def delete_skill(
 
 def _atomic_write(path: Path, text: str) -> None:
     """临时文件 + 替换，避免写一半把整份记忆弄坏。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        os.replace(temp, path)
-    except BaseException:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-        raise
+    from alex.core.fsutil import atomic_write_text
+
+    atomic_write_text(path, text, newline="\n")
 
 
 def digest(text: str) -> str:

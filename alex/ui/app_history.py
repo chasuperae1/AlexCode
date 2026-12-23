@@ -27,6 +27,15 @@ from alex.ui.cards import ShellPermissionCard
 from alex.ui.widgets import InlineDiffCard, ToolDiffCard
 
 
+def _json_dict(content: str) -> dict | None:
+    """解析历史记录里的 JSON 对象；损坏或不是对象时返回 None。"""
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _parse_skill_record(text: str) -> tuple[str, float] | None:
     """把 ``Skill <name> done · 1.2s`` 拆成技能名与耗时。"""
     if not text.startswith("Skill "):
@@ -489,9 +498,9 @@ class HistoryMixin:
 
     def _start_page_backfill(self, build: "_HistoryBuild") -> None:
         """分批挂上的页也要补上 diff / 工具卡的延迟回填。"""
-        for exchange_id, diff_card in build.inline_diffs:
+        for exchange_id, inline_card in build.inline_diffs:
             self.run_worker(
-                self._load_inline_diff(exchange_id, diff_card),
+                self._load_inline_diff(exchange_id, inline_card),
                 exclusive=False,
             )
         for exchange_id, tool_card in build.tool_cards:
@@ -692,7 +701,6 @@ class HistoryMixin:
 
     def _history_hint(self, direction: str, start: int, end: int) -> None:
         """换页落点的一行说明：说清接在哪儿。浮层提示，不占正文的行。"""
-        offset = self.view.history_offset
         count = max(1, end - start)
         label = self._record_label(start)
         if direction == "earlier":
@@ -1312,11 +1320,8 @@ class HistoryMixin:
         self, build: _HistoryBuild, content: str
     ) -> None:
         """子代理内联行：重建（换主题/重连）后仍能点击进入子会话。"""
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
-            return
-        if not isinstance(data, dict):
+        data = _json_dict(content)
+        if data is None:
             return
         subagent_id = str(data.get("id") or "")
         record = self._subagents.get(subagent_id) if subagent_id else None
@@ -1329,42 +1334,9 @@ class HistoryMixin:
         if subagent_id:
             self._subagent_rows[subagent_id] = row
 
-    def _history_shell_card_entry(
-        self, build: _HistoryBuild, content: str
-    ) -> None:
-        """shell 记录：简洁模式并入步骤摘要；开发者模式还原完整卡片。"""
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        request_id = str(data.get("request_id") or "")
-        if request_id and request_id == build.skip_shell_request:
-            return
-        if build.concise:
-            build.pending.append(("shell_card", content))
-            return
-        existing = build.shell_cards.get(request_id) if request_id else None
-        if existing is not None:
-            # 同一次确认可能既有会话侧记录、又有本地即时记录：只保留后到的状态
-            existing._payload.update(data)
-            state = str(data.get("state") or "done")
-            if state not in {"allowed", "denied", "done", "failed"}:
-                state = "done"
-            existing.set_state(state)
-            existing.set_output(
-                str(data.get("stdout") or ""),
-                exit_code=int(data.get("exit_code", 0) or 0),
-                failed=state == "failed",
-                path=str(data.get("output_path") or ""),
-                line_count=int(data.get("line_count", 0) or 0),
-            )
-            return
-        payload = dict(data)
-        payload["readonly"] = True
-        card = ShellPermissionCard(payload, build.theme, lambda _choice: None)
-        card.can_focus = False
+    @staticmethod
+    def _apply_history_shell_state(card, data: dict) -> None:
+        """把历史 shell 记录的状态与输出同步到卡片（新建与复用共用）。"""
         state = str(data.get("state") or "done")
         if state not in {"allowed", "denied", "done", "failed"}:
             state = "done"
@@ -1376,6 +1348,31 @@ class HistoryMixin:
             path=str(data.get("output_path") or ""),
             line_count=int(data.get("line_count", 0) or 0),
         )
+
+    def _history_shell_card_entry(
+        self, build: _HistoryBuild, content: str
+    ) -> None:
+        """shell 记录：简洁模式并入步骤摘要；开发者模式还原完整卡片。"""
+        data = _json_dict(content)
+        if data is None:
+            return
+        request_id = str(data.get("request_id") or "")
+        if request_id and request_id == build.skip_shell_request:
+            return
+        if build.concise:
+            build.pending.append(("shell_card", content))
+            return
+        existing = build.shell_cards.get(request_id) if request_id else None
+        if existing is not None:
+            # 同一次确认可能既有会话侧记录、又有本地即时记录：只保留后到的状态
+            existing._payload.update(data)
+            self._apply_history_shell_state(existing, data)
+            return
+        payload = dict(data)
+        payload["readonly"] = True
+        card = ShellPermissionCard(payload, build.theme, lambda _choice: None)
+        card.can_focus = False
+        self._apply_history_shell_state(card, data)
         build.widgets.append(card)
         if request_id:
             build.shell_cards[request_id] = card
@@ -1391,11 +1388,8 @@ class HistoryMixin:
         if build.concise:
             # 简洁模式只有一张步骤汇总卡，不按逐条记录挂 diff 卡
             return
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
-            return
-        if not isinstance(data, dict):
+        data = _json_dict(content)
+        if data is None:
             return
         diff_text = str(data.get("diff") or "")
         if not diff_text:
@@ -1414,11 +1408,8 @@ class HistoryMixin:
         self, build: _HistoryBuild, content: str
     ) -> None:
         """压缩提示卡：和实时挂载的排版保持同一份。"""
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
-            return
-        if not isinstance(data, dict):
+        data = _json_dict(content)
+        if data is None:
             return
         build.widgets.append(
             self._compaction_widget(
@@ -1451,11 +1442,10 @@ class HistoryMixin:
         if build.concise:
             # 简洁模式的 Changes 行由 checkpoint 汇总卡承载
             return
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
+        data = _json_dict(content)
+        if data is None:
             return
-        raw = data.get("checkpoint") if isinstance(data, dict) else None
+        raw = data.get("checkpoint")
         if not isinstance(raw, dict):
             return
         try:
@@ -1745,9 +1735,9 @@ class HistoryMixin:
         # 一次性挂载所有控件，避免逐个 mount 触发 N 次布局重排
         if build.widgets:
             body.mount_all(build.widgets, before=before)
-        for exchange_id, diff_card in build.inline_diffs:
+        for exchange_id, inline_card in build.inline_diffs:
             self.run_worker(
-                self._load_inline_diff(exchange_id, diff_card),
+                self._load_inline_diff(exchange_id, inline_card),
                 exclusive=False,
             )
         for exchange_id, tool_card in build.tool_cards:

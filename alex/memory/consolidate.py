@@ -246,7 +246,6 @@ class ConsolidateMixin:
             return ""
 
     def _write_memory(self, content: str) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._memory_file.with_suffix(".tmp")
-        tmp.write_text(content + "\n", encoding="utf-8")
-        tmp.replace(self._memory_file)
+        from alex.core.fsutil import atomic_write_text
+
+        atomic_write_text(self._memory_file, content + "\n", newline="\n")

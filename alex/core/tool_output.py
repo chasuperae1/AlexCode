@@ -35,7 +35,11 @@ def block_text(value: Any) -> str:
         for key in ("text", "content", "output"):
             if key in value:
                 return block_text(value[key])
-    return ""
+        return ""
+    text = getattr(value, "text", None)
+    if text is not None:
+        return str(text)
+    return str(value)
 
 
 def result_text(context: Any, tool_call_id: str) -> str:

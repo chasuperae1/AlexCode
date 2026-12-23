@@ -41,7 +41,6 @@ from agentscope.tool._response import ToolResultState
 
 from alex.config import (
     CONFIG,
-    ROOT,
     data_path,
     iteration_limit,
     subagent_model_cfg,
@@ -500,7 +499,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
             )
 
         def handle(event: Any) -> None:
-            nonlocal steps
+            nonlocal steps, final_text
             if isinstance(event, TextBlockDeltaEvent):
                 text_parts.append(event.delta)
                 coalescer.add("text", event.delta)

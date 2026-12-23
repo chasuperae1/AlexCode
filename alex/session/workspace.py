@@ -379,18 +379,26 @@ class WorkspaceMixin:
         await self._update_meta()
         return {"id": item["id"], "label": item["label"]}
 
-    async def model_catalog(self) -> list[dict[str, Any]]:
-        """给 /model 弹窗使用的模型与思考档位。"""
-        current_name = CONFIG["model"]["name"]
+    def _catalog_model_items(
+        self,
+        current_cfg: dict[str, Any] | None,
+        current_name: str,
+        *,
+        saved_for_current: bool,
+    ) -> list[dict[str, Any]]:
+        """按 ``model_profiles`` 生成弹窗条目，主模型与子代理模型共用。"""
         saved = CONFIG.get("reasoning_choices", {}) or {}
         items: list[dict[str, Any]] = []
         for profile in CONFIG.get("model_profiles", []):
             name = str(profile.get("name", ""))
             if not name:
                 continue
-            is_current = name == current_name
-            cfg = CONFIG["model"] if is_current else profile
-            preferred = None if is_current else saved.get(name)
+            is_current = bool(current_name) and name == current_name
+            cfg = current_cfg if is_current and current_cfg is not None else profile
+            if is_current and not saved_for_current:
+                preferred = None
+            else:
+                preferred = saved.get(name)
             items.append(
                 {
                     "name": name,
@@ -401,6 +409,47 @@ class WorkspaceMixin:
             )
         return items
 
+    def _resolve_switch_profile(
+        self, name: str, reasoning_level: str | None
+    ) -> tuple[dict[str, Any], str | None]:
+        """校验目标模型与思考档位，返回深拷贝的 profile 和解析后的档位。"""
+        profiles = {p["name"]: p for p in CONFIG.get("model_profiles", [])}
+        if name not in profiles:
+            raise SessionError(
+                "not_ready",
+                f"Unknown model {name}; available: {', '.join(profiles) or 'none'}",
+            )
+        # 深拷贝，避免把 current 写回 model_profiles
+        profile = json.loads(json.dumps(profiles[name]))
+        profile.setdefault("vision", False)
+        levels = reasoning.levels_of(profile)
+        if reasoning_level is not None and reasoning_level not in levels:
+            raise SessionError(
+                "not_ready",
+                f"Unknown reasoning level {reasoning_level} for {name}; "
+                f"available: {', '.join(levels) or 'none'}",
+            )
+        saved = CONFIG.get("reasoning_choices", {}) or {}
+        level = reasoning.resolve_level(
+            profile, reasoning_level or saved.get(name)
+        )
+        return profile, level
+
+    def _adopt_model_runtime(self, model, backend, agent, toolkit) -> None:
+        """装配成功后一次性换上新的运行时组件。"""
+        self._model = model
+        self._backend = backend
+        self.agent = agent
+        self.toolkit = toolkit
+        self._stats_epoch += 1
+
+    async def model_catalog(self) -> list[dict[str, Any]]:
+        """给 /model 弹窗使用的模型与思考档位。"""
+        current_name = str(CONFIG["model"]["name"])
+        return self._catalog_model_items(
+            CONFIG["model"], current_name, saved_for_current=False
+        )
+
     async def subagent_model_catalog(self) -> dict[str, Any]:
         """给 ``/submodel`` 弹窗：可选模型，外加“空调 = 继承主模型”那档。
 
@@ -409,27 +458,13 @@ class WorkspaceMixin:
         """
         current = CONFIG.get("subagent_model")
         current_cfg = current if isinstance(current, dict) and current else None
-        current_name = str((current_cfg or {}).get("name") or "")
-        saved = CONFIG.get("reasoning_choices", {}) or {}
-        items: list[dict[str, Any]] = []
-        for profile in CONFIG.get("model_profiles", []):
-            name = str(profile.get("name", ""))
-            if not name:
-                continue
-            is_current = bool(current_name) and name == current_name
-            cfg = current_cfg if is_current else profile
-            items.append(
-                {
-                    "name": name,
-                    "current": is_current,
-                    "levels": list(reasoning.levels_of(cfg)),
-                    "level": reasoning.resolve_level(cfg, saved.get(name)),
-                }
-            )
+        current_name = str(current_cfg.get("name") or "") if current_cfg else ""
         return {
             "inherited": current_cfg is None,
             "main": str(CONFIG["model"].get("name") or ""),
-            "items": items,
+            "items": self._catalog_model_items(
+                current_cfg, current_name, saved_for_current=True
+            ),
         }
 
     async def switch_subagent_model(
@@ -446,29 +481,10 @@ class WorkspaceMixin:
             "none",
             "",
         }
-        profiles = {p["name"]: p for p in CONFIG.get("model_profiles", [])}
         target_name = "" if inherit else str(name).strip()
-        if not inherit and target_name not in profiles:
-            raise SessionError(
-                "not_ready",
-                f"Unknown model {target_name}; available: "
-                f"{', '.join(profiles) or 'none'}",
-            )
-        saved = CONFIG.get("reasoning_choices", {}) or {}
         level: str | None = None
         if not inherit:
-            profile = json.loads(json.dumps(profiles[target_name]))
-            profile.setdefault("vision", False)
-            levels = reasoning.levels_of(profile)
-            if reasoning_level is not None and reasoning_level not in levels:
-                raise SessionError(
-                    "not_ready",
-                    f"Unknown reasoning level {reasoning_level} for "
-                    f"{target_name}; available: {', '.join(levels) or 'none'}",
-                )
-            level = reasoning.resolve_level(
-                profile, reasoning_level or saved.get(target_name)
-            )
+            _, level = self._resolve_switch_profile(target_name, reasoning_level)
         current = CONFIG.get("subagent_model")
         current_cfg = current if isinstance(current, dict) and current else None
         if inherit and current_cfg is None:
@@ -526,11 +542,7 @@ class WorkspaceMixin:
         except BaseException:
             rollback()
             raise
-        self._model = model
-        self._backend = backend
-        self.agent = agent
-        self.toolkit = toolkit
-        self._stats_epoch += 1
+        self._adopt_model_runtime(model, backend, agent, toolkit)
         try:
             await self._update_meta()
             refreshed = True
@@ -551,26 +563,7 @@ class WorkspaceMixin:
     async def switch_model(
         self, name: str, reasoning_level: str | None = None
     ) -> dict[str, Any]:
-        profiles = {p["name"]: p for p in CONFIG.get("model_profiles", [])}
-        if name not in profiles:
-            raise SessionError(
-                "not_ready",
-                f"Unknown model {name}; available: {', '.join(profiles) or 'none'}",
-            )
-        # 深拷贝，避免把 current 写回 model_profiles
-        profile = json.loads(json.dumps(profiles[name]))
-        profile.setdefault("vision", False)
-        levels = reasoning.levels_of(profile)
-        if reasoning_level is not None and reasoning_level not in levels:
-            raise SessionError(
-                "not_ready",
-                f"Unknown reasoning level {reasoning_level} for {name}; "
-                f"available: {', '.join(levels) or 'none'}",
-            )
-        saved = CONFIG.get("reasoning_choices", {}) or {}
-        level = reasoning.resolve_level(
-            profile, reasoning_level or saved.get(name)
-        )
+        profile, level = self._resolve_switch_profile(name, reasoning_level)
         if name == CONFIG["model"]["name"]:
             current = reasoning.current_level(CONFIG["model"])
             if reasoning_level is None or reasoning_level == current:
@@ -615,11 +608,7 @@ class WorkspaceMixin:
         except BaseException:
             rollback()
             raise
-        self._model = model
-        self._backend = backend
-        self.agent = agent
-        self.toolkit = toolkit
-        self._stats_epoch += 1
+        self._adopt_model_runtime(model, backend, agent, toolkit)
         try:
             await self._update_meta()
             refreshed = True

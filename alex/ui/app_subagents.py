@@ -9,6 +9,13 @@ from rich.text import Text
 from textual.containers import Vertical
 
 from alex.core.tool_output import merge_tool_item
+from alex.core.subagent_events import (
+    apply_subagent_delta,
+    apply_subagent_end,
+    apply_subagent_start,
+    apply_subagent_tool,
+    new_subagent_record,
+)
 from alex.ui.activity import (
     SubagentNotice,
     SubagentRow,
@@ -44,27 +51,10 @@ class SubagentMixin:
             self._clear_finished_subagents()
         record = self._subagents.get(subagent_id)
         if record is None:
-            record = {"id": subagent_id, "transcript": []}
+            record = new_subagent_record(subagent_id, data)
             self._subagents[subagent_id] = record
-        record.update(
-            {
-                "label": str(data.get("label") or "Subagent"),
-                "description": str(data.get("description") or ""),
-                "model": str(data.get("model") or ""),
-                "prompt": str(data.get("prompt") or ""),
-                "started_at": float(data.get("started_at") or 0.0),
-                "status": "running",
-                "elapsed": 0.0,
-                "steps": 0,
-                "waiting": False,
-                "waiting_tool": "",
-                "result": "",
-                "error": "",
-                "text": "",
-                "thinking": "",
-            }
-        )
-        record.setdefault("transcript", [])
+        else:
+            apply_subagent_start(record, data)
         self._subagent_done_at = None
         self._mount_subagent_row(record)
         self._refresh_subagent_chip()
@@ -76,14 +66,7 @@ class SubagentMixin:
         record = self._subagents.get(subagent_id)
         if record is None:
             return
-        channel = str(data.get("channel") or "text")
-        delta = str(data.get("delta") or "")
-        if channel == "thinking":
-            record["thinking"] = str(record.get("thinking") or "") + delta
-            self._append_transcript(record, {"kind": "think", "delta": delta})
-        else:
-            record["text"] = str(record.get("text") or "") + delta
-            self._append_transcript(record, {"kind": "text", "delta": delta})
+        self._append_transcript(record, apply_subagent_delta(record, data))
         self._refresh_subagent_screen(subagent_id)
 
     def _on_subagent_tool(self, data: dict) -> None:
@@ -91,33 +74,7 @@ class SubagentMixin:
         record = self._subagents.get(subagent_id)
         if record is None:
             return
-        if str(data.get("phase") or "") == "start":
-            record["steps"] = int(record.get("steps") or 0) + 1
-        state = str(data.get("state") or "")
-        self._append_transcript(
-            record,
-            {
-                "kind": "tool",
-                "call_id": str(data.get("call_id") or ""),
-                "name": str(data.get("name") or "Tool"),
-                "phase": str(data.get("phase") or ""),
-                "state": state,
-                "elapsed": float(data.get("elapsed") or 0.0),
-                # 可选字段：老快照没有，子页按普通工具行降级
-                "ok": bool(data.get("ok", state == "success")),
-                "command": str(data.get("command") or ""),
-                "cwd": str(data.get("cwd") or ""),
-                "stdout": str(data.get("stdout") or ""),
-                "exit_code": data.get("exit_code"),
-                "line_count": int(data.get("line_count") or 0),
-                "diff": str(data.get("diff") or ""),
-                "path": str(data.get("path") or ""),
-                "error": str(data.get("error") or ""),
-                # 文件类工具的目标与整行文案：子页据此画出「读了什么」
-                "target": str(data.get("target") or ""),
-                "text": str(data.get("text") or ""),
-            },
-        )
+        self._append_transcript(record, apply_subagent_tool(record, data))
         self._refresh_subagent_board()
         self._refresh_subagent_screen(subagent_id)
 
@@ -126,30 +83,7 @@ class SubagentMixin:
         record = self._subagents.get(subagent_id)
         if record is None:
             return
-        state = str(data.get("state") or "completed")
-        record.update(
-            {
-                "status": state,
-                "elapsed": float(
-                    data.get("seconds") or record.get("elapsed") or 0.0
-                ),
-                "steps": int(data.get("steps") or record.get("steps") or 0),
-                "waiting": False,
-                "waiting_tool": "",
-                "result": str(data.get("result") or ""),
-                "error": str(data.get("error") or ""),
-            }
-        )
-        self._append_transcript(
-            record,
-            {
-                "kind": "end",
-                "status": state,
-                "seconds": float(data.get("seconds") or 0.0),
-                "steps": int(data.get("steps") or 0),
-                "error": str(data.get("error") or ""),
-            },
-        )
+        self._append_transcript(record, apply_subagent_end(record, data))
         self._update_subagent_row(record)
         self._drop_subagent_notice(subagent_id)
         if any(

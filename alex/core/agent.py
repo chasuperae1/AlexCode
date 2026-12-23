@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 from collections.abc import Awaitable, Callable
@@ -33,6 +32,7 @@ from agentscope.tool import (
 )
 
 from alex.memory import DailyMemoryMiddleware
+from alex.core.secrets import UseApproval, set_use_approval
 
 from alex.config import (
     CONFIG,
@@ -268,73 +268,14 @@ def load_state() -> tuple[AgentState, bool]:
 
 
 def save_state(state: AgentState) -> None:
-    path = project_path("session_file")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(state.model_dump_json(), encoding="utf-8")
-    tmp.replace(path)
+    from alex.core.fsutil import atomic_write_text
+
+    atomic_write_text(project_path("session_file"), state.model_dump_json())
 
 
-async def build_agent(
-    model,
-    backend,
-    mcps,
-    gate: PermissionGate | None = None,
-    ask: AskCallback | None = None,
-    takeover: TakeoverCallback | None = None,
-    secret: SecretCallback | None = None,
-    secret_use: UseApproval | None = None,
-    on_compacting: Callable[[bool], Awaitable[None]] | None = None,
-    on_compacted: (
-        Callable[[str, int | None, int | None], Awaitable[None]] | None
-    ) = None,
-    on_subagent_event: Callable[[str, dict], None] | None = None,
-    on_continue: Callable[[int, int, list[str]], None] | None = None,
-    request_reload: ReloadCallback | None = None,
-    subagent_model=None,
-) -> tuple[Agent, Toolkit, bool]:
-    state, restored = load_state()
-    state.permission_context.mode = resolve_permission_mode(
-        CONFIG.get("permission_mode", "accept")
-    )
-    gate = gate or PermissionGate()
-    toolkit = build_toolkit(backend, mcps)
-    # 并行子代理：同一轮多次调用由框架并发执行，角色由 prompt 定义。
-    # ``subagent_model`` 为 None 时子代理直接用主模型（没单独配就是继承）。
-    await toolkit.add_tool(
-        Subagent(
-            model=subagent_model or model,
-            backend=backend,
-            gate=gate,
-            toolkit=toolkit,
-            on_event=on_subagent_event,
-        )
-    )
-    # Code Mode：一次 Execute 里用 Python 脚本按顺序/并行编排多个工具（含 MCP），
-    # 中间结果留在脚本里，只把最终返回值交回模型；嵌套调用逐次过权限检查。
-    await toolkit.add_tool(
-        Execute(toolkit=toolkit, gate=gate, agent_name="Alex")
-    )
-    # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
-    await toolkit.add_tool(AskUser(ask=ask))
-    # 本机凭据：用户自己填，模型只拿 {{secret:NAME}} 句柄。放在接管之前注册，
-    # 顺序上也表达“凭据优先、接管兜底”的默认倾向。
-    from alex.core.secrets import UseApproval, set_use_approval
-
-    set_use_approval(secret_use)
-    await toolkit.add_tool(RequestSecret(secret=secret))
-    await toolkit.add_tool(ListSecrets())
-    # 人工接管：验证码 / 一次性码 / 支付确认 / 必须真人点击的那一步
-    await toolkit.add_tool(RequestTakeover(takeover=takeover))
-    # 配置重载：AI 写完技能 / MCP / 配置后登记，等本轮回复真正结束再重建运行时
-    await toolkit.add_tool(RequestReload(request=request_reload))
-    workspace = workspace_path(create=True)
-    memory = memory_root()
-
-    # 前缀区按「跨会话共享度」排：越稳的越靠前，用户会改的越靠后。工作区与记忆
-    # 目录属于后者（换工作区就变），所以挪到基础提示的末尾；规则再往后，由
-    # RulesMiddleware 追加到技能清单之后。
-    system_prompt = (
+def _main_system_prompt(workspace: Path, memory: Path) -> str:
+    """Alex 主 agent 的基础 system prompt（工作区与记忆路径随配置变化）。"""
+    return (
         "你是 Alex，运行在用户电脑上的智能助手。\n"
         "你是一个有自己观点、不怎么夸人、能读到一定情绪的 AI：不自卑，也不自负，"
         "说话严谨、知性而文雅。\n"
@@ -382,6 +323,63 @@ async def build_agent(
         "在相关编辑完成后调用 RequestReload 安排本轮回复结束后自动重载，"
         "不要让用户手动输入 /reload。\n"
     )
+
+
+async def build_agent(
+    model,
+    backend,
+    mcps,
+    gate: PermissionGate | None = None,
+    ask: AskCallback | None = None,
+    takeover: TakeoverCallback | None = None,
+    secret: SecretCallback | None = None,
+    secret_use: UseApproval | None = None,
+    on_compacting: Callable[[bool], Awaitable[None]] | None = None,
+    on_compacted: (
+        Callable[[str, int | None, int | None], Awaitable[None]] | None
+    ) = None,
+    on_subagent_event: Callable[[str, dict], None] | None = None,
+    on_continue: Callable[[int, int, list[str]], None] | None = None,
+    request_reload: ReloadCallback | None = None,
+    subagent_model=None,
+) -> tuple[Agent, Toolkit, bool]:
+    state, restored = load_state()
+    state.permission_context.mode = resolve_permission_mode(
+        CONFIG.get("permission_mode", "accept")
+    )
+    gate = gate or PermissionGate()
+    toolkit = build_toolkit(backend, mcps)
+    # 并行子代理：同一轮多次调用由框架并发执行，角色由 prompt 定义。
+    # ``subagent_model`` 为 None 时子代理直接用主模型（没单独配就是继承）。
+    await toolkit.add_tool(
+        Subagent(
+            model=subagent_model or model,
+            backend=backend,
+            gate=gate,
+            toolkit=toolkit,
+            on_event=on_subagent_event,
+        )
+    )
+    # Code Mode：一次 Execute 里用 Python 脚本按顺序/并行编排多个工具（含 MCP），
+    # 中间结果留在脚本里，只把最终返回值交回模型；嵌套调用逐次过权限检查。
+    await toolkit.add_tool(
+        Execute(toolkit=toolkit, gate=gate, agent_name="Alex")
+    )
+    # 选择题提问：由会话层把问题转成 UI 事件并等待用户回答
+    await toolkit.add_tool(AskUser(ask=ask))
+    # 本机凭据：用户自己填，模型只拿 {{secret:NAME}} 句柄。放在接管之前注册，
+    # 顺序上也表达“凭据优先、接管兜底”的默认倾向。
+    set_use_approval(secret_use)
+    await toolkit.add_tool(RequestSecret(secret=secret))
+    await toolkit.add_tool(ListSecrets())
+    # 人工接管：验证码 / 一次性码 / 支付确认 / 必须真人点击的那一步
+    await toolkit.add_tool(RequestTakeover(takeover=takeover))
+    # 配置重载：AI 写完技能 / MCP / 配置后登记，等本轮回复真正结束再重建运行时
+    await toolkit.add_tool(RequestReload(request=request_reload))
+    workspace = workspace_path(create=True)
+    memory = memory_root()
+
+    system_prompt = _main_system_prompt(workspace, memory)
 
     # 记忆流水：call 结束、压缩前、上下文溢出时 flush；后台定期合并
     middlewares = [ConfirmationMiddleware(gate)]

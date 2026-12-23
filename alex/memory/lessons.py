@@ -136,10 +136,9 @@ class LessonsMixin:
         self._write_lessons(self._render_lessons(kept))
 
     def _write_lessons(self, body: str) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._lessons_file.with_suffix(".tmp")
-        tmp.write_text(body, encoding="utf-8")
-        tmp.replace(self._lessons_file)
+        from alex.core.fsutil import atomic_write_text
+
+        atomic_write_text(self._lessons_file, body, newline="\n")
 
     @staticmethod
     def _render_lessons(entries: list[str]) -> str:

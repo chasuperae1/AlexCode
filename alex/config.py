@@ -19,9 +19,7 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
-import itertools
 import json
 import os
 import shutil
@@ -29,6 +27,8 @@ import stat
 import threading
 import time
 from pathlib import Path
+
+from alex.core.fsutil import atomic_write_text as _atomic_write_text
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -428,73 +428,6 @@ def _copy_value(value):
     return json.loads(json.dumps(value))
 
 
-# 临时文件名要唯一：同进程内两个线程写同一个文件时，共用一个临时名会
-# 互相覆盖内容，最后 replace 上去的可能是别人的那份。
-_TMP_SEQ = itertools.count()
-
-
-def _is_transient_write_error(exc: OSError) -> bool:
-    """这次写失败是不是“等一下再试就好”的那类。
-
-    Windows 上别的进程（杀毒、编辑器、备份、同步盘）短暂占着目标文件时，
-    ``os.replace`` 会抛 ``PermissionError``（WinError 5 / 32）；这类冲突
-    通常几十毫秒后就消失，值得重试。权限真的不够、路径不存在这类错误
-    重试也没用，直接失败。
-    """
-    winerror = getattr(exc, "winerror", None)
-    if winerror in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
-        return True
-    return isinstance(exc, PermissionError) or exc.errno in {
-        errno.EACCES,
-        errno.EPERM,
-        errno.EBUSY,
-    }
-
-
-def _atomic_write_text(
-    path: Path,
-    text: str,
-    *,
-    retries: int = 3,
-    delay: float = 0.05,
-) -> None:
-    """同目录临时文件 + ``os.replace``：读者只会看到旧文件或完整的新文件。
-
-    直接 ``write_text`` 覆盖时，另一个进程正好读到一半就会拿到截断的 JSON，
-    后面所有解析都跟着失败。
-
-    替换失败时有限重试：Windows 上目标文件被别的进程短暂占用就会抛
-    ``[WinError 5] Access is denied``，不重试的话一次手滑的占用就能把
-    “保存设置”变成一条未捕获异常。重试用完仍然失败就照旧抛出，由调用方
-    决定怎么提示用户。
-    """
-    tmp = path.with_name(
-        f".{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp"
-    )
-    failure: OSError | None = None
-    for attempt in range(max(1, retries)):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
-            return
-        except OSError as exc:
-            failure = exc
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            if attempt + 1 >= max(1, retries) or not _is_transient_write_error(
-                exc
-            ):
-                break
-            time.sleep(delay * (attempt + 1))
-    if failure is None:  # 理论上到不了：循环只有抛错才会走到这里
-        raise OSError(f"could not write {path}")
-    raise failure
-
-
-@contextlib.contextmanager
 def _file_lock(lock_path: Path, timeout: float = 2.0):
     """按锁文件做的跨进程互斥；拿不到锁也照常继续（退化成最后写入者胜）。"""
     handle = None

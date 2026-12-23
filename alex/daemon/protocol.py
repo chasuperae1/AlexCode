@@ -104,12 +104,9 @@ def read_session_file(path: Path) -> SessionInfo | None:
 
 def write_session_file(path: Path, info: SessionInfo) -> None:
     """原子写入会话文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(info.to_dict(), ensure_ascii=False), encoding="utf-8"
-    )
-    tmp.replace(path)
+    from alex.core.fsutil import atomic_write_text
+
+    atomic_write_text(path, json.dumps(info.to_dict(), ensure_ascii=False))
 
 
 def clear_session_file(path: Path, pid: int | None = None) -> None:
