@@ -218,11 +218,9 @@ description: AlexCode 的功能说明书：TUI 命令与快捷键、模型与思
 5. **请求自动重载（硬性要求）**：动了 MCP / Skill / Rule / 模型配置，在所有相关
    编辑完成后调用 `RequestReload`（可附带 `reason`）。它只登记重载，会在本轮回复
    及收尾真正结束后自动重建运行时；不要要求用户手动输入 `/reload`。同一个请求里
-   多次调用会合并成一次重载。若重载后需要自动验证，传
-   `followup="用 Skill 工具读取 my-skill 验证"`，重载成功后会话会自动开始验证轮，
-   不必让用户再发一条消息。
-6. **验证**：告诉用户配置已写入、将在本轮回复结束后自动重载；若传了 `followup`，
-   验证会随后自动进行。重载完成后底部提示会显示 `Reloaded: N MCP server(s) · <模型名>`。
+   多次调用会合并成一次重载。
+6. **告知用户**：告诉用户配置已写入、将在本轮回复结束后自动重载。重载完成后底部提示会显示
+   `Reloaded: N MCP server(s) · <模型名>`。
    若重载失败，提示会保留为 `Reload failed`，按第 10 节排查。
 
 ### 8.2 新增 MCP
@@ -266,7 +264,7 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 - `name` 与目录名一致（小写、连字符），frontmatter 必须有 `name` 和 `description`。
 - 正文是给模型看的操作手册：步骤化、可执行、包含验证方式；不写死本机路径和密钥。
 - **同名技能只保留最内层**，外层会被静默覆盖；两个都要保留时必须改名字。
-- 写完后调用 `RequestReload(followup="用 Skill 工具读取 my-skill 并验证")` 安排自动重载与重载后验证。
+- 写完后调用 `RequestReload(reason="新增 skill my-skill")` 安排自动重载。
 
 ### 8.4 新增 Rule 或切换模型
 
@@ -339,16 +337,14 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 **自动重载的硬性要求**：以上任何改动都只写了磁盘，运行中的进程不会自动感知。
 在所有相关编辑完成后，收尾前必须调用 `RequestReload`（例如
 `RequestReload(reason="更新 MCP 配置")`），由会话在本轮回复和收尾真正结束后自动
-执行 `session.reload()`。如果重载后需要验证新能力，把验证步骤写进 `followup`；
-否则应说明“配置已写入，本轮回复结束后会自动重载”。不要要求用户手动输入 `/reload`，
+执行 `session.reload()`。然后说明“配置已写入，本轮回复结束后会自动重载”。不要要求用户手动输入 `/reload`，
 也不要说“已生效 / 已经装好”。
 
 重载结果会以底部提示反馈（错误不会静默丢失）：
 
 - 成功时提示 `Reloaded: N MCP server(s) · <模型名>`，N 应等于配置里的 server 数量；
 - 失败时提示 `Reload failed: <原因>`，需要按第 10 节排查后让用户手动 `/reload` 或重启；
-- 设置页 MCP 分类里新服务显示为已连接；
-- 传了 `followup` 时，重载成功后会显示一条 `↻ Auto-verified after reload: <步骤>` 的消息并自动执行验证轮。
+- 设置页 MCP 分类里新服务显示为已连接。
 
 常见问题：
 - MCP 未出现：先确认本轮是否调用过 `RequestReload` 且已看到 `Reloaded` 提示；再查 JSON 合法性、`command` 是否存在、`~/.alex/logs/mcp.log`。

@@ -1090,7 +1090,7 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 line.remove()
 
     def _turn_is_auto_followup(self) -> bool:
-        """当前结束的回合是否由会话自动发起（RequestReload followup）。"""
+        """当前结束的回合是否由会话自动发起（例如后台子代理结果回注）。"""
         for kind, _content in reversed(self.view.history):
             if kind == AUTO_FOLLOWUP:
                 return True
@@ -1099,7 +1099,7 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
         return False
 
     def _should_chime_reply(self, data: dict) -> bool:
-        """本轮真正停下来才响：中断、队列未完成或自动验证轮都不响。"""
+        """本轮真正停下来才响：中断、队列未完成或会话自动发起的轮次都不响。"""
         return (
             not data.get("interrupted")
             and not getattr(self, "_queue_pending", False)
@@ -1163,7 +1163,7 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 int(data.get("cache_tokens", 0) or 0),
                 bool(data.get("compacted")),
             )
-        # 自动验证轮是 AI 在重载后给自己发的，不算一次用户任务完成，不响铃
+        # 会话自动发起的轮次（如后台子代理结果回注）不算一次用户任务完成，不响铃
         if self._should_chime_reply(data):
             chime("reply_end")
         self._maybe_trim_window()

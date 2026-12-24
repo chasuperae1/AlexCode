@@ -325,9 +325,7 @@ def _main_system_prompt(workspace: Path, memory: Path) -> str:
         "输入，不是用户发言，直接整合处理即可。\n"
         "修改技能、规则、MCP 或 AlexCode 配置后，如果变更需要重载才生效，"
         "在相关编辑完成后调用 RequestReload 安排本轮回复结束后自动重载，"
-        "不要让用户手动输入 /reload。若重载后还需要验证（例如读取新技能或"
-        "检查新 MCP），在 RequestReload 的 followup 参数里写清验证步骤，"
-        "重载成功后会自动开始下一轮验证。\n"
+        "不要让用户手动输入 /reload；重载完成后回复用户即可。\n"
     )
 
 

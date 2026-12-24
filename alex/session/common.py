@@ -14,7 +14,7 @@ USER = "user"
 
 ASSISTANT = "assistant"
 
-# 会话自动发起的一轮（例如 RequestReload followup 的验证轮），不是用户输入。
+# 会话自动发起的一轮（例如后台子代理结果回注），不是用户输入。
 AUTO_FOLLOWUP = "auto_followup"
 
 

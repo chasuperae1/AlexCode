@@ -58,7 +58,7 @@ def _align_checkpoints(
     checkpoints: list[Checkpoint],
     offset: int = 0,
 ) -> tuple[dict[int, Checkpoint], list[Checkpoint]]:
-    """按回合起点把用户/自动验证轮次和 checkpoint 对上。
+    """按回合起点把用户/会话自动发起的轮次和 checkpoint 对上。
 
     ``history_start`` 是会话历史里的全局下标，``history`` 是已加载窗口的
     本地下标，两者差一个 ``offset``。只有起点真的落在某条回合开始记录上的
@@ -1601,7 +1601,7 @@ class HistoryMixin:
         content: str,
         checkpoint_by_user: dict[int, Checkpoint],
     ) -> None:
-        """自动验证轮次：画成独立块，不与用户消息共用视觉。"""
+        """会话自动发起的轮次：画成独立块，不与用户消息共用视觉。"""
         if build.concise and (build.pending or build.deferred):
             self._flush_pending(build)
         data = auto_followup_data(content)

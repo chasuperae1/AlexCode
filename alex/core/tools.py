@@ -683,7 +683,7 @@ Prefer dedicated tools over shell for file work: Glob, Grep, Read, Edit, Write.
 AskCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 TakeoverCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 SecretCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
-ReloadCallback = Callable[..., bool]
+ReloadCallback = Callable[[str], bool]
 
 
 class AskUser(ToolBase):
@@ -1330,28 +1330,13 @@ runtime is ready for the next turn. Do not ask the user to type /reload after
 calling it; call RequestReload once after all related edits are complete.
 Multiple calls in one turn are merged into a single reload.
 
-If the next step needs verification after reload (for example reading a new
-skill with the Skill tool or checking a newly added MCP server), pass it as
-`followup`: after a successful reload the session automatically starts that
-follow-up turn for you, instead of making the user send another message.
-Keep the follow-up short and self-contained.
-
-reason: optional short note explaining what changed, for the reload log/notice.
-followup: optional instruction to run automatically in a new turn after reload."""
+reason: optional short note explaining what changed, for the reload log/notice."""
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "reason": {
                 "type": "string",
                 "description": "Optional short reason for the reload.",
-                "default": "",
-            },
-            "followup": {
-                "type": "string",
-                "description": (
-                    "Optional verification/continuation instruction to run "
-                    "automatically after a successful reload."
-                ),
                 "default": "",
             },
         },
@@ -1377,40 +1362,26 @@ followup: optional instruction to run automatically in a new turn after reload."
             decision_reason="Scheduling a config reload",
         )
 
-    async def call(self, reason: str = "", followup: str = "") -> ToolChunk:
+    async def call(self, reason: str = "") -> ToolChunk:
         if self._request is None:
             return error_chunk(
                 "Reload is not available in this session. Tell the user to "
                 "restart AlexCode or run /reload manually."
             )
         clean_reason = str(reason or "").strip()[:200]
-        clean_followup = str(followup or "").strip()[:500]
         try:
-            if clean_followup:
-                scheduled = bool(self._request(clean_reason, clean_followup))
-            else:
-                scheduled = bool(self._request(clean_reason))
+            scheduled = bool(self._request(clean_reason))
         except Exception as exc:
             return error_chunk(f"Could not schedule reload: {exc}")
         if not scheduled:
             return error_chunk(
                 "The session is closing; reload was not scheduled."
             )
-        if clean_followup:
-            message = (
-                "Reload scheduled after this reply finishes, with an automatic "
-                "follow-up turn for verification. Finish this reply now; do not "
-                "ask the user to send another message or run /reload. The "
-                f"follow-up will run: {clean_followup}"
-            )
-        else:
-            message = (
-                "Reload scheduled after this reply finishes. The runtime will "
-                "be reloaded automatically once this reply has fully ended; do "
-                "not ask the user to run /reload. If verification after reload "
-                "is needed, pass a `followup` next time so the session can "
-                "continue automatically."
-            )
+        message = (
+            "Reload scheduled after this reply finishes. The runtime will "
+            "be reloaded automatically once this reply has fully ended; do "
+            "not ask the user to run /reload. Finish this reply now."
+        )
         return ToolChunk(
             content=[TextBlock(text=message)],
             state=ToolResultState.SUCCESS,

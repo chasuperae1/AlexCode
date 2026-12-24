@@ -192,7 +192,7 @@ class UserMessage(Static):
 
 
 def auto_followup_data(content) -> dict[str, str]:
-    """把自动验证轮的 JSON 历史（或字典）整理成界面字段。"""
+    """把会话自动发起轮次的 JSON 历史（或字典）整理成界面字段。"""
     data: dict = {}
     if isinstance(content, dict):
         data = content
@@ -209,14 +209,15 @@ def auto_followup_data(content) -> dict[str, str]:
         or data.get("display")
         or ""
     ).strip()
+    # 兼容旧历史中已经落盘的 RequestReload follow-up 展示。
     for prefix in ("↻ Auto-verified after reload:", "↻ 重载后自动验证："):
         if followup.startswith(prefix):
             followup = followup.split(prefix, 1)[1].strip()
             break
-    label = str(data.get("label") or "Post-reload verification").strip()
+    label = str(data.get("label") or "Session").strip()
     if label == "重载后验证":  # legacy history payloads
         label = "Post-reload verification"
-    trigger = str(data.get("trigger") or "RequestReload.followup").strip()
+    trigger = str(data.get("trigger") or "session").strip()
     status = str(data.get("status") or "").strip()
     prompt = str(data.get("prompt") or "").strip()
     if not prompt:
@@ -239,7 +240,7 @@ def auto_followup_data(content) -> dict[str, str]:
 
 
 class AutoFollowupBlock(Vertical):
-    """会话自动发起的验证轮次：独立于用户气泡，并可展开实际 prompt。"""
+    """会话自动发起的轮次：独立于用户气泡，并可展开实际 prompt。"""
 
     can_focus = True
 

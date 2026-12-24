@@ -101,7 +101,6 @@ class CoreMixin(BootMixin):
         # 真正空闲后，由 _maybe_run_requested_reload 统一调度一次 reload。
         self._reload_requested = False
         self._reload_requested_reason = ""
-        self._reload_requested_followup = ""
         self._reload_task: asyncio.Task | None = None
         self._reloading = False
         # 本轮已进入收尾（写历史 / 落盘 / 记检查点），还没放行下一轮。
@@ -878,8 +877,8 @@ class CoreMixin(BootMixin):
     ) -> int:
         """发起一轮回复，返回 exchange_id。
 
-        ``kind=AUTO_FOLLOWUP`` 用于会话自己发起的验证轮：它同样占据一轮
-        对话，但历史里单独记录结构化来源，界面不会把它伪装成用户气泡。
+        ``kind=AUTO_FOLLOWUP`` 用于会话自己发起的轮次（例如后台子代理结果回注）：
+        它同样占据一轮对话，但历史里单独记录结构化来源，界面不会把它伪装成用户气泡。
         """
         if kind not in (USER, AUTO_FOLLOWUP):
             raise ValueError(f"unsupported exchange kind: {kind}")
