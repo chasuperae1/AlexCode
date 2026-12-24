@@ -50,6 +50,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         *,
         on_visibility_change=None,
         on_display_mode_change=None,
+        on_lessons_change=None,
         on_delete=None,
         theme: str = DEFAULT_THEME,
         initial_section: str = "",
@@ -88,6 +89,9 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._load_mcp(data)
         self._tokens = dict(data.tokens)
         self._memory = dict(data.memory)
+        lessons_meta = self._memory.get("lessons") or {}
+        self._lessons_enabled = bool(lessons_meta.get("enabled", True))
+        self._on_lessons_change = on_lessons_change
         self._bar_ratio = 0.0
         self._on_visibility_change = on_visibility_change
         self._on_display_mode_change = on_display_mode_change
@@ -158,6 +162,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._refresh_display_mode()
         self._refresh_notify_switch()
         self._refresh_theme_switch()
+        self._refresh_lessons_control()
         self._set_active(self._initial_section)
         self._show(self._initial_section)
         # 主题可能在别处被换掉（Ctrl+T 仍可用），换完要重刷这一页开关的配色
@@ -179,6 +184,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._refresh_display_mode()
         self._refresh_notify_switch()
         self._refresh_theme_switch()
+        self._refresh_lessons_control()
         self._end_theme_apply()
 
     def _refresh_display_mode(self) -> None:
@@ -219,6 +225,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
             self._set_display_mode(event.value)
         elif switch_id == "notify-switch":
             self._set_notify_enabled(event.value == "on")
+        elif switch_id == "lessons-switch":
+            self._set_lessons_enabled(event.value == "on")
 
     def on_theme_switch_changed(self, event: ThemeSwitch.Changed) -> None:
         self._set_theme(event.value)
@@ -393,7 +401,10 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
                 scroll.scroll_up(animate=False)
             return
         if self._current_section() == "memory":
-            rows = [row for row in self.query(MemoryRow) if self._is_visible(row)]
+            rows = [
+                self.query_one("#lessons-switch", ModeSwitch),
+                *[row for row in self.query(MemoryRow) if self._is_visible(row)],
+            ]
             if rows:
                 focused = self.app.focused
                 if focused in rows:
@@ -515,7 +526,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
             )
         if section_id == "memory":
             return (
-                "↑/↓ select · Enter read · Del delete · "
+                "↑/↓ select · Space toggle lessons · Enter read · Del delete · "
                 "←/→ category · Esc close"
             )
         if section_id == "tokens":
@@ -582,6 +593,8 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         self._skill_details = dict(data.skill_details)
         self._rule_details = dict(data.rule_details)
         self._memory = dict(data.memory)
+        lessons_meta = self._memory.get("lessons") or {}
+        self._lessons_enabled = bool(lessons_meta.get("enabled", True))
         self._load_mcp(data)
 
         section = self._current_section()
@@ -608,6 +621,7 @@ class SettingsScreen(SettingsLayoutMixin, SectionsMixin, MemoryMixin, ModalScree
         # 重建会带走原来的焦点，顺手把焦点放回第一条，键盘操作不用再点一下
         focusables = [
             *container.query(StatusDot),
+            *container.query(ModeSwitch),
             *container.query(MemoryRow),
         ]
         if focusables:

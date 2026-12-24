@@ -60,7 +60,8 @@ class SectionsMixin:
             lessons = self._memory.get("lessons") or {}
             daily = self._memory.get("daily") or {}
             sources = 1 if long_term.get("exists") else 0
-            sources += 1 if lessons.get("exists") else 0
+            if lessons.get("exists") and getattr(self, "_lessons_enabled", True):
+                sources += 1
             sources += 1 if int(daily.get("days") or 0) else 0
             primary.update(
                 Text.assemble(

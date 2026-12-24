@@ -135,7 +135,12 @@ class SettingsLayoutMixin:
                     yield from self._memory_entry_row(index, entry)
 
     def _compose_memory_lessons(self) -> ComposeResult:
-        with Vertical(classes="settings-card", id="settings-memory-lessons"):
+        classes = "settings-card"
+        desc_classes = "settings-item-description"
+        if not self._lessons_enabled:
+            classes += " -off"
+            desc_classes += " -off"
+        with Vertical(classes=classes, id="settings-memory-lessons"):
             with Horizontal(classes="settings-card-head"):
                 yield Static("LESSONS", classes="settings-memory-label")
                 yield Static(
@@ -143,6 +148,22 @@ class SettingsLayoutMixin:
                     id="settings-lessons-count",
                     classes="settings-memory-count",
                 )
+            with Horizontal(
+                classes="settings-pref-row", id="settings-lessons-control"
+            ):
+                with Vertical(classes="settings-item-text"):
+                    yield Static("Lesson memory", classes="settings-item-name")
+                    yield Static(
+                        self._lessons_description(),
+                        id="settings-lessons-desc",
+                        classes=desc_classes,
+                    )
+                with Horizontal(classes="settings-switch-wrap"):
+                    yield ModeSwitch(
+                        "on" if self._lessons_enabled else "off",
+                        options=(("Off", "off"), ("On", "on")),
+                        id="lessons-switch",
+                    )
             lessons = (self._memory.get("lessons") or {}).get("items") or []
             if not lessons:
                 yield Static(

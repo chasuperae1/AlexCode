@@ -10,11 +10,77 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from alex.settings.constants import _format_size
-from alex.settings.widgets import DeleteButton, MemoryRow
+from alex.settings.widgets import DeleteButton, MemoryRow, ModeSwitch
 
 
 class MemoryMixin:
     """记忆分区：统计行、条目/课程/日志行，以及打开的详情。"""
+
+    def _lessons_description(self) -> str:
+        if self._lessons_enabled:
+            return "AI reads these lessons and saves new ones after compaction."
+        return (
+            "Paused — AI won't read or update LESSONS.md. "
+            "Existing entries stay available."
+        )
+
+    def _lessons_stat(self) -> tuple[str, str, bool]:
+        """LESSONS 统计卡文案：返回 (主值, 副标题, 是否暂停)。"""
+        lessons = self._memory.get("lessons") or {}
+        count = int(lessons.get("count") or 0)
+        if not self._lessons_enabled:
+            if lessons.get("exists"):
+                sub = f"LESSONS.md · {count} lessons kept · not read or updated"
+            else:
+                sub = "LESSONS.md · not read or updated"
+            return "Paused", sub, True
+        if lessons.get("exists"):
+            sub = f"LESSONS.md · {_format_size(lessons.get('size'))}"
+            if lessons.get("updated"):
+                sub += f" · updated {lessons['updated']}"
+            return f"{count} lessons", sub, False
+        return "Empty", "LESSONS.md not created", False
+
+    def _refresh_lessons_control(self) -> None:
+        """同步 LESSONS 开关、说明、卡片与统计卡的外观。"""
+        enabled = self._lessons_enabled
+        try:
+            switch = self.query_one("#lessons-switch", ModeSwitch)
+            desc = self.query_one("#settings-lessons-desc", Static)
+            card = self.query_one("#settings-memory-lessons", Vertical)
+            stat = self.query_one("#settings-memory-stat-lessons", Vertical)
+            value = self.query_one("#settings-lessons-stat-value", Static)
+            sub = self.query_one("#settings-lessons-stat-sub", Static)
+        except Exception:
+            return
+        switch.set_value("on" if enabled else "off")
+        desc.update(self._lessons_description())
+        desc.set_class(not enabled, "-off")
+        card.set_class(not enabled, "-off")
+        lesson_value, lesson_sub, paused = self._lessons_stat()
+        value.update(lesson_value)
+        sub.update(lesson_sub)
+        stat.set_class(paused, "-paused")
+
+    def _set_lessons_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        switch = self.query_one("#lessons-switch", ModeSwitch)
+        target = "on" if enabled else "off"
+        if switch.value != target:
+            switch.set_value(target)
+        if enabled == self._lessons_enabled:
+            self._refresh_lessons_control()
+            return
+        self._lessons_enabled = enabled
+        lessons = self._memory.get("lessons")
+        if isinstance(lessons, dict):
+            lessons["enabled"] = enabled
+        self._dirty = True
+        self._changed_kinds.add("memory")
+        self._refresh_lessons_control()
+        self._update_badges(self._current_section())
+        if self._on_lessons_change is not None:
+            self._on_lessons_change(enabled)
 
     def _memory_stats(self) -> ComposeResult:
         long_term = self._memory.get("long_term") or {}
@@ -30,14 +96,7 @@ class MemoryMixin:
             lt_value = "Empty"
             lt_sub = "MEMORY.md not found"
 
-        if lessons.get("exists"):
-            ls_value = f"{int(lessons.get('count') or 0)} lessons"
-            ls_sub = f"LESSONS.md · {_format_size(lessons.get('size'))}"
-            if lessons.get("updated"):
-                ls_sub += f" · updated {lessons['updated']}"
-        else:
-            ls_value = "Empty"
-            ls_sub = "LESSONS.md not created"
+        ls_value, ls_sub, ls_paused = self._lessons_stat()
 
         days = int(daily.get("days") or 0)
         if days:
@@ -51,18 +110,46 @@ class MemoryMixin:
             d_sub = "No daily logs yet"
 
         stats = (
-            ("LONG-TERM MEMORY", lt_value, lt_sub, not long_term.get("exists")),
-            ("LESSONS", ls_value, ls_sub, not lessons.get("exists")),
-            ("DAILY LOGS", d_value, d_sub, not days),
+            (
+                "long-term",
+                "LONG-TERM MEMORY",
+                lt_value,
+                lt_sub,
+                not long_term.get("exists"),
+                False,
+            ),
+            (
+                "lessons",
+                "LESSONS",
+                ls_value,
+                ls_sub,
+                not lessons.get("exists") and not ls_paused,
+                ls_paused,
+            ),
+            ("daily", "DAILY LOGS", d_value, d_sub, not days, False),
         )
-        for label, value, sub, missing in stats:
+        for key, label, value, sub, missing, paused in stats:
             classes = "settings-memory-stat"
             if missing:
                 classes += " -missing"
-            with Vertical(classes=classes):
+            if paused:
+                classes += " -paused"
+            with Vertical(classes=classes, id=f"settings-memory-stat-{key}"):
                 yield Static(label, classes="settings-memory-label")
-                yield Static(value, classes="settings-memory-value")
-                yield Static(sub, classes="settings-memory-sub")
+                if key == "lessons":
+                    yield Static(
+                        value,
+                        id="settings-lessons-stat-value",
+                        classes="settings-memory-value",
+                    )
+                    yield Static(
+                        sub,
+                        id="settings-lessons-stat-sub",
+                        classes="settings-memory-sub",
+                    )
+                else:
+                    yield Static(value, classes="settings-memory-value")
+                    yield Static(sub, classes="settings-memory-sub")
 
     def _memory_entry_row(self, index: int, entry: dict) -> ComposeResult:
         with MemoryRow(id=f"memory-entry-{index}", classes="settings-memory-row"):

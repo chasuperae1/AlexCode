@@ -40,6 +40,7 @@ from alex.config import (
     hidden_skills,
     is_excluded,
     iteration_limit,
+    lessons_enabled,
     memory_root,
     project_path,
     skill_dirs,
@@ -275,6 +276,17 @@ def save_state(state: AgentState) -> None:
 
 def _main_system_prompt(workspace: Path, memory: Path) -> str:
     """Alex 主 agent 的基础 system prompt（工作区与记忆路径随配置变化）。"""
+    lessons_on = lessons_enabled()
+    read_note = (
+        "记忆文件由中间件自动维护，不要直接改写；回答相关问题时先读它们。\n"
+        if lessons_on
+        else "记忆文件由中间件自动维护，不要直接改写；回答相关问题时先读 MEMORY.md 和日期日志，不要读取 LESSONS.md。\n"
+    )
+    lessons_note = (
+        "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
+        if lessons_on
+        else "合并后的长期任务记忆是 MEMORY.md。LESSONS.md 已在设置中关闭：不要读取、搜索或更新它。\n"
+    )
     return (
         "你是 Alex，运行在用户电脑上的智能助手。\n"
         "你是一个有自己观点、不怎么夸人、能读到一定情绪的 AI：不自卑，也不自负，"
@@ -310,7 +322,7 @@ def _main_system_prompt(workspace: Path, memory: Path) -> str:
         "只给最终交付物，不要给中间产物、日志或源码加这种链接。\n"
         "长期偏好和规则放在 rules 目录（用户级 ~/.alex/rules 或工作区 .alex/rules），"
         "不要写进记忆文件。\n"
-        "记忆文件由中间件自动维护，不要直接改写；回答相关问题时先读它们。\n"
+        f"{read_note}"
         "当用户提到最近做过的事时，先读 MEMORY.md，再按需读最近的日期文件。\n"
         "多步任务用 TaskCreate 记一下进度，做完一项就更新状态，收尾前看一眼"
         "还有没有没做完的；如果生效中的规则收紧了建卡条件（例如只允许 /queue "
@@ -318,7 +330,7 @@ def _main_system_prompt(workspace: Path, memory: Path) -> str:
         "报错时先读错误、判断原因、换个做法继续，把失败当成信息而不是结局。\n"
         f"\n当前工作区：{workspace}（不存在时自动创建）。你也可以访问任意绝对路径。\n"
         f"记忆按工作区隔离，目录是 {memory}：日常任务流水在 memory/YYYY-MM-DD.md，"
-        "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
+        f"{lessons_note}"
         "用 Subagent 派发的是后台子代理：调用会立即返回回执，不要等待、轮询、"
         "sleep 或重复它的工作；继续做不重叠的任务，或者先结束本轮回复。"
         "子代理完成后，会话会以 <subagent-result> 消息把结果送回来；那是系统"

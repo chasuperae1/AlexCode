@@ -81,6 +81,7 @@ class InputSettingsMixin:
             ),
             on_visibility_change=self._set_agent_visibility,
             on_display_mode_change=self._set_display_mode,
+            on_lessons_change=self._set_lessons_enabled,
             on_delete=self._delete_settings_item,
             theme=str(getattr(self, "theme", "")),
         )
@@ -96,6 +97,11 @@ class InputSettingsMixin:
         finally:
             self._settings_open = False
             self._settings_screen = None
+        # 关页后若立刻 rebuild_agent，必须等仍在写的开关请求落盘，
+        # 否则新装配的 prompt / guard 可能读到切换前的旧值。
+        save_tasks = list(getattr(self, "_settings_save_tasks", ()))
+        if save_tasks:
+            await asyncio.gather(*save_tasks, return_exceptions=True)
         # 删除是就地刷新，不再关页重开；离开时只把类别汇总起来重建 agent
         pending = set(screen.deleted_kinds)
         if changed:
@@ -249,6 +255,29 @@ class InputSettingsMixin:
                 # 一律接住，不能让异常冒到 worker 里把应用带退出。
                 self.notify(
                     f"Could not save {kind} setting: {exc}",
+                    severity="error",
+                    timeout=6,
+                )
+                await self._resync_settings_screen()
+
+    def _set_lessons_enabled(self, enabled: bool) -> None:
+        """设置页 Lesson memory 开关：写入放到后台任务，关页时等它完成。"""
+        if self.link is None:
+            return
+        task = asyncio.create_task(self._apply_lessons_enabled(enabled))
+        tasks = getattr(self, "_settings_save_tasks", None)
+        if tasks is None:
+            tasks = self._settings_save_tasks = set()
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _apply_lessons_enabled(self, enabled: bool) -> None:
+        async with self._visibility_lock():
+            try:
+                await self._rpc("set_lessons_enabled", enabled=enabled)
+            except Exception as exc:
+                self.notify(
+                    f"Could not save lessons setting: {exc}",
                     severity="error",
                     timeout=6,
                 )

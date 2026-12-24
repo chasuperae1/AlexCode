@@ -343,6 +343,11 @@ def workspace_settings(path: str | Path | None = None) -> dict:
     return cached
 
 
+def lessons_enabled(path: str | Path | None = None) -> bool:
+    """当前工作区是否启用 LESSONS.md（读取与自动写入），默认开启。"""
+    return workspace_settings(path).get("lessons_enabled", True) is not False
+
+
 def save_workspace_settings(
     state: dict, path: str | Path | None = None
 ) -> None:

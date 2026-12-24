@@ -383,6 +383,26 @@ class WorkspaceMixin:
         except Exception as exc:
             raise SessionError("internal", f"Clear memory failed: {exc}") from exc
 
+    def set_lessons_enabled(self, enabled: bool) -> dict[str, Any]:
+        """开启或关闭当前工作区的 LESSONS.md 读取与自动更新。
+
+        关掉时立即停掉正在跑的反思任务；已有文件不删除，后续由中间件和
+        文件守卫按实时设置拒绝读取或写入。
+        """
+        enabled = bool(enabled)
+
+        def mutate(state: dict) -> None:
+            state["lessons_enabled"] = enabled
+
+        self._save_workspace_settings(mutate, "lessons memory")
+        if not enabled and self.agent is not None:
+            from alex.memory import find_memory_middleware
+
+            middleware = find_memory_middleware(self.agent)
+            if middleware is not None:
+                middleware.cancel_reflection()
+        return {"enabled": enabled}
+
     def permission_mode(self) -> str:
         """本工作区生效的权限模式（``/permission`` 弹窗预选用）。"""
         return str(CONFIG.get("permission_mode", "accept"))

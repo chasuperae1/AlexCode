@@ -13,6 +13,7 @@ from alex.config import (
     apply_mcp_overrides,
     extra_rule_files,
     is_excluded,
+    lessons_enabled,
     memory_root,
     project_path,
     rule_entries,
@@ -363,6 +364,7 @@ class InfoMixin:
             },
             "lessons": {
                 "exists": lessons_exists,
+                "enabled": lessons_enabled(),
                 "count": lessons_count,
                 "size": lessons_size,
                 "updated": lessons_updated,

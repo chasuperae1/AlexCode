@@ -9,11 +9,18 @@ import re
 from agentscope.agent import Agent
 from agentscope.message import Msg, SystemMsg, UserMsg
 
+from alex.config import lessons_enabled
 from alex.memory.models import Lesson, _LessonList, logger
 
 
 class ReflectMixin:
     """反思提炼长期经验：调度与生成。"""
+
+    def cancel_reflection(self) -> None:
+        """停掉尚未完成的反思任务；关闭 lessons 时调用。"""
+        task = getattr(self, "_reflection_task", None)
+        if task is not None and not task.done():
+            task.cancel()
 
     def _schedule_reflection(
         self, agent: Agent, pre_compression: list | None = None
@@ -24,6 +31,8 @@ class ReflectMixin:
         准得多，而压缩一结束原文就从 ``state.context`` 里没了。
         """
         try:
+            if not lessons_enabled():
+                return
             if self._reflection_task and not self._reflection_task.done():
                 return
             self._reflection_task = asyncio.create_task(
@@ -46,7 +55,11 @@ class ReflectMixin:
         self, agent: Agent, pre_compression: list | None = None
     ) -> None:
         """从压缩摘要和压缩前的原始对话中提炼长期经验，写入 LESSONS.md。"""
+        if not lessons_enabled():
+            return
         async with self._reflection_lock:
+            if not lessons_enabled():
+                return
             summary = (agent.state.summary or "").strip()
             if not summary:
                 return
@@ -73,6 +86,8 @@ class ReflectMixin:
                 structured_model=_LessonList,
             )
             content = getattr(response, "content", {}) or {}
+            if not lessons_enabled():
+                return
             raw = content.get("lessons") or []
 
             known = {

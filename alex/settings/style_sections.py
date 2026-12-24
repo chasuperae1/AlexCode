@@ -76,6 +76,30 @@ SETTINGS_SECTIONS_CSS = """
         padding: 1 1;
         color: $text-muted;
     }
+    SettingsScreen #settings-memory-stat-lessons.-paused .settings-memory-value,
+    SettingsScreen #settings-memory-stat-lessons.-paused .settings-memory-sub {
+        color: $text-muted;
+    }
+    SettingsScreen #settings-memory-lessons #settings-lessons-control {
+        border-top: solid $primary 12%;
+    }
+    SettingsScreen #settings-lessons-desc.-off {
+        color: $warning;
+    }
+    SettingsScreen #settings-memory-lessons.-off {
+        border: round $secondary 35%;
+    }
+    SettingsScreen #settings-memory-lessons.-off .settings-memory-list .settings-memory-name {
+        color: $text-muted;
+        text-style: none;
+    }
+    SettingsScreen #settings-memory-lessons.-off .settings-memory-list .settings-memory-snip {
+        color: $text-muted 70%;
+    }
+    SettingsScreen #settings-memory-lessons.-off .settings-memory-row:focus .settings-memory-name {
+        color: $foreground;
+        text-style: bold;
+    }
     SettingsScreen #settings-skill-list,
     SettingsScreen #settings-rule-list,
     SettingsScreen #settings-mcp-list,

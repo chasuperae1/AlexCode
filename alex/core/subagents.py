@@ -46,6 +46,7 @@ from alex.config import (
     CONFIG,
     data_path,
     iteration_limit,
+    lessons_enabled,
     subagent_model_cfg,
     workspace_path,
 )
@@ -207,6 +208,11 @@ def _system_prompt(
         parts.append(
             "MCP tools from the configured servers are available alongside "
             "the built-in tools; use them when the task needs them."
+        )
+    if not lessons_enabled():
+        parts.append(
+            "LESSONS.md is disabled in Settings: do not read, search, or "
+            "update it."
         )
     # 规则不放这里：框架会把技能清单追加在 system 之后，规则必须排在它后面，
     # 否则改规则会连带技能清单失效。子代理同样用 RulesMiddleware 补最后一段。

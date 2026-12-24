@@ -60,9 +60,11 @@ class StableToolkit(Toolkit):
     ) -> None:
         # 机密中间件在装配处统一挂上：新增工具（含 MCP 动态加入的）都自动具备
         # 「进参数换句柄、出回包脱敏」这两步，不必每个工具各写一遍。
+        from alex.core.lessons_guard import attach as attach_lessons
         from alex.core.secrets import attach
 
         attach(tool)
+        attach_lessons(tool)
         await super().add_tool(tool, group_name)
         self._invalidate()
 
@@ -76,10 +78,13 @@ class StableToolkit(Toolkit):
         进出这张表不会叠层。
         """
         tools = await super()._get_available_tools(groups)
+        from alex.core.lessons_guard import attach as attach_lessons
         from alex.core.secrets import attach
 
         for registered in tools.values():
-            attach(getattr(registered, "tool", None))
+            tool = getattr(registered, "tool", None)
+            attach(tool)
+            attach_lessons(tool)
         return tools
 
     async def remove_tool(self, tool_name: str | list[str]) -> None:

@@ -9,6 +9,7 @@ from datetime import datetime
 from agentscope.agent import Agent
 from agentscope.message import SystemMsg, UserMsg
 
+from alex.config import lessons_enabled
 from alex.memory.models import Lesson, _LessonList, logger
 
 
@@ -36,6 +37,8 @@ class LessonsMixin:
 
     def _append_lessons(self, lessons: list[dict]) -> bool:
         """追加经验；返回是否已超出数量或字符上限。"""
+        if not lessons_enabled():
+            return False
         entries = self._lesson_entries(self._read_lessons())
         stamp = datetime.now().astimezone().strftime("%Y-%m-%d")
         for item in lessons:
@@ -53,6 +56,8 @@ class LessonsMixin:
 
     async def _merge_lessons(self, agent: Agent) -> None:
         """LESSONS.md 满时让模型合并去重，失败则按置信度保底裁剪。"""
+        if not lessons_enabled():
+            return
         existing = self._read_lessons()
         if not existing:
             return
@@ -136,6 +141,8 @@ class LessonsMixin:
         self._write_lessons(self._render_lessons(kept))
 
     def _write_lessons(self, body: str) -> None:
+        if not lessons_enabled():
+            return
         from alex.core.fsutil import atomic_write_text
 
         atomic_write_text(self._lessons_file, body, newline="\n")
