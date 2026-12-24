@@ -58,7 +58,7 @@ def _terminal_continue(
 ) -> None:
     """压缩后模型想收尾：打一行提示，让它接着做或明确停下。"""
     if mode == "tasks":
-        names = "、".join(pending[:3]) or "未完成任务"
+        names = ", ".join(pending[:3]) or "unfinished tasks"
         print(f"  ↻ continuing {used}/{limit} · {names}", file=sys.stderr, flush=True)
     else:
         print("  ↻ continuing after compaction", file=sys.stderr, flush=True)

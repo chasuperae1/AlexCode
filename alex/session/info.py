@@ -184,7 +184,7 @@ class InfoMixin:
                     tools_by_server.setdefault(client.name, []).append(tool.name)
             except Exception as exc:  # 单个 MCP 挂了不该拖垮整页：报一条可修复的提示
                 self._notice(
-                    f"MCP「{client.name}」工具发现失败：{exc}",
+                    f"MCP '{client.name}' tool discovery failed: {exc}",
                     title="MCP unavailable",
                     severity="warning",
                     timeout=6,

@@ -347,7 +347,7 @@ description: 一句话说明什么时候该用这个技能（模型判断是否�
 - 成功时提示 `Reloaded: N MCP server(s) · <模型名>`，N 应等于配置里的 server 数量；
 - 失败时提示 `Reload failed: <原因>`，需要按第 10 节排查后让用户手动 `/reload` 或重启；
 - 设置页 MCP 分类里新服务显示为已连接；
-- 传了 `followup` 时，重载成功后会显示一条 `↻ 重载后自动验证：<步骤>` 的消息并自动执行验证轮。
+- 传了 `followup` 时，重载成功后会显示一条 `↻ Auto-verified after reload: <步骤>` 的消息并自动执行验证轮。
 
 常见问题：
 - MCP 未出现：先确认本轮是否调用过 `RequestReload` 且已看到 `Reloaded` 提示；再查 JSON 合法性、`command` 是否存在、`~/.alex/logs/mcp.log`。

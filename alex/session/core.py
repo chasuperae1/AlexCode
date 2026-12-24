@@ -839,9 +839,9 @@ class CoreMixin(BootMixin):
     ) -> None:
         """压缩后模型想收尾：补一句继续提示，状态栏说明原因。"""
         if mode == "tasks":
-            names = "、".join(pending[:3])
+            names = ", ".join(pending[:3])
             if len(pending) > 3:
-                names += f" 等 {len(pending)} 项"
+                names += f" (+{len(pending) - 3} more)"
             self._set_activity(f"Continuing {used}/{limit} · {names}")
         else:
             self._set_activity("Continuing after compaction")

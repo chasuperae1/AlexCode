@@ -227,10 +227,10 @@ class WorkspaceMixin:
         try:
             await self.submit(
                 prompt,
-                display=f"↻ 重载后自动验证：{followup}",
+                display=f"↻ Auto-verified after reload: {followup}",
                 kind=AUTO_FOLLOWUP,
                 payload={
-                    "label": "重载后验证",
+                    "label": "Post-reload verification",
                     "followup": followup,
                     "trigger": "RequestReload.followup",
                     "status": status,

@@ -209,9 +209,13 @@ def auto_followup_data(content) -> dict[str, str]:
         or data.get("display")
         or ""
     ).strip()
-    if followup.startswith("↻ 重载后自动验证："):
-        followup = followup.split("：", 1)[1].strip()
-    label = str(data.get("label") or "重载后验证").strip()
+    for prefix in ("↻ Auto-verified after reload:", "↻ 重载后自动验证："):
+        if followup.startswith(prefix):
+            followup = followup.split(prefix, 1)[1].strip()
+            break
+    label = str(data.get("label") or "Post-reload verification").strip()
+    if label == "重载后验证":  # legacy history payloads
+        label = "Post-reload verification"
     trigger = str(data.get("trigger") or "RequestReload.followup").strip()
     status = str(data.get("status") or "").strip()
     prompt = str(data.get("prompt") or "").strip()
@@ -310,16 +314,19 @@ class AutoFollowupBlock(Vertical):
             Text(data["followup"] or data["label"], style=theme.foreground)
         )
         self._hint.update(
-            Text("由会话自动发起 · 不是用户消息", style=theme.secondary)
+            Text(
+                "Auto-initiated by the session · not a user message",
+                style=theme.secondary,
+            )
         )
         self._toggle.update(
             Text(
-                "收起实际发送 ▴" if self._expanded else "查看实际发送 ▾",
+                "Hide sent prompt ▴" if self._expanded else "Show sent prompt ▾",
                 style=theme.secondary,
             )
         )
         payload = Text()
-        payload.append("实际发送给 Alex 的 prompt\n", style=f"bold {theme.secondary}")
+        payload.append("Actual prompt sent to Alex\n", style=f"bold {theme.secondary}")
         payload.append(data["prompt"], style=theme.foreground)
         self._payload.update(payload)
         self._payload.display = self._expanded
