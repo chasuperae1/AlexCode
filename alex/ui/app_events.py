@@ -13,7 +13,7 @@ from alex.screens.ask_choice import AskChoice
 from alex.screens.confirm import DENY
 from alex.screens.secret_card import SecretCard, SecretUseCard
 from alex.sound import chime
-from alex.ui.constants import PROMPT_PLACEHOLDER
+from alex.ui.constants import AUTO_FOLLOWUP, PROMPT_PLACEHOLDER, USER
 from alex.ui.activity import SHELL_TOOLS
 from alex.ui.chat_blocks import permission_class as _permission_card_class
 from alex.ui.panels import ChatLog, CompactionStatus
@@ -1089,6 +1089,23 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
             if line is not None:
                 line.remove()
 
+    def _turn_is_auto_followup(self) -> bool:
+        """当前结束的回合是否由会话自动发起（RequestReload followup）。"""
+        for kind, _content in reversed(self.view.history):
+            if kind == AUTO_FOLLOWUP:
+                return True
+            if kind == USER:
+                return False
+        return False
+
+    def _should_chime_reply(self, data: dict) -> bool:
+        """本轮真正停下来才响：中断、队列未完成或自动验证轮都不响。"""
+        return (
+            not data.get("interrupted")
+            and not getattr(self, "_queue_pending", False)
+            and not self._turn_is_auto_followup()
+        )
+
     def _finish_reply(self, data: dict) -> None:
         self._verifier_mode = False
         self._goal_phase = ""
@@ -1146,8 +1163,8 @@ class EventsMixin(EventRouterMixin, HistoryMixin):
                 int(data.get("cache_tokens", 0) or 0),
                 bool(data.get("compacted")),
             )
-        # 本轮真正停下来才响：用户自己按停止的不提醒，队列里还有任务也不提醒
-        if not data.get("interrupted") and not self._queue_pending:
+        # 自动验证轮是 AI 在重载后给自己发的，不算一次用户任务完成，不响铃
+        if self._should_chime_reply(data):
             chime("reply_end")
         self._maybe_trim_window()
 
