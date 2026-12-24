@@ -32,12 +32,12 @@ LEVELS: tuple[dict[str, str], ...] = (
     {
         "id": "balanced",
         "label": "Balanced",
-        "hint": "子代理按需：只在独立、可并行的大块任务上后台派发 Subagent，派发后继续做不重叠的工作，不要等待；单步工作自己做。",
+        "hint": "子代理按需：只在独立、可并行的大块任务上派发 Subagent，单步工作自己做。",
     },
     {
         "id": "always",
         "label": "Always",
-        "hint": "子代理优先：只要任务能拆成独立子任务，就尽量后台并行派发 Subagent，派发后继续做不重叠的工作，不要等待。",
+        "hint": "子代理优先：只要任务能拆成独立子任务，就尽量并行派发 Subagent。",
     },
 )
 
