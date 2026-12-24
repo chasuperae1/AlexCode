@@ -4,8 +4,10 @@
 - 只有一个通用类型：角色和任务全部由主代理在 ``prompt`` 里定义。
 - 每次派发都新建独立的 ``AgentState`` 与工具实例，上下文互不共享；
   模型、backend、rules、skills 与 MCP 客户端复用主代理的配置。
-- 工具标记为 concurrency-safe：同一轮里的多个 ``Subagent`` 调用由框架
-  ``asyncio.gather`` 并发执行，没有代码层面的数量上限。
+- 派发是非阻塞的：``Subagent.call`` 创建后台 task 后立刻返回回执，主 Agent
+  可以继续当前回合；子代理结束后由会话层把完整结果作为系统轮次回注。
+- 工具仍标记为 concurrency-safe：同一轮里的多个 ``Subagent`` 调用可以并发
+  启动，没有代码层面的数量上限。
 - 子代理工具集里没有 ``Subagent``，因此最多两层：主代理 + 一层子代理。
 
 本模块只组合 AgentScope 的 ``Agent`` / ``Toolkit``，不修改框架源码。
@@ -18,6 +20,7 @@ import contextvars
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from agentscope.agent import ReActConfig
@@ -82,9 +85,10 @@ def running_subagents() -> list[str]:
 
 
 def cancel_subagent(subagent_id: str) -> bool:
-    """取消一个子代理；返回是否真的发出取消。
+    """取消一个后台子代理；返回是否真的发出取消。
 
-    只取消了这一个 task：同轮其它子代理照常跑，主对话等它们的结果。
+    只取消这一个 task：其它后台子代理和主对话都不受影响。被取消的子代理
+    不会把结果回注给主会话，避免用户按 stop 后反而唤醒主代理。
     """
     task = _RUNNING.get(str(subagent_id or ""))
     if task is None or task.done():
@@ -217,7 +221,12 @@ class Subagent(ToolBase):
 
 Each call creates a fresh agent with its own context and full tools. You define
 its role entirely in `prompt`; there are no predefined agent types. It cannot
-see this conversation and returns only its final text result.
+see this conversation.
+
+The call starts the sub agent in the background and returns immediately with an
+id. It does not wait for the result. Continue with non-overlapping work, or
+finish your reply; the session will later send you a `<subagent-result>` message
+with its final text. Do not poll, sleep, or duplicate the delegated work.
 
 Call this tool several times in one reply to run sub agents concurrently — one
 fresh instance per call — so give each independent task its own call and put
@@ -259,6 +268,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         gate: PermissionGate | None = None,
         toolkit: Toolkit | None = None,
         on_event: Callable[[str, dict], None] | None = None,
+        on_done: Callable[[dict], None] | None = None,
     ) -> None:
         super().__init__()
         self._model = model
@@ -269,6 +279,8 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
         self._toolkit = toolkit
         # 子代理生命周期/流式事件回调；由会话层接进事件总线
         self._on_event = on_event or (lambda _kind, _data: None)
+        # 完成回调：只在本任务成功/失败时触发；取消不触发，避免 stop 后唤醒主代理。
+        self._on_done = on_done or (lambda _data: None)
 
     async def check_permissions(
         self,
@@ -317,15 +329,76 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                 "started_at": started,
             },
         )
-        token = CURRENT_SUBAGENT.set({"id": subagent_id, "label": label})
         progress: dict[str, int] = {"steps": 0}
-        task = asyncio.current_task()
-        if task is not None:
-            _RUNNING[subagent_id] = task
+        begun = {"value": False}
+        # 真正的执行放到独立 task 里，call 立刻返回回执，主 ReAct 循环
+        # 不用等子代理跑完就能继续下一轮推理。task 引用放在 _RUNNING 里，
+        # 面板的 stop 按钮仍可按 id 单独取消。
+        task = asyncio.create_task(
+            self._run_background(
+                subagent_id,
+                label,
+                description,
+                prompt,
+                started,
+                progress,
+                emit,
+                begun,
+            )
+        )
+        _RUNNING[subagent_id] = task
+
+        def stopped_before_start(done_task: asyncio.Task) -> None:
+            # create_task 后任务还没被调度就被 stop：协程体不会执行，
+            # 这里补一条 interrupted 终态，UI 不会永远停在 running。
+            if done_task.cancelled() and not begun["value"]:
+                emit(
+                    "subagent_end",
+                    {
+                        "state": "interrupted",
+                        "seconds": time.monotonic() - started,
+                        "steps": int(progress.get("steps") or 0),
+                        "error": "stopped by user",
+                    },
+                )
+                if _RUNNING.get(subagent_id) is done_task:
+                    _RUNNING.pop(subagent_id, None)
+
+        task.add_done_callback(stopped_before_start)
+        return ToolChunk(
+            content=[
+                TextBlock(
+                    text=(
+                        f"Subagent started in the background: {label} "
+                        f"(id: {subagent_id}).\n"
+                        "It runs independently; do not wait, poll, sleep, or "
+                        "duplicate its work. Continue with non-overlapping work "
+                        "or finish your reply. When it finishes, the session "
+                        "will deliver a <subagent-result> message."
+                    )
+                )
+            ],
+            state=ToolResultState.SUCCESS,
+        )
+
+    async def _run_background(
+        self,
+        subagent_id: str,
+        label: str,
+        description: str,
+        prompt: str,
+        started: float,
+        progress: dict[str, int],
+        emit: Callable[[str, dict], None],
+        begun: dict[str, bool],
+    ) -> None:
+        """在后台跑完一个子代理，结束时把完整结果交给会话层。"""
+        begun["value"] = True
+        token = CURRENT_SUBAGENT.set({"id": subagent_id, "label": label})
         try:
             text, steps = await self._run(description, prompt, emit, progress)
         except asyncio.CancelledError:
-            # 单条 stop 取消的是这一条：把中断结果交回主代理，整轮继续
+            # 用户 stop / 会话收尾取消：只更新 UI 终态，不回注主代理。
             emit(
                 "subagent_end",
                 {
@@ -335,27 +408,39 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                     "error": "stopped by user",
                 },
             )
-            return error_chunk(
-                "Subagent stopped by user; its partial findings are "
-                "unavailable — continue without it."
-            )
-        except Exception as exc:  # 模型/工具异常交还给主代理
+            return
+        except Exception as exc:  # 模型/工具异常交给主代理处理
+            seconds = time.monotonic() - started
             emit(
                 "subagent_end",
                 {
                     "state": "failed",
-                    "seconds": time.monotonic() - started,
-                    "steps": 0,
+                    "seconds": seconds,
+                    "steps": int(progress.get("steps") or 0),
                     "error": str(exc),
                 },
             )
-            return error_chunk(f"Subagent failed: {exc}")
+            self._notify_done(
+                {
+                    "id": subagent_id,
+                    "label": label,
+                    "description": description,
+                    "state": "failed",
+                    "error": str(exc),
+                    "seconds": seconds,
+                    "steps": int(progress.get("steps") or 0),
+                    "finished_at": time.monotonic(),
+                }
+            )
+            return
         finally:
-            _RUNNING.pop(subagent_id, None)
+            current = asyncio.current_task()
+            if current is not None and _RUNNING.get(subagent_id) is current:
+                _RUNNING.pop(subagent_id, None)
             CURRENT_SUBAGENT.reset(token)
 
         seconds = time.monotonic() - started
-        write_subagent_transcript(subagent_id, label, prompt, text)
+        transcript = write_subagent_transcript(subagent_id, label, prompt, text)
         emit(
             "subagent_end",
             {
@@ -365,10 +450,26 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
                 "result": text[:2000],
             },
         )
-        return ToolChunk(
-            content=[TextBlock(text=text or "(subagent returned no text)")],
-            state=ToolResultState.SUCCESS,
+        self._notify_done(
+            {
+                "id": subagent_id,
+                "label": label,
+                "description": description,
+                "state": "completed",
+                "result": text or "(subagent returned no text)",
+                "seconds": seconds,
+                "steps": steps,
+                "transcript": str(transcript) if transcript else "",
+                "finished_at": time.monotonic(),
+            }
         )
+
+    def _notify_done(self, data: dict) -> None:
+        try:
+            self._on_done(data)
+        except Exception:
+            # 回调属于会话层，不能因为回调异常丢掉子代理的终态事件
+            pass
 
     async def _run(
         self,
@@ -731,7 +832,7 @@ specify in a single prompt; sub agents are leaves and cannot delegate further.
 
 def write_subagent_transcript(
     subagent_id: str, label: str, prompt: str, text: str
-) -> None:
+) -> Path | None:
     """子代理完整正文落盘：事件里只传摘要，长输出不进协议。"""
     directory = data_path("subagents")
     try:
@@ -760,5 +861,6 @@ def write_subagent_transcript(
                 stale.unlink()
             except OSError:
                 pass
+        return path
     except OSError:  # 落盘失败不影响子代理结果
-        pass
+        return None

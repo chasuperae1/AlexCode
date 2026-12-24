@@ -92,7 +92,9 @@ class _RunContext:
 def _snapshot_catalog(registered: dict[str, Any], own_name: str) -> dict[str, dict]:
     catalog: dict[str, dict] = {}
     for name in sorted(registered):
-        if name == own_name:
+        # Subagent 的后台回执没有“最终结果”语义，不能当普通工具在脚本里 await；
+        # 需要派发子代理时直接调用 Subagent，让会话层把结果回注成下一轮。
+        if name in (own_name, "Subagent"):
             continue
         tool = getattr(registered[name], "tool", None)
         if tool is None or getattr(tool, "is_external_tool", False):

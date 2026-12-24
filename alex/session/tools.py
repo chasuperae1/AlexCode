@@ -904,7 +904,8 @@ class ToolsMixin:
         return {"stopped": stopped, "id": str(subagent_id or "")}
 
     async def interrupt(self) -> None:
-        """停止当前回复。"""
+        """停止当前回复；按 OpenCode 的语义同时停掉本会话的后台子代理。"""
+        self._cancel_running_subagents()
         if self._queue_active:
             self._queue_stop = True
             if (

@@ -169,6 +169,7 @@ class ReplyMixin:
         *,
         label: str | None = None,
         events: Any = None,
+        force_snapshot: bool = False,
     ) -> None:
         from agentscope.event import (
             ExceedMaxItersEvent,
@@ -199,6 +200,7 @@ class ReplyMixin:
             store=self._snapshots,
             before=self._last_tree,
             images=[str(path) for path in images],
+            mutated=force_snapshot,
         )
         handlers = {
             ThinkingBlockStartEvent: self._on_thinking_start,
@@ -435,6 +437,7 @@ class ReplyMixin:
         finally:
             self._release_turn()
             self._maybe_run_requested_reload()
+            self._schedule_subagent_result_dispatch()
 
     async def _close_turn(self, run: _ReplyRun, content: str) -> None:
         self._flush_deltas()

@@ -516,6 +516,7 @@ class HistoryMixin:
         if self._turn_open():
             raise SessionError("busy", "a reply is still running")
 
+        self._cancel_running_subagents()
         path = project_path("session_file")
         if path.is_file():
             path.unlink()
@@ -544,7 +545,7 @@ class HistoryMixin:
         # 清空后不塞任何占位消息：聊天区应该真正空白，提示只走一次性 toast
         self.history = []
         self._history_base = 0
-        self._subagents = {}
+        self._reset_subagent_state()
         self._progress_state = {"text": "", "tone": "primary"}
         self.stream_text = ""
         self.thinking = ""
@@ -574,6 +575,7 @@ class HistoryMixin:
             raise SessionError("not_ready", "snapshots are not available")
         if self._turn_open():
             raise SessionError("busy", "a reply is still running")
+        self._cancel_running_subagents()
         if not self._checkpoints:
             raise SessionError("not_ready", "No checkpoints yet")
         if index is None:
@@ -679,7 +681,7 @@ class HistoryMixin:
         # 只切显示历史，保留这一轮之前的卡片与步骤行
         self.history = self.history[:cut]
         self._save_history()
-        self._subagents = {}
+        self._reset_subagent_state()
         self._revert["index"] = index
         self._revert["prompt"] = checkpoint.prompt
         await self._rebuild_agent()
@@ -838,6 +840,7 @@ class HistoryMixin:
             raise SessionError("not_ready", "Nothing to redo")
         if self._turn_open():
             raise SessionError("busy", "a reply is still running")
+        self._cancel_running_subagents()
         revert = self._revert
         try:
             files = await self._snapshots.restore(revert["current"])
@@ -854,7 +857,7 @@ class HistoryMixin:
         if not self.history:
             self.history = self._history_from_state(self.agent.state)
         self._save_history()
-        self._subagents = {}
+        self._reset_subagent_state()
         self._revert = None
         await self._rebuild_agent()
         self.emit(

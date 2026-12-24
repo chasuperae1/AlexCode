@@ -319,6 +319,10 @@ def _main_system_prompt(workspace: Path, memory: Path) -> str:
         f"\n当前工作区：{workspace}（不存在时自动创建）。你也可以访问任意绝对路径。\n"
         f"记忆按工作区隔离，目录是 {memory}：日常任务流水在 memory/YYYY-MM-DD.md，"
         "合并后的长期任务记忆是 MEMORY.md，压缩时沉淀的长期经验是 LESSONS.md。\n"
+        "用 Subagent 派发的是后台子代理：调用会立即返回回执，不要等待、轮询、"
+        "sleep 或重复它的工作；继续做不重叠的任务，或者先结束本轮回复。"
+        "子代理完成后，会话会以 <subagent-result> 消息把结果送回来；那是系统"
+        "输入，不是用户发言，直接整合处理即可。\n"
         "修改技能、规则、MCP 或 AlexCode 配置后，如果变更需要重载才生效，"
         "在相关编辑完成后调用 RequestReload 安排本轮回复结束后自动重载，"
         "不要让用户手动输入 /reload。若重载后还需要验证（例如读取新技能或"
@@ -341,6 +345,7 @@ async def build_agent(
         Callable[[str, int | None, int | None], Awaitable[None]] | None
     ) = None,
     on_subagent_event: Callable[[str, dict], None] | None = None,
+    on_subagent_done: Callable[[dict], None] | None = None,
     on_execute_tool_event: Callable[[str, dict], None] | None = None,
     on_continue: Callable[[int, int, list[str]], None] | None = None,
     request_reload: ReloadCallback | None = None,
@@ -352,7 +357,8 @@ async def build_agent(
     )
     gate = gate or PermissionGate()
     toolkit = build_toolkit(backend, mcps)
-    # 并行子代理：同一轮多次调用由框架并发执行，角色由 prompt 定义。
+    # 后台子代理：call 启动独立 task 后立刻返回回执，完成结果由会话层
+    # 通过 on_subagent_done 回注成系统轮次；role 仍全部由 prompt 定义。
     # ``subagent_model`` 为 None 时子代理直接用主模型（没单独配就是继承）。
     await toolkit.add_tool(
         Subagent(
@@ -361,6 +367,7 @@ async def build_agent(
             gate=gate,
             toolkit=toolkit,
             on_event=on_subagent_event,
+            on_done=on_subagent_done,
         )
     )
     # Code Mode：一次 Execute 里用 Python 脚本按顺序/并行编排多个工具（含 MCP），

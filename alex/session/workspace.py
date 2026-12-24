@@ -58,6 +58,7 @@ class WorkspaceMixin:
             "on_compacting": self._notify_compacting,
             "on_compacted": self._on_compacted,
             "on_subagent_event": self._on_subagent_event,
+            "on_subagent_done": self._on_subagent_done,
             "on_execute_tool_event": self._on_execute_tool_event,
             "on_continue": self._on_continue_requested,
             "request_reload": self._request_reload,
@@ -146,7 +147,12 @@ class WorkspaceMixin:
 
     def _maybe_run_requested_reload(self) -> None:
         """会话真正空闲时调度待重载请求；队列/目标/收尾期间先保留标记。"""
-        if not self._reload_requested or self._closed:
+        if self._closed:
+            return
+        if not self._reload_requested:
+            # 没有重载请求时，这个调用点就是“会话刚空下来”的统一入口，
+            # 把排队的后台子代理结果接上。
+            self._schedule_subagent_result_dispatch()
             return
         if self._reload_task is not None and not self._reload_task.done():
             return
@@ -208,6 +214,8 @@ class WorkspaceMixin:
                 await self._continue_after_reload(followup, result)
         if self._reload_requested and not self._closed:
             self._maybe_run_requested_reload()
+        else:
+            self._schedule_subagent_result_dispatch()
 
     async def _continue_after_reload(
         self, followup: str, result: dict[str, Any]
@@ -261,6 +269,9 @@ class WorkspaceMixin:
     async def _reload_now(self) -> dict[str, Any]:
         from alex.core.agent import build_mcps
 
+        # 重载会换掉 runtime：旧子代理持有的 model/backend/gate 不该继续跑，
+        # 也不该在换完后把旧结果回注到新上下文。
+        self._cancel_running_subagents()
         await self._stop_meta_refresh()
         self._stats_epoch += 1
         refreshed = False
@@ -336,6 +347,7 @@ class WorkspaceMixin:
             raise SessionError("busy", "a reply is still running")
         from alex.core.agent import save_state
 
+        self._cancel_running_subagents()
         target = Path(raw).expanduser()
         if not target.is_absolute():
             target = workspace_path() / target
@@ -377,7 +389,7 @@ class WorkspaceMixin:
             self.history = self._restore_history(
                 self._history_from_state(self.agent.state)
             )
-            self._subagents = {}
+            self._reset_subagent_state()
             self.stream_text = ""
             self.thinking = ""
             self._pending_ask = None

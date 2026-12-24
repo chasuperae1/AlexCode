@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import asdict
+from html import escape
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,7 +22,7 @@ from alex.config import (
     workspace_path,
 )
 from alex.core.images import display_text
-from alex.core.snapshots import Checkpoint, SnapshotStore
+from alex.core.snapshots import Checkpoint, SnapshotStore, now_label
 from alex.core.tool_output import merge_tool_item
 
 from alex.session.common import (
@@ -164,6 +166,17 @@ class CoreMixin(BootMixin):
         self._execute_baselines: dict[str, tuple[int, int]] = {}
         # 子代理运行态：id -> 记录；事件/快照据此还原可见性面板
         self._subagents: dict[str, dict[str, Any]] = {}
+        # 后台子代理完成后待回注主会话的结果队列；一次可合并多条结果成
+        # 一个系统轮次，避免一次完成多个子代理时连续唤醒多次模型。
+        self._subagent_results: list[dict[str, Any]] = []
+        self._subagent_results_task: asyncio.Task | None = None
+        self._subagent_wake_again = False
+        # 从结果队列到 submit 的过渡闸：它和 _finishing 一样占住轮次，
+        # 防止用户消息在“准备开结果轮”和“_reply_task 创建”之间抢跑。
+        self._subagent_dispatch_active = False
+        # 取消/清空瞬间的截止时间；早于它的完成回调不再入队，避免旧
+        # 运行时或用户 stop 的子代理在重载后又把主代理唤醒。
+        self._subagent_result_cutoff = 0.0
         self._snapshot_warned = False
         self._last_snapshot_error: str | None = None
         self._last_tree: str | None = None
@@ -360,6 +373,11 @@ class CoreMixin(BootMixin):
         if self._closed:
             return
         self._closed = True
+        self._cancel_running_subagents()
+        if self._subagent_results_task is not None:
+            if not self._subagent_results_task.done():
+                await self._cancel_task(self._subagent_results_task)
+            self._subagent_results_task = None
         # 先停统计：取消后仍要 await 它退出，清 dirty 并关暂停闸，
         # 防止 finally 在关闭后又拉起一个刷新协程。
         await self._stop_meta_refresh()
@@ -588,9 +606,9 @@ class CoreMixin(BootMixin):
             self.emit(kind, {**data, **record_payload("subagent", entry)})
             return
         if record is None:
-            record = self._subagents[subagent_id] = new_subagent_record(
-                subagent_id, data
-            )
+            # 清空/撤销/切工作区会重置注册表；旧任务的迟到事件直接丢弃，
+            # 不能在已经换掉的会话里重新长出一条子代理记录。
+            return
         if kind == "subagent_delta":
             self._append_subagent_transcript(
                 record, apply_subagent_delta(record, data)
@@ -633,6 +651,153 @@ class CoreMixin(BootMixin):
         record["waiting_tool"] = str(tool or "") if waiting else ""
         self._save_subagent_entry(subagent_id, self._subagent_entry(record))
         self._save_history()
+
+    def _on_subagent_done(self, data: dict[str, Any]) -> None:
+        """后台子代理完成回调：入队并在会话空闲时自动开一轮处理结果。
+
+        这和三步式会话事件分开：``subagent_end`` 负责 UI / 历史终态，这里
+        额外拿到完整正文（事件里只有 2000 字摘要），用于回注主代理。
+        """
+        if self._closed or not isinstance(data, dict):
+            return
+        if float(data.get("finished_at") or 0.0) <= self._subagent_result_cutoff:
+            return
+        subagent_id = str(data.get("id") or "")
+        if subagent_id not in self._subagents:
+            return
+        self._subagent_results.append(dict(data))
+        self._schedule_subagent_result_dispatch()
+
+    def _schedule_subagent_result_dispatch(self) -> None:
+        """安排一次空闲检查；已有检查任务时只打一个“结束后再看”标记。"""
+        if self._closed or not self._subagent_results:
+            return
+        task = self._subagent_results_task
+        if task is not None and not task.done():
+            self._subagent_wake_again = True
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._subagent_wake_again = False
+        self._subagent_results_task = loop.create_task(
+            self._maybe_run_subagent_results()
+        )
+
+    async def _maybe_run_subagent_results(self) -> None:
+        """会话真正空闲时，把已完成的后台子代理结果合并成系统轮次。"""
+        try:
+            if self._closed or not self._subagent_results:
+                return
+            if self._turn_open() or self._reload_requested or self._reloading:
+                return
+            if self._goal_state is not None or self._goal_confirming:
+                return
+            batch = list(self._subagent_results)
+            self._subagent_results.clear()
+            prompt, shown, payload = self._build_subagent_result_turn(batch)
+            self._subagent_dispatch_active = True
+            try:
+                await self.submit(
+                    prompt,
+                    display=shown,
+                    kind=AUTO_FOLLOWUP,
+                    payload=payload,
+                    _internal=True,
+                    force_snapshot=True,
+                )
+            except SessionError:
+                # 会话刚好被关闭 / 进入别的轮次：放回队首，等下一个空闲点。
+                self._subagent_results[:0] = batch
+                return
+            finally:
+                self._subagent_dispatch_active = False
+        finally:
+            current = asyncio.current_task()
+            if self._subagent_results_task is current:
+                self._subagent_results_task = None
+            if self._subagent_wake_again:
+                self._subagent_wake_again = False
+                self._schedule_subagent_result_dispatch()
+
+    _SUBAGENT_RESULT_CHARS = 16000
+
+    def _build_subagent_result_turn(
+        self, batch: list[dict[str, Any]]
+    ) -> tuple[str, str, dict[str, Any]]:
+        """把一批子代理结果组织成主代理可读的 prompt 和现有自动轮次载荷。"""
+        blocks: list[str] = []
+        labels: list[str] = []
+        ids: list[str] = []
+        for item in batch:
+            subagent_id = str(item.get("id") or "")
+            label = str(item.get("label") or "Subagent")
+            state = str(item.get("state") or "completed")
+            ids.append(subagent_id)
+            labels.append(label)
+            if state == "completed":
+                body = str(item.get("result") or "(subagent returned no text)")
+            else:
+                body = "Error: " + str(item.get("error") or "Subagent failed")
+            if len(body) > self._SUBAGENT_RESULT_CHARS:
+                transcript = str(item.get("transcript") or "")
+                suffix = (
+                    f"; full transcript: {transcript}"
+                    if transcript
+                    else ""
+                )
+                body = (
+                    body[: self._SUBAGENT_RESULT_CHARS]
+                    + f"\n…(truncated{suffix})"
+                )
+            blocks.append(
+                f'<subagent-result id="{escape(subagent_id)}" '
+                f'label="{escape(label)}" state="{escape(state)}">\n'
+                f"{body}\n</subagent-result>"
+            )
+        if len(batch) == 1:
+            summary = f"Background subagent finished: {labels[0]}"
+        else:
+            shown = ", ".join(labels[:3])
+            if len(labels) > 3:
+                shown += f", +{len(labels) - 3} more"
+            summary = f"{len(batch)} background subagents finished: {shown}"
+        prompt = (
+            "Background subagent results arrived from the session. "
+            "This is system-delivered input, not a user message.\n\n"
+            + "\n\n".join(blocks)
+            + "\n\nIntegrate these results into the work. Do not poll, sleep, "
+            "or dispatch the same subagents again. If other subagents are still "
+            "running, continue with non-overlapping work or finish your reply; "
+            "their results will arrive the same way."
+        )
+        payload = {
+            "label": "Subagent result" if len(batch) == 1 else "Subagent results",
+            "followup": summary,
+            "trigger": "Subagent.background",
+            "status": f"{len(batch)} completed",
+            "prompt": prompt,
+            "created_at": now_label(),
+            "subagent_ids": ids,
+        }
+        return prompt, summary, payload
+
+    def _cancel_running_subagents(self) -> None:
+        """取消本会话仍在跑的后台子代理，并丢弃尚未回注的完成结果。"""
+        from alex.core.subagents import cancel_subagent
+
+        self._subagent_result_cutoff = time.monotonic()
+        self._subagent_results.clear()
+        for subagent_id, record in list(self._subagents.items()):
+            if str(record.get("status") or "") == "running":
+                cancel_subagent(subagent_id)
+
+    def _reset_subagent_state(self) -> None:
+        """清空会话/撤销/换工作区时，连同后台结果队列一起丢弃。"""
+        self._subagents = {}
+        self._subagent_results.clear()
+        self._subagent_result_cutoff = time.monotonic()
 
     def _tasks_payload(self) -> dict[str, Any]:
         if self.agent is None:
@@ -687,7 +852,13 @@ class CoreMixin(BootMixin):
         单看 ``_busy`` 不够：``submit`` 在检查通过之后才创建 ``_reply_task``，
         这中间若再进来一条请求，attr 还在但 ``_busy`` 仍是 False。
         """
-        if self._finishing or self._busy or self._queue_active or self._reloading:
+        if (
+            self._finishing
+            or self._busy
+            or self._queue_active
+            or self._reloading
+            or self._subagent_dispatch_active
+        ):
             return True
         if self._goal_confirming:
             return True
@@ -702,6 +873,8 @@ class CoreMixin(BootMixin):
         display: str | None = None,
         kind: str = USER,
         payload: dict[str, Any] | None = None,
+        _internal: bool = False,
+        force_snapshot: bool = False,
     ) -> int:
         """发起一轮回复，返回 exchange_id。
 
@@ -713,7 +886,9 @@ class CoreMixin(BootMixin):
         await self._wait_ready(timeout=30)
         if self.agent is None:
             raise SessionError("not_ready", "session is not ready")
-        if self._turn_open():
+        if self._turn_open() and not (
+            _internal and self._subagent_dispatch_active
+        ):
             raise SessionError("busy", "a reply is already running")
         if self._revert is not None:
             self.commit_revert()
@@ -742,7 +917,13 @@ class CoreMixin(BootMixin):
         self._save_history()
         self.emit("exchange_start", event)
         self._reply_task = asyncio.create_task(
-            self._reply(text, history_start, exchange_id, paths)
+            self._reply(
+                text,
+                history_start,
+                exchange_id,
+                paths,
+                force_snapshot=force_snapshot,
+            )
         )
         # 让这一轮先跑起来：否则紧接着的 stop 会取消一个还没执行的任务，
         # 收尾（写历史、记检查点）根本没机会跑，这条消息就没有可回滚的检查点。
@@ -770,6 +951,9 @@ class CoreMixin(BootMixin):
         return model, build_model(on_retry=self._on_model_retry, cfg=cfg)
 
     async def _rebuild_agent(self) -> None:
+        # 重建会换掉 model/backend/gate，旧后台子代理不该拿旧 runtime 继续跑，
+        # 也不该把结果回注到新装配的上下文里。
+        self._cancel_running_subagents()
         # 先把旧统计任务停干净再换 agent：旧采样既不能继续跑，也不能在
         # finally 里复活。成功、失败、取消都由 finally 恢复暂停闸。
         await self._stop_meta_refresh()
