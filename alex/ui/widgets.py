@@ -8,6 +8,7 @@ import re
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
+from textual.color import Color
 from textual._wrap import compute_wrap_offsets
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -36,11 +37,24 @@ class PromptInput(TermPromptInput):
     MAX_VISIBLE_LINES = 6
     _last_height: int | None = None
     _last_highlight_text: str | None = None
+    _frameless = False
 
     BINDINGS = [
         # 有些终端把 Ctrl+V 自己吃掉做文本粘贴，这条按键能绕过去
         Binding("ctrl+alt+v", "paste_image", "Paste image", show=False),
     ]
+
+    def set_frameless(self, enabled: bool = True) -> None:
+        """嵌进外层输入框容器时去掉自身边框，由外层统一画框。"""
+        self._frameless = bool(enabled)
+        if enabled:
+            transparent = Color(0, 0, 0, 0)
+            self.styles.border = ("none", transparent)
+            self.styles.padding = 0
+            self.styles.margin = 0
+            self.styles.background = transparent
+        self._last_height = None
+        self._sync_height()
 
     def _sync_height(self) -> None:
         """按实际显示行数（含自动换行）调整高度，最多 6 行。"""
@@ -49,18 +63,17 @@ class PromptInput(TermPromptInput):
         except Exception:
             width = 0
         if width <= 0:
-            super()._sync_height()
-            return
-        try:
-            lines = sum(
-                len(compute_wrap_offsets(line, width, tab_size=4)) + 1
-                for line in self.document.lines
-            )
-        except Exception:
-            super()._sync_height()
-            return
+            lines = self.text.count("\n") + 1
+        else:
+            try:
+                lines = sum(
+                    len(compute_wrap_offsets(line, width, tab_size=4)) + 1
+                    for line in self.document.lines
+                )
+            except Exception:
+                lines = self.text.count("\n") + 1
         lines = min(self.MAX_VISIBLE_LINES, max(1, lines))
-        height = lines + 2  # 上下边框
+        height = lines if self._frameless else lines + 2  # 外层框自己负责上下边框
         # 高度未变时跳过赋值，避免触发不必要的布局重排
         if height == self._last_height:
             return
@@ -116,6 +129,16 @@ class PromptInput(TermPromptInput):
         theme = getattr(self, "_theme", None)
         if theme is not None:
             theme.syntax_styles["image-token"] = self.TOKEN_STYLE
+
+    def watch_disabled(self, disabled: bool) -> None:
+        """把输入框的禁用状态同步给外层输入框容器（语音入口随之变灰）。"""
+        parent = self.parent
+        while parent is not None:
+            sync = getattr(parent, "sync_prompt_disabled", None)
+            if callable(sync):
+                sync(disabled)
+                return
+            parent = parent.parent
 
     def on_text_area_changed(self, event) -> None:
         super().on_text_area_changed(event)

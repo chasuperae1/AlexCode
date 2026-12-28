@@ -172,6 +172,7 @@ class InputCommandMixin:
             " · /init memory clear memory"
             " · paste an image path or /image <path> [prompt]"
             " · F6 / Alt+V / Ctrl+V paste clipboard screenshot"
+            " · F8 voice input (UI preview; transcription backend not wired yet)"
             " · click a user message to restore it"
             " · click a change summary to view its diff"
             " · /reload reload config · /clear clear session"

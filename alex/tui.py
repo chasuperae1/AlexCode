@@ -45,6 +45,7 @@ from alex.ui.state import _load_ui_state
 from alex.ui.themes import DEFAULT_THEME, THEMES
 from alex.ui.view_state import ChatViewState
 from alex.ui.widgets import PromptInput
+from alex.ui.voice_prompt import VoicePromptBox
 
 # 以下符号不再被 tui.py 直接使用，但仍是 ``alex.tui`` 的公开导入面：
 # 测试通过 ``monkeypatch.setattr(tui, ...)`` 打桩，UI mixin 经 facade 读取。
@@ -124,6 +125,7 @@ class AlexApp(
         # 留终端不占用的键给截图粘贴用
         ("alt+v", "paste_image", "Paste image"),
         ("f6", "paste_image", "Paste image"),
+        ("f8", "voice_toggle", "Voice"),
         Binding("up", "palette_up", "Previous command", priority=True, show=False),
         Binding("down", "palette_down", "Next command", priority=True, show=False),
         Binding("enter", "palette_accept", "Run command", priority=True, show=False),
@@ -341,9 +343,12 @@ class AlexApp(
                     yield Static("", id="progress-tag")
                     yield Static("", id="bottom-spacer")
                     yield Static("Jump to latest", id="jump")
-                yield PromptInput(
-                    id="prompt",
-                    placeholder=PROMPT_PLACEHOLDER,
+                yield VoicePromptBox(
+                    PromptInput(
+                        id="prompt",
+                        placeholder=PROMPT_PLACEHOLDER,
+                    ),
+                    id="prompt-box",
                 )
             with Horizontal(id="statusbar"):
                 yield Static("", id="workspace-line")

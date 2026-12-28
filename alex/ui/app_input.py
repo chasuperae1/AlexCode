@@ -15,6 +15,7 @@ from alex.daemon.client import LinkError
 from alex.screens.permission import PermissionScreen
 from alex.ui.facade import _facade
 from alex.ui.widgets import PromptInput
+from alex.ui.voice_prompt import VoiceInputState, VoicePromptBox
 
 from alex.ui.app_input_queue import InputQueueMixin
 from alex.ui.app_input_settings import InputSettingsMixin
@@ -37,6 +38,39 @@ def _taken_image_numbers(text: str) -> set[int]:
 class InputMixin(InputQueueMixin, InputSettingsMixin, InputCommandMixin):
     """输入与命令：快捷键动作、队列、粘贴、发送、权限、设置、斜杠命令。"""
 
+    def _voice_box(self) -> VoicePromptBox | None:
+        try:
+            return self.query_one("#prompt-box", VoicePromptBox)
+        except Exception:
+            return None
+
+    def action_voice_toggle(self) -> None:
+        """前端语音入口：只切界面状态，录音 / 转写后端由后续接入。"""
+        box = self._voice_box()
+        if box is None:
+            return
+        state = box.state
+        if state is VoiceInputState.LISTENING:
+            box.start_transcribing()
+        elif state is VoiceInputState.TRANSCRIBING:
+            box.cancel()
+        elif not box.prompt.disabled:
+            box.start_listening()
+
+    def on_voice_prompt_box_pressed(
+        self, event: VoicePromptBox.Pressed
+    ) -> None:
+        """点击输入框内的 Voice / Stop / Cancel / Retry。"""
+        box = self._voice_box()
+        if box is None:
+            return
+        event.stop()
+        if event.state is VoiceInputState.LISTENING:
+            box.start_transcribing()
+        elif event.state is VoiceInputState.TRANSCRIBING:
+            box.cancel()
+        elif not box.prompt.disabled:
+            box.start_listening()
 
     def action_palette_cancel(self) -> None:
         self._hide_palette()

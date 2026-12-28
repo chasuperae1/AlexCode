@@ -80,6 +80,10 @@ class InputQueueMixin:
         if isinstance(self.screen, DirectoryPicker):
             self.screen.dismiss(None)
             return
+        voice_box = self._voice_box()
+        if voice_box is not None and voice_box.is_active:
+            voice_box.cancel()
+            return
         if self._subagent_view_open:
             self.close_subagents()
             return
