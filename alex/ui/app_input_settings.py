@@ -30,6 +30,7 @@ class InputSettingsMixin:
     def _start_settings_spinner(self) -> None:
         """Settings 文字左侧显示加载指示，和对话中的 spinner 同款。"""
         spinner = self.query_one("#settings-spinner", Static)
+        self._settings_spinner_widget = spinner
         self._settings_spinner_frame = 0
         spinner.update(self._settings_spinner_text())
         spinner.display = True
@@ -45,16 +46,21 @@ class InputSettingsMixin:
         return Text(frame, style=f"bold {self.current_theme.accent}")
 
     def _tick_settings_spinner(self) -> None:
+        # 设置弹层挂载期间 active screen 已切走；用启动时拿到的控件引用，
+        # 不能每次都 query_one 当前 screen。
+        spinner = getattr(self, "_settings_spinner_widget", None)
+        if spinner is None or not spinner.is_mounted:
+            return
         self._settings_spinner_frame += 1
-        self.query_one("#settings-spinner", Static).update(
-            self._settings_spinner_text()
-        )
+        spinner.update(self._settings_spinner_text())
 
     def _stop_settings_spinner(self) -> None:
         if self._settings_spinner_timer is not None:
             self._settings_spinner_timer.stop()
             self._settings_spinner_timer = None
-        self.query_one("#settings-spinner", Static).display = False
+        spinner = getattr(self, "_settings_spinner_widget", None)
+        if spinner is not None:
+            spinner.display = False
 
     async def _open_settings_async(self) -> None:
         started = time.monotonic()
@@ -89,12 +95,22 @@ class InputSettingsMixin:
         remain = 0.35 - (time.monotonic() - started)
         if remain > 0:
             await asyncio.sleep(remain)
-        self._stop_settings_spinner()
         self._settings_open = True
         self._settings_screen = screen
+        closed = asyncio.get_running_loop().create_future()
+
+        def _on_closed(result: Any) -> None:
+            if not closed.done():
+                closed.set_result(result)
+
         try:
-            changed = await self.push_screen_wait(screen)
+            await self.push_screen(screen, callback=_on_closed)
+            # 等设置页真正挂载完成再停 spinner；挂载期间定时器继续推进，
+            # 不再提前停在某一帧。
+            self._stop_settings_spinner()
+            changed = await closed
         finally:
+            self._stop_settings_spinner()
             self._settings_open = False
             self._settings_screen = None
         # 关页后若立刻 rebuild_agent，必须等仍在写的开关请求落盘，

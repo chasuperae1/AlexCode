@@ -318,6 +318,7 @@ class AlexApp(
         self._subagent_catalog: dict[str, dict] = {}
         self._settings_spinner_frame = 0
         self._settings_spinner_timer = None
+        self._settings_spinner_widget = None
         # 设置页是否正盖在聊天区上：主题重建要等关页再做，省掉看不见的重建
         self._settings_open = False
         self._theme_rebuild_pending = False
