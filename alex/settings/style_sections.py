@@ -161,7 +161,7 @@ SETTINGS_SECTIONS_CSS = """
         padding: 0 1;
         border: round $primary 22%;
         border-left: thick $primary;
-        background: $background;
+        background: transparent;
     }
     SettingsScreen .settings-token-card {
         height: auto;

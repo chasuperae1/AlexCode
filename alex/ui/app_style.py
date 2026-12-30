@@ -189,12 +189,12 @@ APP_CSS = """
         border-left: thick $error;
     }
     .subagent-card.-selected {
-        background: $primary 12%;
+        background: transparent;
         border: round $primary 45%;
         border-left: thick $primary;
     }
     .subagent-card.waiting.-selected {
-        background: $warning 10%;
+        background: transparent;
         border-left: thick $warning;
     }
     .subagent-card.done.-selected {

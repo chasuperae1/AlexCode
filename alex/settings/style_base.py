@@ -125,6 +125,6 @@ SETTINGS_BASE_CSS = """
         height: 100%;
         padding: 1 2;
         border: round $primary 22%;
-        background: $background;
+        background: transparent;
     }
 """

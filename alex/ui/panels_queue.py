@@ -37,7 +37,7 @@ class QueueCard(Vertical):
         height: auto;
         margin: 1 0 0 0;
         padding: 0 1;
-        background: $background;
+        background: transparent;
         border: round $primary 35%;
     }
     QueueCard .q-head { height: 1; }

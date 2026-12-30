@@ -167,7 +167,7 @@ class VoicePromptBox(Vertical):
     VoicePromptBox {
         height: auto;
         border: round $primary 40%;
-        background: $background;
+        background: transparent;
         padding: 0 1;
     }
     VoicePromptBox.-focused {
@@ -178,19 +178,19 @@ class VoicePromptBox(Vertical):
     }
     VoicePromptBox.-listening {
         border: round $primary;
-        background: $primary 4%;
+        background: transparent;
     }
     VoicePromptBox.-transcribing {
         border: round $accent 60%;
-        background: $accent 4%;
+        background: transparent;
     }
     VoicePromptBox.-inserted {
         border: round $success 65%;
-        background: $success 5%;
+        background: transparent;
     }
     VoicePromptBox.-error {
         border: round $error 65%;
-        background: $error 8%;
+        background: transparent;
     }
 
     VoicePromptBox .voice-main-row {

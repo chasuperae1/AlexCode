@@ -22,7 +22,7 @@ class GoalCard(Vertical):
         height: auto;
         margin: 1 0 0 0;
         padding: 0 0 0 1;
-        background: $background;
+        background: transparent;
         border-left: solid $primary 45%;
     }
     GoalCard.-confirming {

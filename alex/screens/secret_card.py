@@ -120,7 +120,7 @@ class SecretCard(Vertical):
         margin: 1 0 1 0;
         padding: 0 1;
         border: round $warning 35%;
-        background: $surface;
+        background: transparent;
     }
     SecretCard:focus-within {
         border: round $warning;
@@ -638,7 +638,7 @@ class SecretUseCard(Vertical):
         margin: 1 0 1 0;
         padding: 0 1;
         border: round $warning 35%;
-        background: $surface;
+        background: transparent;
     }
     SecretUseCard:focus {
         border: round $warning;
