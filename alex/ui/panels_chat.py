@@ -191,6 +191,9 @@ class ChatLog(VerticalScroll):
         background: $accent 8%;
         border: round $accent 35%;
     }
+    ChatLog .auto-followup.-open {
+        padding: 0 1 1 1;
+    }
     ChatLog .auto-followup:hover,
     ChatLog .auto-followup:focus {
         border: round $accent 70%;
@@ -226,9 +229,9 @@ class ChatLog(VerticalScroll):
     ChatLog .auto-payload {
         display: none;
         height: auto;
-        margin: 0 0 1 0;
-        padding: 0 1;
-        background: $surface;
+        margin: 0;
+        padding: 1 0 0 2;
+        background: transparent;
         color: $text-muted;
     }
     ChatLog .auto-followup.-open .auto-payload {
