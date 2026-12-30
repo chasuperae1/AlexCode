@@ -188,7 +188,7 @@ class ChatLog(VerticalScroll):
         height: auto;
         margin: 1 0 0 0;
         padding: 0 1;
-        background: $accent 8%;
+        background: transparent;
         border: round $accent 35%;
     }
     ChatLog .auto-followup.-open {
