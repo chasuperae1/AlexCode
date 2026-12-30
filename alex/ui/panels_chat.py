@@ -174,14 +174,14 @@ class ChatLog(VerticalScroll):
     }
 
     ChatLog .user-bubble {
-        background: transparent;
-        border: round $primary 30%;
+        background: $primary 18%;
+        border: round $primary 18%;
         padding: 0 1;
         margin: 0;
     }
     ChatLog .user-bubble:hover {
-        background: transparent;
-        border: round $primary 55%;
+        background: $primary 32%;
+        border: round $primary 32%;
     }
     ChatLog .auto-followup {
         width: 1fr;
