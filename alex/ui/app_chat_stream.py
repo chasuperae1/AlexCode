@@ -69,7 +69,7 @@ class ChatStreamMixin:
 
     def _ensure_concise_summary(self) -> ConciseSummary | None:
         """重建/权限/提问补卡时，保证简洁模式始终有本轮 step 卡。"""
-        if not self._concise:
+        if not self._concise or getattr(self, "_hidden_turn", False):
             return None
         card = self._concise_card_widget()
         if card is None:

@@ -89,6 +89,7 @@ class _HistoryBuild:
     theme: Any
     concise: bool
     remaining: list[Checkpoint]
+    hidden_turn: bool = False
     widgets: list = field(default_factory=list)
     inline_diffs: list[tuple[int, InlineDiffCard]] = field(default_factory=list)
     tool_cards: list[tuple[int, ToolDiffCard]] = field(default_factory=list)
@@ -720,6 +721,8 @@ class HistoryMixin:
             kind, text = history[position]
             if kind == AUTO_FOLLOWUP:
                 data = auto_followup_data(text)
+                if data.get("hidden"):
+                    continue
                 line = (data.get("followup") or data.get("label") or "").strip()
                 if line:
                     return f"“↻ {line.splitlines()[0][:46]}”"
@@ -1586,6 +1589,7 @@ class HistoryMixin:
     ) -> None:
         if build.concise and (build.pending or build.deferred):
             self._flush_pending(build)
+        build.hidden_turn = False
         exchange_id = self._claim_turn_checkpoint(
             build, index, content, checkpoint_by_user
         )
@@ -1605,13 +1609,15 @@ class HistoryMixin:
         if build.concise and (build.pending or build.deferred):
             self._flush_pending(build)
         data = auto_followup_data(content)
+        build.hidden_turn = bool(data.get("hidden"))
         prompt = data.get("prompt") or data.get("followup") or ""
         exchange_id = self._claim_turn_checkpoint(
             build, index, prompt, checkpoint_by_user
         )
-        build.widgets.extend(
-            self._make_block_widgets(AUTO_FOLLOWUP, content, exchange_id)
-        )
+        if not build.hidden_turn:
+            build.widgets.extend(
+                self._make_block_widgets(AUTO_FOLLOWUP, content, exchange_id)
+            )
         build.current_exchange = exchange_id
         build.turn_widget_start = len(build.widgets)
 
@@ -1749,6 +1755,11 @@ class HistoryMixin:
     def _flush_pending(
         self, build: _HistoryBuild, checkpoint: Checkpoint | None = None
     ) -> None:
+        if build.hidden_turn:
+            # 隐形的自动续跑轮不出步骤卡，工具/思考记录也不单独堆到屏上。
+            build.pending = []
+            build.pending_start = None
+            build.pending_end = 0
         if build.pending:
             exchange_id = (
                 checkpoint.exchange_id

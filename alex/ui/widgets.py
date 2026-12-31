@@ -7,6 +7,7 @@ import re
 
 from rich.style import Style
 from rich.text import Text
+from typing import Any
 from textual import events, on
 from textual.color import Color
 from textual._wrap import compute_wrap_offsets
@@ -214,7 +215,7 @@ class UserMessage(Static):
         self.message_text = message_text
 
 
-def auto_followup_data(content) -> dict[str, str]:
+def auto_followup_data(content) -> dict[str, Any]:
     """把会话自动发起轮次的 JSON 历史（或字典）整理成界面字段。"""
     data: dict = {}
     if isinstance(content, dict):
@@ -259,6 +260,7 @@ def auto_followup_data(content) -> dict[str, str]:
         "status": status,
         "prompt": prompt,
         "time": time_label,
+        "hidden": bool(data.get("hidden")),
     }
 
 

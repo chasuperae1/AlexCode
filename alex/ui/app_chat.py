@@ -19,7 +19,12 @@ from alex.ui.files import (
     split_file_links,
 )
 from alex.ui.panels import ChatLog, GoalCard, QueueCard
-from alex.ui.widgets import AutoFollowupBlock, PromptInput, UserMessage
+from alex.ui.widgets import (
+    AutoFollowupBlock,
+    PromptInput,
+    UserMessage,
+    auto_followup_data,
+)
 
 from alex.ui.app_chat_stream import ChatStreamMixin
 from alex.ui.app_chat_diff import ChatDiffMixin
@@ -66,9 +71,10 @@ class ChatMixin(ChatStreamMixin, ChatDiffMixin):
                 )
             )
         elif kind == AUTO_FOLLOWUP:
-            widgets.append(
-                AutoFollowupBlock(content, theme, exchange_id=exchange_id)
-            )
+            if not auto_followup_data(content).get("hidden"):
+                widgets.append(
+                    AutoFollowupBlock(content, theme, exchange_id=exchange_id)
+                )
         elif kind == ASSISTANT:
             widgets.append(role_block("Alex", theme))
             widgets.extend(self._assistant_content_widgets(content))

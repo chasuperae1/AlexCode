@@ -214,16 +214,21 @@ class EventRouterMixin:
         payload = data.get("payload")
         payload = payload if isinstance(payload, dict) else None
         self.view.begin_exchange(exchange_id, text, kind=kind, payload=payload)
+        hidden_followup = (
+            kind == AUTO_FOLLOWUP and bool((payload or {}).get("hidden"))
+        )
+        self._hidden_turn = hidden_followup
         if kind == AUTO_FOLLOWUP:
-            content = json.dumps(payload or {}, ensure_ascii=False)
-            self._append_block(AUTO_FOLLOWUP, content, exchange_id)
+            if not hidden_followup:
+                content = json.dumps(payload or {}, ensure_ascii=False)
+                self._append_block(AUTO_FOLLOWUP, content, exchange_id)
         else:
             self._append_block(USER, text, exchange_id)
         # 新的一轮开始：上一轮“已完成”的子代理标识立即收起；
         # 如果本轮又派发子代理，会在 subagent_start 时重新出现。
         self._subagent_done_at = None
         self._refresh_task_status()
-        if self._concise:
+        if self._concise and not hidden_followup:
             self._begin_concise_summary()
 
     def _on_thinking_start(self, data: dict) -> None:

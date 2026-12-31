@@ -32,9 +32,11 @@ from alex.config import (
 )
 from alex.core import delegation, reasoning
 from alex.core.mcp import last_failures
-from alex.core.snapshots import SnapshotStore
+from alex.core.snapshots import SnapshotStore, now_label
 
-from alex.session.common import SessionError
+from alex.session.common import AUTO_FOLLOWUP, SessionError
+
+RELOAD_FOLLOWUP_PROMPT = "continue where you left"
 
 
 class WorkspaceMixin:
@@ -200,10 +202,45 @@ class WorkspaceMixin:
             if reason:
                 text += f" · {reason[:80]}"
             self._notice(text, title="Reloaded", timeout=4)
+            if not self._closed:
+                await self._continue_after_reload(result)
         if self._reload_requested and not self._closed:
             self._maybe_run_requested_reload()
         else:
             self._schedule_subagent_result_dispatch()
+
+    async def _continue_after_reload(self, result: dict[str, Any]) -> None:
+        """重载成功后自动续跑一轮；提示词固定且界面上不显示触发轮次。"""
+        failed = result.get("mcp_failed") or []
+        status = (
+            f"{result.get('mcp_servers', 0)} MCP server(s) · "
+            f"model {result.get('model', '?')}"
+        )
+        if failed:
+            status += f" · failed: {', '.join(str(x) for x in failed)}"
+        payload = {
+            "label": "Post-reload continuation",
+            "followup": RELOAD_FOLLOWUP_PROMPT,
+            "trigger": "RequestReload",
+            "status": status,
+            "prompt": RELOAD_FOLLOWUP_PROMPT,
+            "created_at": now_label(),
+            "hidden": True,
+        }
+        try:
+            await self.submit(
+                RELOAD_FOLLOWUP_PROMPT,
+                display=RELOAD_FOLLOWUP_PROMPT,
+                kind=AUTO_FOLLOWUP,
+                payload=payload,
+            )
+        except SessionError as exc:
+            self._notice(
+                f"Auto follow-up skipped: {exc}",
+                title="Reload",
+                severity="warning",
+                timeout=6,
+            )
 
     async def reload(self) -> dict[str, Any]:
         current = asyncio.current_task()

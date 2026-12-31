@@ -1326,7 +1326,9 @@ Use this after creating or changing skills, rules, MCP server settings, or
 AlexCode configuration that is read at startup / reload time. The tool does
 not reload in the middle of a reply: it marks a reload to run automatically
 once the current reply and its cleanup have completely finished, so the new
-runtime is ready for the next turn. Do not ask the user to type /reload after
+runtime is ready for the next turn. After a successful reload the session
+automatically starts a continuation turn with the fixed input "continue where
+you left"; you cannot customize it. Do not ask the user to type /reload after
 calling it; call RequestReload once after all related edits are complete.
 Multiple calls in one turn are merged into a single reload.
 
@@ -1379,8 +1381,11 @@ reason: optional short note explaining what changed, for the reload log/notice."
             )
         message = (
             "Reload scheduled after this reply finishes. The runtime will "
-            "be reloaded automatically once this reply has fully ended; do "
-            "not ask the user to run /reload. Finish this reply now."
+            "be reloaded automatically once this reply has fully ended, then "
+            "the session will continue in a new turn with the fixed input "
+            "'continue where you left'; you cannot customize that input. Do "
+            "not ask the user to run /reload or send another message. Finish "
+            "this reply now."
         )
         return ToolChunk(
             content=[TextBlock(text=message)],
