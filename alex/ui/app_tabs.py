@@ -48,6 +48,10 @@ class WorkspaceTab:
     workspace: Path
     link: Any = None
     busy: bool = False
+    # Subagents still working after the main reply ended. Kept separate from
+    # ``busy`` so closing/running semantics of the main reply stay unchanged,
+    # while the tab glyph/spinner can treat the workspace as still working.
+    subagent_ids: set[str] = field(default_factory=set, repr=False)
     unread: bool = False
     need: bool = False
     failed: bool = False
@@ -67,6 +71,11 @@ class WorkspaceTab:
     @property
     def name(self) -> str:
         return self.short_name()
+
+    @property
+    def working(self) -> bool:
+        """Whether the workspace still has visible work (main reply or subagents)."""
+        return self.busy or bool(self.subagent_ids)
 
 
 def _usable(link: Any) -> bool:
@@ -148,7 +157,7 @@ class TabsMixin:
         theme = self.current_theme
         if tab.need:
             return "?", f"bold {theme.warning}"
-        if tab.busy:
+        if tab.working:
             frame = self._spinner_frames[
                 self._spinner_index % len(self._spinner_frames)
             ]
@@ -348,11 +357,11 @@ class TabsMixin:
         """任一标签在跑就该推进动画帧，不看当前选中的是谁。"""
         if getattr(self, "_busy", False):
             return True
-        return any(tab.busy for tab in getattr(self, "_tabs", ()))
+        return any(tab.working for tab in getattr(self, "_tabs", ()))
 
     def _tick_tabs_bar(self) -> None:
         """有标签在跑时按帧重画一次；由 ``_tick_spinner`` 统一驱动。"""
-        if any(tab.busy for tab in getattr(self, "_tabs", ())):
+        if any(tab.working for tab in getattr(self, "_tabs", ())):
             self._refresh_tabs_bar()
 
     # ------------------------------------------------------------------ 连接
@@ -511,6 +520,12 @@ class TabsMixin:
                 setattr(tab, name, value)
                 changed = True
 
+        def set_subagents(ids: set[str]) -> None:
+            nonlocal changed
+            if tab.subagent_ids != ids:
+                tab.subagent_ids = ids
+                changed = True
+
         if kind == "status":
             busy = bool(data.get("busy"))
             set_flag("busy", busy)
@@ -521,9 +536,32 @@ class TabsMixin:
         elif kind == "snapshot":
             payload = data.get("payload") if isinstance(data.get("payload"), dict) else data
             set_flag("busy", bool(payload.get("busy")))
+            if isinstance(payload.get("subagents"), list):
+                set_subagents(
+                    {
+                        str(item.get("id") or "")
+                        for item in payload["subagents"]
+                        if isinstance(item, dict)
+                        and (
+                            item.get("waiting")
+                            or str(item.get("status") or "") == "running"
+                        )
+                        and item.get("id")
+                    }
+                )
             # 接管只认结构完整的未决请求：读不到不等于没有了，别替用户清掉
             set_flag("need", self._snapshot_need(payload, getattr(tab, "need", False)))
             set_flag("failed", str(payload.get("phase") or "") == "failed")
+        elif kind == "subagent_start":
+            subagent_id = str(data.get("id") or "")
+            if subagent_id:
+                set_subagents(set(tab.subagent_ids) | {subagent_id})
+        elif kind == "subagent_end":
+            subagent_id = str(data.get("id") or "")
+            if subagent_id and subagent_id in tab.subagent_ids:
+                set_subagents(set(tab.subagent_ids) - {subagent_id})
+        elif kind == "history_reset":
+            set_subagents(set())
         elif kind == "exchange_start":
             set_flag("busy", True)
             set_flag("unread", False)
@@ -863,7 +901,7 @@ class TabsMixin:
     def _tabs_summary(self) -> str:
         rows = []
         for index, tab in enumerate(self._tabs):
-            state = "running" if tab.busy else "idle"
+            state = "running" if tab.working else "idle"
             if tab.need:
                 state = "needs you"
             elif tab.unread and index != self._tab_index:
