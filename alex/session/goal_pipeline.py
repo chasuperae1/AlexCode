@@ -539,7 +539,7 @@ class GoalPipelineMixin:
                 messages=[
                     UserMsg(
                         name="user",
-                        content=f"{GOAL_RESTATEMENT_PROMPT}\n\n用户需求：\n{text}",
+                        content=f"{GOAL_RESTATEMENT_PROMPT}\n\nUser request:\n{text}",
                     )
                 ],
                 structured_model=GoalRestatement,

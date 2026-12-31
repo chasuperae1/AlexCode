@@ -24,38 +24,45 @@ def render_workspace_block(
     enabled = lessons_enabled() if lessons_on is None else bool(lessons_on)
     if enabled:
         lessons_line = (
-            "合并后的长期任务记忆是 MEMORY.md，"
-            "压缩时沉淀的长期经验是 LESSONS.md。"
+            "Consolidated long-term task memory is MEMORY.md; long-term lessons "
+            "distilled during compaction are LESSONS.md."
         )
         read_line = (
-            "记忆文件由中间件自动维护，不要直接改写；"
-            "回答相关问题时先读它们。"
-        )
-        recent_line = "当用户提到最近做过的事时，先读 MEMORY.md，再按需读最近的日期文件。"
-    else:
-        lessons_line = "合并后的长期任务记忆是 MEMORY.md。"
-        read_line = (
-            "记忆文件由中间件自动维护，不要直接改写；"
-            "回答相关问题时先读 MEMORY.md 和日期日志，不要读取 LESSONS.md。"
+            "Memory files are maintained automatically by middleware; do not edit "
+            "them directly. Read them first when answering related questions."
         )
         recent_line = (
-            "当用户提到最近做过的事时，先读 MEMORY.md，再按需读最近的日期文件。"
-            "LESSONS.md 已在设置中关闭：不要读取、搜索或更新它。"
+            "When the user mentions recent work, read MEMORY.md first, then read "
+            "recent daily logs as needed."
+        )
+    else:
+        lessons_line = "Consolidated long-term task memory is MEMORY.md."
+        read_line = (
+            "Memory files are maintained automatically by middleware; do not edit "
+            "them directly. Read MEMORY.md and daily logs first when answering "
+            "related questions, and do not read LESSONS.md."
+        )
+        recent_line = (
+            "When the user mentions recent work, read MEMORY.md first, then read "
+            "recent daily logs as needed. LESSONS.md is disabled in Settings: do not "
+            "read, search, or update it."
         )
     return "\n".join(
         [
             "<workspace>",
-            f"当前工作区：{workspace}（不存在时自动创建）。你也可以访问任意绝对路径。",
+            f"Current workspace: {workspace} (created automatically if missing). "
+            "You may also access any absolute path.",
             (
-                f"记忆按工作区隔离，目录是 {memory}："
-                "日常任务流水在 memory/YYYY-MM-DD.md，"
+                f"Memory is isolated per workspace at {memory}: "
+                "daily task logs live in memory/YYYY-MM-DD.md. "
                 f"{lessons_line}"
             ),
             read_line,
             recent_line,
             (
-                "长期偏好和规则放在 rules 目录（用户级 ~/.alex/rules 或工作区 "
-                ".alex/rules），不要写进记忆文件。"
+                "Keep long-term preferences and rules in the rules directory "
+                "(user-level ~/.alex/rules or workspace .alex/rules); do not write "
+                "them into memory files."
             ),
             "</workspace>",
         ]

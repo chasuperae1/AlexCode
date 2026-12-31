@@ -162,8 +162,9 @@ class ReadStateGuard(ToolMiddlewareBase):
                     )
                     return _Verdict(
                         note=(
-                            f"[read-state] {file_path} 与已读的 "
-                            f"{entry.file_path} 是同一文件，已按规范路径对齐记录。"
+                            f"[read-state] {file_path} is the same file as the "
+                            f"already-read {entry.file_path}; aligned the record "
+                            f"by canonical path."
                         ),
                     )
                 return _Verdict()
@@ -195,7 +196,7 @@ class ReadStateGuard(ToolMiddlewareBase):
                 raw = await backend.read_file(file_path)
             except Exception as exc:  # noqa: BLE001 - 读不到就交给内置工具判断
                 return _Verdict(
-                    note=f"[read-state] 无法补回读取缓存：{exc}",
+                    note=f"[read-state] could not restore the read cache: {exc}",
                 )
             text = raw.decode("utf-8", errors="replace")
             await state.tool_context.cache_file(
@@ -205,8 +206,9 @@ class ReadStateGuard(ToolMiddlewareBase):
             )
             return _Verdict(
                 note=(
-                    f"[read-state] 读取缓存已被淘汰，但 {file_path} 自 "
-                    f"{_clock(fingerprint.mtime)} 读取后未变化，已从磁盘恢复。"
+                    f"[read-state] the read cache entry was evicted, but "
+                    f"{file_path} has not changed since it was read at "
+                    f"{_clock(fingerprint.mtime)}; restored it from disk."
                 ),
             )
 

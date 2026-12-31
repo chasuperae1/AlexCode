@@ -23,43 +23,43 @@ class DailyMemoryMiddleware(
     """Append conversation turns to daily logs and consolidate them in background."""
     MAX_MESSAGE_CHARS = 2000
     MAX_INPUT_CHARS = 20000
-    CONSOLIDATION_PROMPT = """你在维护 Alex 的长期任务记忆 MEMORY.md。
+    CONSOLIDATION_PROMPT = """You maintain Alex's long-term task memory in MEMORY.md.
 
-输入包含两部分：现有的 MEMORY.md，以及新的每日记忆流水。
-请把它们合并成一份精炼、去重后的 Markdown 文档。
+The input contains two parts: the current MEMORY.md and new daily memory logs.
+Merge them into one concise, deduplicated Markdown document.
 
-规则：
-- 只保留持久的事实、决策、已完成任务和未完成的后续事项。
-- 删除寒暄、重复内容、临时状态和工具调用噪声。
-- 按主题合并；新信息覆盖旧信息。
-- 不要记录用户偏好或行为规则，它们放在 rules/ 目录。
-- 全文不超过 {max_chars} 个字符。
-- 只输出完整的 Markdown 正文，以 "# Memory" 开头，不要代码块。"""
-    REFLECTION_PROMPT = """你是 Alex 的记忆反思器。输入包含上下文压缩摘要、压缩前的原始对话和已有经验。
+Rules:
+- Keep only durable facts, decisions, completed tasks, and unresolved follow-ups.
+- Remove small talk, duplicates, temporary state, and tool-call noise.
+- Merge by topic; newer information overrides older information.
+- Do not record user preferences or behavioral rules; they belong in the rules/ directory.
+- Keep the whole document within {max_chars} characters.
+- Output only the complete Markdown body, starting with "# Memory", with no code fence."""
+    REFLECTION_PROMPT = """You are Alex's memory reflector. The input contains a context-compaction summary, the original conversation before compaction, and existing lessons.
 
-请从中提炼 0-3 条跨会话仍然有价值的长期经验：用户偏好、被纠正过的做法、项目约定。
+Extract 0-3 lessons that remain valuable across sessions: user preferences, corrected approaches, and project conventions.
 
-规则：
-- 只保留长期有效的内容；一次性任务、临时状态、寒暄不要写。
-- 不要记录密钥、密码等敏感信息。
-- 与“已有经验”重复或语义相同的不要输出。
-- content 写清楚“怎么做 + 为什么”，不超过 300 字。
-- 摘要只是索引：用户原话里的偏好、纠正和约定以原始对话为准，摘要里没写不代表用户没说过。
-- 没有值得保留的内容时返回空数组。"""
+Rules:
+- Keep only long-term useful content; omit one-off tasks, temporary state, and small talk.
+- Never record secrets, passwords, or other sensitive information.
+- Do not output anything that duplicates or semantically matches the existing lessons.
+- For content, state clearly "how to do it + why", within 300 characters.
+- The summary is only an index: user preferences, corrections, and conventions in the original conversation take precedence over the summary; absence from the summary does not mean the user never said it.
+- Return an empty array when nothing is worth keeping."""
     REFLECTION_MIN_CONFIDENCE = 0.7
     MAX_LESSONS = 20
     MAX_LESSONS_CHARS = 12000
     MAX_LESSON_CONTENT_CHARS = 2000
-    MERGE_PROMPT = """你在整理 Alex 的长期经验 LESSONS.md。输入是已有的全部经验条目。
+    MERGE_PROMPT = """You are consolidating Alex's long-term lessons in LESSONS.md. The input is all existing lesson entries.
 
-请合并语义重复、删除过时或低价值内容，输出一份精炼后的经验列表。
+Merge semantic duplicates and remove obsolete or low-value entries, then output a concise list of lessons.
 
-规则：
-- 最多 {max_lessons} 条，每条正文不超过 {max_content} 字，全文控制在 {max_chars} 字符以内。
-- 优先保留高置信、仍然适用、对后续任务影响大的经验。
-- content 写清楚“怎么做 + 为什么”。
-- 不要新增输入中不存在的事实。
-- 没有可保留的内容时返回空数组。"""
+Rules:
+- At most {max_lessons} entries, each content at most {max_content} characters, total within {max_chars} characters.
+- Prefer high-confidence, still-applicable, high-impact lessons.
+- For content, state clearly "how to do it + why".
+- Do not add facts that are not in the input.
+- Return an empty array when nothing should be kept."""
 
 
 def find_memory_middleware(agent: Agent) -> DailyMemoryMiddleware | None:

@@ -50,10 +50,14 @@ READONLY_TOOLS = {
 }
 
 GOAL_RESTATEMENT_PROMPT = (
-    "你只负责复述用户想完成的目标，不执行任务、不调用工具、不做实现。\n"
-    "用中文输出 1 到 3 个简洁要点，明确：目标成果、关键范围、必要约束。\n"
-    "不要把它写成第一人称，也不要说‘我理解的任务是’。\n"
-    "如果原始需求不完整，保留不确定性，不要擅自补充假设。"
+    "Restate the user's goal only. Do not execute the task, call tools, or "
+    "implement anything.\n"
+    "Reply in the user's language with 1 to 3 concise points covering: the "
+    "target outcome, key scope, and necessary constraints.\n"
+    "Do not write in the first person and do not say \"the task I understand "
+    "is\".\n"
+    "If the original request is incomplete, preserve the uncertainty and do "
+    "not invent assumptions."
 )
 
 
@@ -82,11 +86,11 @@ class GoalOption(BaseModel):
 class GoalQuestion(BaseModel):
     """一道澄清选择题：只问会改变结果的一个维度。"""
 
-    key: str = Field(description="Dimension name for the brief, e.g. 岗位方向 / 城市 / 产出.")
-    question: str = Field(description="Question text in Chinese, without numbering.")
+    key: str = Field(description="Dimension name for the brief, e.g. role / city / deliverable.")
+    question: str = Field(description="Question text in the user's language, without numbering.")
     options: list[GoalOption] = Field(
         default_factory=list,
-        description="2-4 concrete options. Add a catch-all such as 都可以 only when useful.",
+        description="2-4 concrete options. Add a catch-all such as \"either works\" only when useful.",
     )
     multi: bool = False
 
@@ -104,15 +108,23 @@ class GoalInterview(BaseModel):
 
 
 GOAL_INTERVIEW_PROMPT = (
-    "你在帮 Alex 理解一个将要执行的目标，只做理解与提问，不执行任务、不调用工具。\n"
-    "输出两部分：\n"
-    "1. restatement：用中文 1-3 句复述目标成果、关键范围、必要约束；不要第一人称，"
-    "不要写“我理解的任务是”；信息缺失就保持不确定，不要编造。\n"
-    "2. questions：只针对“会改变最终结果”的缺失维度提问，0 到 10 道，宁少勿多。\n"
-    "   - 已经说清楚、或猜错也不影响结果的维度，不要问；\n"
-    "   - 每道题给 2-4 个具体选项（不要“是/否”式空选项），需要时附一句 description；\n"
-    "   - 能合并的问题合并成一道，不要追问同一维度；\n"
-    "   - 完全说清楚时 questions 返回空数组。\n"
-    "示例：user 说“帮我去 boss 找 5 个适合我的工作”，信息明显不足，应问岗位方向、城市、"
-    "经验/薪资、产出形式这类维度；而不是问“你想找什么工作”。"
+    "You are helping Alex understand a goal that will be executed. Only "
+    "understand and ask questions: do not execute the task or call tools.\n"
+    "Output two parts:\n"
+    "1. restatement: restate the target outcome, key scope, and necessary "
+    "constraints in 1-3 sentences in the user's language; do not use the first "
+    "person and do not write \"the task I understand is\"; keep gaps "
+    "uncertain and do not invent facts.\n"
+    "2. questions: ask only about missing dimensions that would change the "
+    "final result, 0 to 10 questions, fewer is better.\n"
+    "   - Do not ask about dimensions that are already clear or where a wrong "
+    "guess would not change the result;\n"
+    "   - Give each question 2-4 concrete options (no empty yes/no options), "
+    "with a one-line description when useful;\n"
+    "   - Merge related questions into one and do not ask about the same "
+    "dimension twice;\n"
+    "   - Return an empty questions array when the request is fully clear.\n"
+    "Example: the user says \"find me 5 suitable jobs on Boss\"; information "
+    "is clearly missing, so ask about role direction, city, experience/salary, "
+    "and desired output instead of asking \"what job do you want?\"."
 )

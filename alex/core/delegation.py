@@ -27,18 +27,26 @@ LEVELS: tuple[dict[str, str], ...] = (
     {
         "id": "off",
         "label": "Off",
-        "hint": "子代理已关闭：不要调用 Subagent，所有工作由你自己完成。",
+        "hint": "Subagents are off: do not call Subagent; complete all work yourself.",
     },
     {
         "id": "balanced",
         "label": "Balanced",
-        "hint": "子代理按需：只在独立、可并行的大块任务上派发 Subagent，单步工作自己做。",
+        "hint": "Subagents as needed: delegate to Subagent only for independent, sizeable tasks that can run in parallel; do simple steps yourself.",
     },
     {
         "id": "always",
         "label": "Always",
-        "hint": "子代理优先：只要任务能拆成独立子任务，就尽量并行派发 Subagent。",
+        "hint": "Prefer subagents: whenever the task can be split into independent subtasks, dispatch Subagent in parallel.",
     },
+)
+
+# Chinese policy lines persisted in older sessions; keep matching them so
+# normalize_state can rewrite old history to the current English line.
+_LEGACY_HINTS = (
+    "子代理已关闭：不要调用 Subagent，所有工作由你自己完成。",
+    "子代理按需：只在独立、可并行的大块任务上派发 Subagent，单步工作自己做。",
+    "子代理优先：只要任务能拆成独立子任务，就尽量并行派发 Subagent。",
 )
 
 _BY_ID = {item["id"]: item for item in LEVELS}
@@ -58,7 +66,11 @@ POLICY_SUFFIX = " (User setting, may change mid-session; earlier use was allowed
 _POLICY_RE = re.compile(
     re.escape(POLICY_MARK)
     + r"[ \t]*(?:"
-    + "|".join(re.escape(item["hint"]) for item in LEVELS)
+    + "|".join(
+        re.escape(item["hint"]) for item in LEVELS
+    )
+    + "|"
+    + "|".join(re.escape(hint) for hint in _LEGACY_HINTS)
     + r")"
     + r"(?:" + re.escape(POLICY_SUFFIX) + r")?"
     + r"(?=[ \t\r]*(?:\n|$))"
